@@ -227,6 +227,6 @@ test_providers.py
 analysis/
 analysis_progress.md
 
-/wiki/
+/wiki/**/*.md
 /*.md
 !/README.md
