@@ -1,3 +1,7 @@
+# CLI entry point: convert arguments, environment variables, and REPL commands into agent runtime configuration.
+# Reading order: parse_args -> _resolve_api_config -> main -> run_repl / run_one_shot.
+# This module manages terminal interaction and shutdown; agent.py handles inference and tool execution.
+
 """CLI entry point and interactive REPL — mirrors cli.ts."""
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from .skills import (
 from .online_skill_eval import format_online_skill_eval_async
 
 
+# Collect startup options; parsing happens here, while _resolve_permission_mode determines permission precedence.
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="noema",
@@ -60,6 +65,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+# Choose one permission mode in this order: yolo, plan, accept-edits, dont-ask.
 def _resolve_permission_mode(args: argparse.Namespace) -> str:
     if args.yolo:
         return "bypassPermissions"
@@ -72,6 +78,7 @@ def _resolve_permission_mode(args: argparse.Namespace) -> str:
     return "default"
 
 
+# Normalize blank configuration values to None so empty strings do not mask later valid settings.
 def _clean_env(value: str | None) -> str | None:
     if value is None:
         return None
@@ -79,6 +86,7 @@ def _clean_env(value: str | None) -> str | None:
     return value or None
 
 
+# Search upward from the working directory for .env, preserving existing process environment variables.
 def _load_env_file() -> None:
     env_path = find_dotenv(usecwd=True)
     if env_path:
@@ -87,6 +95,7 @@ def _load_env_file() -> None:
         load_dotenv(override=False)
 
 
+# Identify Anthropic-compatible endpoints by URL path rather than provider domain.
 def _is_anthropic_compatible_base_url(base_url: str | None) -> bool:
     if not base_url:
         return False
@@ -95,6 +104,8 @@ def _is_anthropic_compatible_base_url(base_url: str | None) -> bool:
     return path.endswith("/anthropic") or "/anthropic/" in path
 
 
+# Resolve endpoints and keys from CLI, generic variables, then protocol variables; the third result selects OpenAI.
+# Generic keys support compatible gateways; after the endpoint selects a protocol, choose its dedicated key.
 def _resolve_api_config(cli_api_base: str | None) -> tuple[str | None, str | None, bool]:
     generic_api_key = _clean_env(os.environ.get("APIKEY")) or _clean_env(os.environ.get("NOEMA_API_KEY"))
     openai_api_key = _clean_env(os.environ.get("OPENAI_API_KEY"))
@@ -123,9 +134,11 @@ def _resolve_api_config(cli_api_base: str | None) -> tuple[str | None, str | Non
     return None, None, False
 
 
+# Install confirmation, interruption, and plan-approval callbacks; process built-in commands, manual skills, and chat.
 async def run_repl(agent: Agent) -> None:
     """Interactive REPL loop."""
 
+    # Delegate asynchronous permission confirmation to this terminal; treat end of input as denial.
     async def confirm_fn(message: str) -> bool:
         try:
             answer = input("  Allow? (y/n): ")
@@ -135,6 +148,7 @@ async def run_repl(agent: Agent) -> None:
 
     agent.set_confirm_fn(confirm_fn)
 
+    # Convert plan-approval input into choice and feedback fields understood by the runtime.
     async def plan_approval_fn(plan_content: str) -> dict:
         print_plan_for_approval(plan_content)
         print_plan_approval_options()
@@ -162,6 +176,7 @@ async def run_repl(agent: Agent) -> None:
 
     sigint_count = 0
 
+    # Try to abort according to runtime state; otherwise exit after two Ctrl+C presses.
     def handle_sigint(sig, frame):
         nonlocal sigint_count
         if agent._aborted is False and agent._output_buffer is not None:
@@ -318,19 +333,20 @@ async def run_repl(agent: Agent) -> None:
     await agent.drain_background_skill_tasks()
 
 
+# After a one-shot task, wait for background skill tasks so early process exit does not lose audit records.
 async def run_one_shot(agent: Agent, prompt: str) -> None:
     await agent.chat(prompt)
     await agent.drain_background_skill_tasks()
 
 
 def main() -> None:
-    """CLI 程序入口：准备运行配置，创建 Agent，并按参数选择一次性执行或交互模式。"""
-    # 解析命令行参数，例如 --plan、--resume、--model，以及可选的一次性 prompt。
+    """CLI entry point: prepare configuration, create the agent, and select one-shot or interactive execution."""
+    # Parse CLI arguments such as --plan, --resume, --model, and an optional one-shot prompt.
     args = parse_args()
     _load_env_file()
 
     if args.help:
-        # 自定义帮助文本，展示 Noema 支持的启动参数和 REPL 内置命令。
+        # Custom help text describing Noema startup options and built-in REPL commands.
         print("""
 Usage: noema [options] [prompt]
 
@@ -340,7 +356,7 @@ Options:
   --accept-edits      Auto-approve file edits, still confirm dangerous shell
   --dont-ask          Auto-deny anything needing confirmation (for CI)
   --thinking          Enable extended thinking (Anthropic only)
-  --model, -m         Model to use (default: deepseek-chat, or MODEL env)
+  --model, -m         Model to use (default: deepseek-chat, or MODEL / NOEMA_MODEL env)
   --api-base URL      Override API base URL from CLI or .env
   --resume            Resume the last session
   --max-cost USD      Stop when estimated cost exceeds this amount
@@ -374,13 +390,13 @@ Examples:
 """)
         sys.exit(0)
 
-    # 将命令行布尔开关统一转换成 Agent 内部使用的权限模式。
+    # Convert CLI boolean flags into the agent's internal permission mode.
     permission_mode = _resolve_permission_mode(args)
-    # 模型优先使用命令行参数，其次读取 .env 中的 MODEL，最后回落到默认模型。
-    model = args.model or os.environ.get("MODEL") or "deepseek-chat"
+    # Prefer the CLI model, then MODEL or NOEMA_MODEL, and finally the default model.
+    model = args.model or os.environ.get("MODEL") or os.environ.get("NOEMA_MODEL") or "deepseek-chat"
     resolved_api_base, resolved_api_key, resolved_use_openai = _resolve_api_config(args.api_base)
 
-    # 没有可用 API key 时无法调用模型，直接提示配置方式并退出。
+    # Without a usable API key, report configuration instructions and exit before calling the model.
     if not resolved_api_key:
         print_error(
             "API key is required.\n"
@@ -390,7 +406,7 @@ Examples:
         )
         sys.exit(1)
 
-    # 创建主 Agent。OpenAI-compatible 和 Anthropic 原生接口使用不同的 base URL 参数名传入。
+    # Create the main agent; OpenAI-compatible and native Anthropic clients use different base-URL parameter names.
     agent = Agent(
         permission_mode=permission_mode,
         model=model,
@@ -403,7 +419,7 @@ Examples:
     )
 
     # Resume session
-    # --resume 会加载最近一次会话，把历史消息恢复到新建的 Agent 中。
+    # --resume loads the latest session and restores its messages into the new agent.
     if args.resume:
         session_id = get_latest_session_id()
         if session_id:
@@ -418,12 +434,12 @@ Examples:
         else:
             print_info("No previous sessions found.")
 
-    # 如果命令行后面带了普通文本参数，就拼成一次性 prompt；否则进入交互式 REPL。
+    # Join positional text arguments into a one-shot prompt; otherwise enter the interactive REPL.
     prompt = " ".join(args.prompt) if args.prompt else None
 
     if prompt:
         # One-shot mode
-        # 一次性模式：执行完用户 prompt 后进程结束。
+        # One-shot mode exits after executing the user's prompt.
         try:
             asyncio.run(run_one_shot(agent, prompt))
         except Exception as e:
@@ -431,7 +447,7 @@ Examples:
             sys.exit(1)
     else:
         # Interactive REPL
-        # 交互模式：启动循环读取用户输入，直到用户退出。
+        # Interactive mode reads user input repeatedly until exit.
         asyncio.run(run_repl(agent))
 
 

@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# The tool layer contains schemas, handlers, permission decisions, and centralized dispatch.
+# The agent calls check_permission before execution; execute_tool enforces runtime constraints such as prior file reads.
+# Path fallback repairs nonexistent absolute paths, not sandbox boundaries; dangerous-command detection is only regex-based.
+# get_active_tool_definitions is defined again below; the later definition is used at runtime.
+
 from __future__ import annotations
 
 import fnmatch
@@ -13,14 +18,14 @@ from tqdm.utils import IS_WIN
 from agents.memory import get_memory_dir
 
 ToolDef = dict  # Anthropic tool schema dict
-#权限模式
+# Permission modes.
 PermissionMode = str  # "default" | "plan" | "acceptEdits" | "bypassPermissions" | "dontAsk"
 
 READ_TOOLS = {"read_file", "list_files", "grep_search", "compact_context"}
 EDIT_TOOLS = {"write_file", "edit_file", "skill_evolve", "skill_create"}
 
 
-#并发安全的工具可以并行运行（只读，无副作用）
+# Concurrency-safe tools can run in parallel: read-only, without side effects.
 CONCURRENCY_SAFE_TOOLS = {"read_file", "list_files", "grep_search"}
 
 
@@ -30,7 +35,7 @@ CONCURRENCY_SAFE_TOOLS = {"read_file", "list_files", "grep_search"}
 
 
 def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[ToolDef]:
-    """过滤并返回当前可用的工具定义列表，主要用于 API 调用前剔除尚未激活的“延迟工具”（deferred tools），并删除无关的元数据字段。"""
+    """Return currently available tool definitions, excluding inactive deferred tools and unrelated metadata before API calls."""
     tools = all_tools if all_tools is not None else tool_definitions
     return [
         {k: v for k, v in t.items() if k != "deferred"}
@@ -40,7 +45,7 @@ def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[
 
 
 
-#工具定义
+# Tool definitions.
 tool_definitions: list[ToolDef] = [
     {
         "name": "read_file",
@@ -228,8 +233,9 @@ tool_definitions: list[ToolDef] = [
 
 
 
-#----------------------工具调用----------------------------
+# ---------------------- Tool invocation ----------------------------
 
+# Retain existing paths; for invalid absolute paths, try mapping suffixes into the project to tolerate model path errors.
 def _resolve_tool_path(raw_path: str, *, must_exist: bool = True) -> Path:
     path = Path(raw_path)
     if path.exists() or not path.is_absolute():
@@ -237,6 +243,7 @@ def _resolve_tool_path(raw_path: str, *, must_exist: bool = True) -> Path:
 
     parts = path.parts
     cwd = Path.cwd()
+    # Remove invalid path prefixes one segment at a time and try project paths; this is fallback mapping, not access validation.
     for i in range(1, len(parts)):
         candidate = cwd.joinpath(*parts[i:])
         if must_exist and candidate.exists():
@@ -247,7 +254,8 @@ def _resolve_tool_path(raw_path: str, *, must_exist: bool = True) -> Path:
     return path
 
 
-#读取文件并且在读取文件的基础上添加行号
+# Read a file and add line numbers.
+# Read files with one-based line numbers so the model can locate later edits.
 def _read_file(inp:dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"])
@@ -258,6 +266,7 @@ def _read_file(inp:dict) -> str:
     except Exception as e:
         return f"Error reading file: {e}"
 
+# Create parent directories, write complete content, and try refreshing the index when saving a memory entry.
 def _write_file(inp:dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"], must_exist=False)
@@ -272,6 +281,7 @@ def _write_file(inp:dict) -> str:
     except Exception as e:
         return f"Error writing file: {e}"
 
+# Rebuild indexes only for ordinary Markdown entries in the memory directory; index failures do not invalidate file writes.
 def _auto_update_memory_index(file_path:str) -> None:
     try:
         mem_dir = str(get_memory_dir())
@@ -297,18 +307,21 @@ def _auto_update_memory_index(file_path:str) -> None:
     except Exception:
         pass
 
-#-------------------------编辑助手，符号规范化+差异化------------------------
+# ---------------------- Edit helpers: quote normalization and diffs ----------------------
 
-#将各种Unicode引号字符统一转换为标准的ASCII直引号。
+# Normalize Unicode quote characters to standard ASCII quotes.
+# Normalize common curly quotes without shifting positions, tolerating typographic quotes from model output.
 def _normalize_quotes(s: str) -> str:
     s = re.sub("[\u2018\u2019\u2032]", "'", s)
     s = re.sub('[\u201c\u201d\u2033]', '"', s)
     return s
 
-#查询匹配到的字符串
+# Find the matching string.
+# Try exact matching, then normalized quotes; return the original file slice rather than normalized content.
 def _find_actual_string(file_content: str, search_string: str) -> str | None:
     if search_string in file_content:
         return search_string
+    # These are one-to-one character replacements, so normalized positions still map to original content.
     norm_search = _normalize_quotes(search_string)
     norm_file = _normalize_quotes(file_content)
     idx = norm_file.find(norm_search)
@@ -316,7 +329,8 @@ def _find_actual_string(file_content: str, search_string: str) -> str | None:
         return file_content[idx:idx + len(search_string)]
     return None
 
-#生成一个简单的文本差异格式
+# Generate a simple text diff.
+# Generate a compact terminal diff from the replacement position without applying a patch.
 def _generate_diff(old_content: str, old_string: str, new_string: str) -> str:
     before_change = old_content.split(old_string)[0]
     line_num = before_change.count("\n") + 1
@@ -330,7 +344,8 @@ def _generate_diff(old_content: str, old_string: str, new_string: str) -> str:
         parts.append(f"+ {l}")
     return "\n".join(parts)
 
-#编辑文件
+# Edit a file.
+# Locate the old text, write one replacement, and return a diff or an error the model can use to retry.
 def _edit_file(inp: dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"])
@@ -356,6 +371,7 @@ def _edit_file(inp: dict) -> str:
         return f"Error editing file: {e}"
 
 
+# List files by glob, skipping selected dependency/Git paths and bounding results to limit context size.
 def _list_files(inp: dict) -> str:
     try:
         base = _resolve_tool_path(inp.get("path") or ".")
@@ -381,6 +397,7 @@ def _list_files(inp: dict) -> str:
         return f"Error listing files: {e}"
 
 
+# Prefer grep outside Windows; fall back to Python regex traversal if unavailable or unsuccessful.
 def _grep_search(inp: dict) -> str:
     pattern = inp["pattern"]
     path = str(_resolve_tool_path(inp.get("path") or "."))
@@ -410,11 +427,13 @@ def _grep_search(inp: dict) -> str:
     return _grep_python(pattern, path, include)
 
 
+# Run portable text search, skipping hidden entries and limiting matches to bound result size.
 def _grep_python(pattern: str, directory: str, include: str | None) -> str:
     regex = re.compile(pattern)
     include_pattern = include
     matches: list[str] = []
 
+    # Recursively scan accessible regular files, skipping unreadable directories or files.
     def walk(d: str) -> None:
         if len(matches) >= 200:
             return
@@ -451,11 +470,12 @@ def _grep_python(pattern: str, directory: str, include: str | None) -> str:
 
 
 
-#--------截断过长的工具调用结果
+# Truncate oversized tool results.
 
 MAX_RESULT_CHARS = 50000
 
 
+# Keep both ends of long results; this limit counts characters, while the agent persists complete oversized output.
 def _truncate_result(result:str) -> str:
     if len(result) <= MAX_RESULT_CHARS:
         return result
@@ -471,14 +491,16 @@ def _truncate_result(result:str) -> str:
 
 
 
-#----------延迟工具激活---------------------------
+# ---------------------- Deferred tool activation ----------------------
 _activated_tools: set[str] = set()
 
 
 
+# Clear process-wide deferred-tool activation for new sessions or tests.
 def reset_activated_tools() -> None:
     _activated_tools.clear()
 
+# Expose only active tools and remove the internal deferred flag unsupported by the API.
 def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[ToolDef]:
     tools = all_tools if all_tools is not None else tool_definitions
     return [
@@ -487,14 +509,17 @@ def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[
         if not t.get("deferred") or t["name"] in _activated_tools
     ]
 
+# List inactive deferred tools for system prompts and tool-discovery entry points.
 def get_deferred_tool_names(all_tools: list[ToolDef] | None = None) -> list[str]:
     tools = all_tools if all_tools is not None else tool_definitions
     return [t["name"] for t in tools if t.get("deferred") and t["name"] not in _activated_tools]
 
-#执行shell命令
+# Execute a shell command.
+# Convert the tool's millisecond timeout to seconds and return captured stdout, stderr, and exit code as text.
 def _run_shell(inp: dict) -> str:
     try:
         timeout_ms = inp.get("timeout", 30000)
+        # The tool schema uses milliseconds; subprocess.run expects seconds.
         timeout_s = timeout_ms / 1000
         result = subprocess.run(
             inp["command"],
@@ -515,7 +540,7 @@ def _run_shell(inp: dict) -> str:
         return f"Error: {e}"
 
 
-#危险命令检测模式列表
+# Dangerous-command detection patterns.
 
 DANGEROUS_PATTERNS = [
     re.compile(r"\brm\s"),
@@ -535,16 +560,19 @@ DANGEROUS_PATTERNS = [
     re.compile(r"\bRemove-Item\s", re.IGNORECASE),
     re.compile(r"\bStop-Process\s", re.IGNORECASE),
 ]
+# Check listed risk patterns; no match does not prove a command safe.
 def is_dangerous(command: str) -> bool:
     return any(p.search(command) for p in DANGEROUS_PATTERNS)
 
-#权限规则
+# Permission rules.
+# Parse tool(pattern) rules; a rule without arguments matches the entire tool.
 def _parse_rule(rule: str) -> dict:
     m = re.match(r"^([a-z_]+)\((.+)\)$", rule)
     if m:
         return {"tool": m.group(1), "pattern": m.group(2)}
     return {"tool": rule, "pattern": None}
 
+# Tolerate missing or corrupt JSON configuration; None means that source provides no usable rules.
 def _load_settings(file_path: Path) -> dict | None:
     if not file_path.exists():
         return None
@@ -557,6 +585,8 @@ _cached_rules: dict | None = None
 
 
 
+# Merge user-level and project-level allow
+# and deny rules and cache them; apply precedence when deciding permissions.
 def load_permission_rules() -> dict:
     global _cached_rules
     if _cached_rules is not None:
@@ -581,6 +611,7 @@ def load_permission_rules() -> dict:
     return _cached_rules
 
 
+# Match the tool name, then match shell commands or file paths exactly or by a trailing-star prefix.
 def _matches_rule(rule: dict, tool_name: str, inp: dict) -> bool:
     if rule["tool"] != tool_name:
         return False
@@ -601,6 +632,7 @@ def _matches_rule(rule: dict, tool_name: str, inp: dict) -> bool:
     return value == pattern
 
 
+# Check all deny rules before allow rules so explicit denials take precedence.
 def _check_permission_rules(tool_name: str, inp: dict) -> str | None:
     rules = load_permission_rules()
     for rule in rules["deny"]:
@@ -612,6 +644,10 @@ def _check_permission_rules(tool_name: str, inp: dict) -> str | None:
     return None
 
 
+# Return an allow, deny, or
+# deny
+# confirm decision without executing tools or asking the user here.
+# Current order: bypass, explicit rules, read-only tools, mode restrictions, then operation-specific confirmation.
 def check_permission(
     tool_name: str,
     inp: dict,
@@ -619,6 +655,8 @@ def check_permission(
     plan_file_path: str | None = None,
 ) -> dict:
     """Returns {"action": "allow"|"deny"|"confirm", "message": ...}"""
+    # This is the highest-priority branch and returns before explicit user/project allow
+    # or deny rules.
     if mode == "bypassPermissions":
         return {"action": "allow"}
 
@@ -631,6 +669,7 @@ def check_permission(
     if tool_name in READ_TOOLS:
         return {"action": "allow"}
 
+    # Plan mode permits writing its designated file; earlier explicit rules override these default mode constraints.
     if mode == "plan":
         if tool_name in EDIT_TOOLS:
             file_path = inp.get("file_path") or inp.get("path")
@@ -665,6 +704,7 @@ def check_permission(
         needs_confirm = True
         confirm_message = f"create skill: {inp.get('name', '')}"
 
+    # dontAsk denies operations that would require confirmation; it does not automatically approve them.
     if needs_confirm:
         if mode == "dontAsk":
             return {"action": "deny", "message": f"Auto-denied (dontAsk mode): {confirm_message}"}
@@ -677,9 +717,11 @@ def check_permission(
 
 
 
-#----------------执行工具调用-----------------------
-# 'agent' 和 'skill' 这两个工具在 agent.py 中处理，以避免循环依赖。"
+# ---------------------- Execute tool calls ----------------------
+# The agent and skill tools are handled in agent.py to avoid circular dependencies.
 
+# Dispatch built-in tools and track read timestamps; reject overwrites when a file changed externally after being read.
+# The agent layer handles agent, skill, MCP, and context tools to avoid making the tool layer depend on the whole runtime.
 async def execute_tool(
     name: str, inp: dict, read_file_state: dict[str, float] | None = None
 ) -> str:
@@ -693,6 +735,7 @@ async def execute_tool(
                 pass
         return _truncate_result(result)
 
+    # Compare the read version with current mtime to reduce the chance of overwriting fresh external changes.
     if name in ("write_file", "edit_file") and read_file_state is not None:
         abs_path = str(_resolve_tool_path(inp["file_path"], must_exist=(name == "edit_file")).resolve())
         if os.path.exists(abs_path):
@@ -703,7 +746,8 @@ async def execute_tool(
                 verb = "writing" if name == "write_file" else "editing"
                 return f"Warning: {inp['file_path']} was modified externally since your last read. Please read_file again before {verb}."
 
-    #搜索和激活延迟加载的工具。
+    # Search for and activate deferred tools.
+    # Deferred tools expose their complete schema in later model requests only after a search activates them.
     if name == "tool_search":
         query = (inp.get("query") or "").lower()
         deferred = [t for t in tool_definitions if t.get("deferred")]
@@ -763,7 +807,7 @@ async def execute_tool(
 
     result = _truncate_result(handler(inp))
 
-    # 更新时间
+    # Update the timestamp.
     if name in ("write_file", "edit_file") and read_file_state is not None and not result.startswith("Error"):
         abs_path = str(_resolve_tool_path(inp["file_path"], must_exist=False).resolve())
         try:
@@ -775,6 +819,7 @@ async def execute_tool(
 
 
 
+# Clear merged permission-rule caches so the next check rereads settings.
 def reset_permission_cache() -> None:
     global _cached_rules
     _cached_rules = None

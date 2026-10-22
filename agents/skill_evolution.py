@@ -1,3 +1,7 @@
+# Skill persistence and audit layer: creation, version evolution, invocations, usage statistics, and low-usage archival.
+# SKILL.md holds the current version, history/ holds prior snapshots, JSONL logs events, and JSON indexes support queries.
+# Callers handle permission confirmation; this layer handles files. Audit writes and skill edits are not a database transaction.
+
 from __future__ import annotations
 
 import json
@@ -19,24 +23,29 @@ SKILL_USAGE_STATS = "skill_usage_stats.json"
 HISTORY_DIR = "history"
 
 
+# Return the project's audit root; obtaining the path does not create it.
 def get_evolution_dir() -> Path:
     return Path.cwd() / ".noema" / "skill-evolution"
 
 
+# Use UTC event timestamps consistently for audits across machines.
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+# Use UTC dates for evolution notes, keeping their time basis aligned with event logs.
 def _today() -> str:
     return time.strftime("%Y-%m-%d", time.gmtime())
 
 
+# Append one event while preserving history; stable JSON key ordering supports comparisons.
 def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+# Read an aggregate index, using the caller's default if it is missing or corrupt.
 def _read_json(path: Path, default: Any) -> Any:
     if not path.is_file():
         return default
@@ -46,11 +55,13 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
+# Rewrite the aggregate index with Chinese preserved, unlike the append-only JSONL event log.
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+# Convert display names to restricted directory names; fall back to a short hash when no usable characters remain.
 def _safe_skill_slug(name: str) -> str:
     raw = str(name or "").strip()
     slug = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+", "-", raw)
@@ -63,6 +74,7 @@ def _safe_skill_slug(name: str) -> str:
     return "unknown"
 
 
+# Truncate large audit fields so arguments or feedback cannot expand logs without bound.
 def _preview(value: object, limit: int = 500) -> str:
     text = str(value or "").strip()
     if len(text) <= limit:
@@ -70,6 +82,7 @@ def _preview(value: object, limit: int = 500) -> str:
     return text[:limit] + "...[truncated]"
 
 
+# Keep recent nonempty user/assistant messages with per-message limits for provenance and replay samples.
 def _compact_messages(messages: list[dict[str, Any]], *, max_messages: int = 12, max_chars: int = 4000) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for item in list(messages or [])[-max_messages:]:
@@ -83,6 +96,7 @@ def _compact_messages(messages: list[dict[str, Any]], *, max_messages: int = 12,
     return out
 
 
+# Record explicit skill invocations, sources, and execution context; retrieval hits are not invocations.
 def record_skill_invocation(
     *,
     skill_name: str,
@@ -101,6 +115,7 @@ def record_skill_invocation(
     _append_jsonl(get_evolution_dir() / USAGE_LOG, row)
 
 
+# Write user-provided scores and explanations as separate feedback events.
 def record_skill_feedback(
     *,
     skill_name: str,
@@ -117,6 +132,7 @@ def record_skill_feedback(
     _append_jsonl(get_evolution_dir() / USAGE_LOG, row)
 
 
+# Append the original online-learning event, then refresh provenance aggregated by skill name.
 def record_online_skill_provenance(
     *,
     action: str,
@@ -139,10 +155,12 @@ def record_online_skill_provenance(
         "decision": decision or {},
         "error": _preview(error, 1200),
     }
+    # Save the event first, then update the query index; the two writes are not atomic.
     _append_jsonl(get_evolution_dir() / ONLINE_PROVENANCE_LOG, row)
     _update_online_provenance_index(row)
 
 
+# Update recent sources, version timeline, and final status, retaining bounded source and timeline lists.
 def _update_online_provenance_index(row: dict[str, Any]) -> None:
     skill = str(row.get("skill") or "").strip()
     if not skill:
@@ -189,6 +207,7 @@ def _update_online_provenance_index(row: dict[str, Any]) -> None:
     _write_json(path, index)
 
 
+# Tolerate empty or invalid counts and environment thresholds, retaining the supplied defaults.
 def _parse_int(value: str | None, default: int = 0) -> int:
     try:
         return int(str(value or "").strip())
@@ -196,6 +215,7 @@ def _parse_int(value: str | None, default: int = 0) -> int:
         return default
 
 
+# Preserve major/minor versions and increment patch; use a fixed fallback for unrecognized versions.
 def _bump_patch(version: str | None) -> str:
     raw = str(version or "0.1.0").strip()
     parts = raw.split(".")
@@ -205,6 +225,7 @@ def _bump_patch(version: str | None) -> str:
     return ".".join(parts[:3])
 
 
+# Search a skill root by frontmatter name rather than directory name alone.
 def _find_skill_file_by_name(base_dir: Path, skill_name: str) -> Path | None:
     if not base_dir.is_dir():
         return None
@@ -225,6 +246,7 @@ def _find_skill_file_by_name(base_dir: Path, skill_name: str) -> Path | None:
     return None
 
 
+# For active scope, prefer the caller's active directory; otherwise search project/user roots according to scope.
 def resolve_skill_file(skill_name: str, *, target: str = "active", active_dir: str = "") -> Path | None:
     target = (target or "active").strip().lower()
     if target == "active" and active_dir:
@@ -245,6 +267,7 @@ def resolve_skill_file(skill_name: str, *, target: str = "active", active_dir: s
     return None
 
 
+# Choose project or user scope for creation, defaulting to the current project.
 def _skills_root(target: str) -> Path:
     target = (target or "project").strip().lower()
     if target == "user":
@@ -252,10 +275,12 @@ def _skills_root(target: str) -> Path:
     return Path.cwd() / ".noema" / "skills"
 
 
+# Keep only explicit fork as subtask mode; normalize other values to inline.
 def _normalize_context(context: str | None) -> str:
     return "fork" if str(context or "").strip().lower() == "fork" else "inline"
 
 
+# Convert lists or comma-separated text into a tool-name string supported by simple frontmatter.
 def _normalize_allowed_tools(value: object) -> str:
     if value is None:
         return ""
@@ -264,6 +289,7 @@ def _normalize_allowed_tools(value: object) -> str:
     return ",".join(part.strip() for part in str(value).split(",") if part.strip())
 
 
+# Supply missing instructions or headings and optionally append creation evidence for a clear readable structure.
 def _skill_body(instructions: str, evidence: str = "") -> str:
     body = str(instructions or "").strip()
     if not body:
@@ -282,6 +308,7 @@ def _skill_body(instructions: str, evidence: str = "") -> str:
     return body.rstrip() + "\n"
 
 
+# Validate name, description, and directory collisions; write the initial version and record creation without overwriting existing skills.
 def create_skill_file(
     *,
     name: str,
@@ -328,6 +355,7 @@ def create_skill_file(
     if tools:
         meta["allowed-tools"] = tools
 
+    # Even after name checks, reject an existing directory at creation time to prevent accidental overwrites.
     skill_dir.mkdir(parents=True, exist_ok=False)
     body = _skill_body(instructions, evidence)
     skill_file.write_text(format_frontmatter(meta, body), encoding="utf-8")
@@ -347,6 +375,7 @@ def create_skill_file(
     return {"ok": True, **event}
 
 
+# Append dated reusable experience, avoiding duplicate notes already in the evolution section.
 def _append_evolution_note(body: str, lesson: str, rationale: str = "") -> str:
     lesson = re.sub(r"\s+", " ", str(lesson or "").strip())
     rationale = re.sub(r"\s+", " ", str(rationale or "").strip())
@@ -366,6 +395,8 @@ def _append_evolution_note(body: str, lesson: str, rationale: str = "") -> str:
     return body + "\n\n" + marker + "\n\n" + bullet + "\n"
 
 
+# Save a full original snapshot, update version and instructions, then append an evolution event for traceability.
+# Replace content when complete instructions are supplied; otherwise retain existing content and append experience notes.
 def evolve_skill_file(
     *,
     skill_name: str,
@@ -400,6 +431,7 @@ def evolve_skill_file(
         "content": raw,
     }
     history_path = get_evolution_dir() / HISTORY_DIR / f"{_safe_skill_slug(resolved_name)}.jsonl"
+    # Save the complete previous file before replacing instructions or incrementing the version so old rules remain traceable.
     _append_jsonl(history_path, snapshot)
 
     meta["name"] = resolved_name
@@ -445,6 +477,7 @@ def evolve_skill_file(
     return {"ok": True, **event}
 
 
+# Accumulate retrieved, relevant, and used independently, then try archival and synchronize provenance usage.
 def record_skill_usage_judgments(judgments: list[dict[str, Any]]) -> dict[str, Any]:
     stats_path = get_evolution_dir() / SKILL_USAGE_STATS
     stats = _read_json(stats_path, {})
@@ -465,6 +498,7 @@ def record_skill_usage_judgments(judgments: list[dict[str, Any]]) -> dict[str, A
                 "skill_dir": judgment.get("skill_dir", ""),
             },
         )
+        # Retrieval, relevance, and actual answer use are independent signals; retrieval count cannot substitute for usage.
         item["retrieved"] = int(item.get("retrieved", 0)) + 1
         item["last_retrieved"] = _utc_now()
         item["source"] = judgment.get("source", item.get("source", ""))
@@ -483,10 +517,12 @@ def record_skill_usage_judgments(judgments: list[dict[str, Any]]) -> dict[str, A
     return {"ok": True, "judgments": len(judgments), "pruned": pruned}
 
 
+# Archive directories after enough retrievals with insufficient use; automatic project-skill pruning needs an extra toggle.
 def _maybe_prune_stale_skill(skill_name: str, stats: dict[str, Any]) -> bool:
     min_retrieved = _parse_int(os.environ.get("NOEMA_SKILL_USAGE_PRUNE_MIN_RETRIEVED"), 40)
     max_used = _parse_int(os.environ.get("NOEMA_SKILL_USAGE_PRUNE_MAX_USED"), 0)
     source = str(stats.get("source") or "").strip().lower()
+    # By default, automatically archive only low-usage user skills; project pruning requires explicit activation.
     if source != "user" and os.environ.get("NOEMA_SKILL_PRUNE_PROJECT", "").strip().lower() not in {"1", "true", "yes", "on"}:
         return False
     if int(stats.get("retrieved", 0)) < min_retrieved:
@@ -502,6 +538,7 @@ def _maybe_prune_stale_skill(skill_name: str, stats: dict[str, Any]) -> bool:
     archive_root.mkdir(parents=True, exist_ok=True)
     destination = archive_root / f"{_safe_skill_slug(skill_name)}-{int(time.time())}"
     try:
+        # Move the entire directory into the project's audit archive rather than deleting it, retaining files for manual recovery.
         shutil.move(str(skill_dir), str(destination))
     except Exception:
         return False
@@ -520,6 +557,7 @@ def _maybe_prune_stale_skill(skill_name: str, stats: dict[str, Any]) -> bool:
     return True
 
 
+# Synchronize usage into existing skill provenance without inventing learning sources for usage-only entries.
 def _sync_usage_into_provenance(stats: dict[str, Any]) -> None:
     path = get_evolution_dir() / ONLINE_PROVENANCE_INDEX
     index = _read_json(path, {})
@@ -534,6 +572,7 @@ def _sync_usage_into_provenance(stats: dict[str, Any]) -> None:
         _write_json(path, index)
 
 
+# Combine event logs, version snapshot counts, and usage into a lifecycle view grouped by skill name.
 def load_skill_stats() -> dict[str, dict[str, Any]]:
     stats: dict[str, dict[str, Any]] = {}
     usage_path = get_evolution_dir() / USAGE_LOG
@@ -586,6 +625,7 @@ def load_skill_stats() -> dict[str, dict[str, Any]]:
     return stats
 
 
+# Format aggregate statistics for terminal commands such as /skill-stats.
 def format_skill_stats() -> str:
     stats = load_skill_stats()
     if not stats:

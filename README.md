@@ -115,7 +115,7 @@ MODEL=deepseek-chat
 
 - `API` 或 `--api-base` 路径包含 `/anthropic` 时，按 Anthropic-compatible 调用。
 - 否则有 OpenAI base URL 时，按 OpenAI-compatible 调用。
-- `--model` 会覆盖 `.env` 中的 `MODEL`。
+- `--model` 会覆盖 `.env` 中的 `MODEL` 或 `NOEMA_MODEL`；同时设置时优先使用 `MODEL`。
 
 ### 3. 启动 REPL
 

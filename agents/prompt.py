@@ -1,3 +1,7 @@
+# Build the system prompt from a fixed template plus directory, environment, Git, project rules, memory, skills, and subagents.
+# Concatenate ancestor-to-current project instructions; load the current project's .noema/rules separately.
+# This layer only generates model-facing text; runtime execution must still enforce permissions and tool restrictions.
+
 """System prompt construction — template embedded, variable interpolation, context gathering."""
 
 from __future__ import annotations
@@ -108,6 +112,7 @@ _INCLUDE_RE = _re.compile(r"^@(\./[^\s]+|~/[^\s]+|/[^\s]+)$", _re.MULTILINE)
 _MAX_INCLUDE_DEPTH = 5
 
 
+# Expand standalone @ file references, using a depth limit and shared visited set to prevent infinite inclusion.
 def _resolve_includes(
     content: str,
     base_path: Path,
@@ -119,6 +124,7 @@ def _resolve_includes(
     if visited is None:
         visited = set()
 
+    # Resolve relative paths from the referencing directory; return HTML comment placeholders for unreadable or repeated references.
     def _replace(m: _re.Match) -> str:
         raw = m.group(1)
         if raw.startswith("~/"):
@@ -134,6 +140,7 @@ def _resolve_includes(
         if not resolved.is_file():
             return f"<!-- not found: {raw} -->"
         try:
+            # The visited set is shared for the whole expansion, preventing cycles and treating repeated paths elsewhere as duplicates.
             visited.add(key)
             included = resolved.read_text()
             return _resolve_includes(included, resolved.parent, visited, depth + 1)
@@ -143,6 +150,7 @@ def _resolve_includes(
     return _INCLUDE_RE.sub(_replace, content)
 
 
+# Load current-directory rule files by filename and expand includes; one bad file does not stop other rules.
 def _load_rules_dir(directory: Path) -> str:
     """Load all .md files from .noema/rules/ directory."""
     rules_dir = directory / ".noema" / "rules"
@@ -165,6 +173,7 @@ def _load_rules_dir(directory: Path) -> str:
         return ""
 
 
+# Collect CLAUDE.md up to the root, concatenate ancestors before the current directory, then append project rules.
 def load_claude_md() -> str:
     """Walk up from cwd collecting all CLAUDE.md files, resolving @includes."""
     parts: list[str] = []
@@ -190,6 +199,7 @@ def load_claude_md() -> str:
     return claude_md + rules
 
 
+# Gather the branch, latest five commits, and short status with per-command timeouts; omit Git context on failure.
 def get_git_context() -> str:
     """Get git branch, recent commits, and status."""
     try:
@@ -207,6 +217,7 @@ def get_git_context() -> str:
         return ""
 
 
+# Read module summaries dynamically and replace template placeholders so refreshed prompts reflect current capabilities.
 def build_system_prompt() -> str:
     """Build the full system prompt from embedded template + dynamic context."""
     from datetime import date
@@ -225,6 +236,7 @@ def build_system_prompt() -> str:
         if deferred_names else ""
     )
 
+    # Insert dynamic sections only during substitution; source comments inside the template literal would alter model behavior.
     replacements = {
         "{{cwd}}": str(Path.cwd()),
         "{{date}}": today,

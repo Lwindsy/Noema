@@ -1,3 +1,8 @@
+# Online evaluation: provenance audit -> replay samples -> rule compilation -> historical scoring -> candidate replay -> champion selection.
+# mutate_dev compares candidates; promotion_test provides a separate evaluation set for the winner.
+# Historical scoring does not rerun the main agent; candidate replay generates text through side_query without real tools.
+# The online-eval champion is an evaluation snapshot; saving it does not replace the active skill file.
+
 from __future__ import annotations
 
 import hashlib
@@ -35,10 +40,12 @@ _RE_CONCLUSION = re.compile(r"(?i)\b(tl;dr|answer|conclusion|bottom line)\b|结�
 _RE_PARAGRAPH_LIMIT = re.compile(r"(不超过|少于|最多|within|less than|at most)\s*(\d+)\s*(段|paragraph)")
 
 
+# Use UTC generation timestamps consistently for reports and evaluation artifacts.
 def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+# Read configuration, indexes, or the champion registry, falling back to a default structure on failure.
 def _read_json(path: Path, default: Any) -> Any:
     if not path.is_file():
         return default
@@ -48,6 +55,7 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
+# Read events or datasets line by line, tolerating errors and collecting only valid JSON objects.
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -64,11 +72,13 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+# Write readable JSON with stable key ordering for rules, summaries, and champion registration.
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+# Rewrite complete sample or judgment lists as one JSON object per line for later analysis.
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
@@ -76,6 +86,7 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
             f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+# Handle nonpositive denominators and round to four decimals; ratios and average scores are not clamped to [0, 1].
 def _ratio(numerator: int | float, denominator: int | float) -> float:
     denominator = float(denominator or 0)
     if denominator <= 0:
@@ -83,46 +94,57 @@ def _ratio(numerator: int | float, denominator: int | float) -> float:
     return round(float(numerator or 0) / denominator, 4)
 
 
+# Convert ratios to percentage strings only for display, preserving the stored numerical scale.
 def _pct(value: float) -> str:
     return f"{value * 100:.1f}%"
 
 
+# Hash JSON with stable key ordering for reproducible sample and version identifiers.
 def _stable_hash(value: Any) -> str:
     return hashlib.sha1(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+# Trim the name and derive a lineage directory id so evaluations for the same skill are grouped together.
 def _lineage_id_for_skill(skill_name: str) -> str:
     return "skill-" + _stable_hash({"name": str(skill_name or "").strip()})[:16]
 
 
+# Return the online evaluation root under the project's audit directory.
 def _online_eval_root() -> Path:
     return get_evolution_dir() / ONLINE_EVAL_DIR
 
 
+# Isolate replay sample pools by skill lineage.
 def _lineage_dataset_dir(lineage_id: str) -> Path:
     return _online_eval_root() / "datasets" / lineage_id
 
 
+# Isolate evaluation specifications, including rules, by lineage.
 def _lineage_eval_dir(lineage_id: str) -> Path:
     return _online_eval_root() / "evals" / lineage_id
 
 
+# Locate run outputs, judgments, and summaries using lineage and run ids.
 def _lineage_run_dir(lineage_id: str, run_id: str) -> Path:
     return _online_eval_root() / "runs" / lineage_id / run_id
 
 
+# Return the champion index shared by all lineages.
 def _champions_registry_path() -> Path:
     return _online_eval_root() / "champions.json"
 
 
+# Locate a lineage's champion JSON and readable skill snapshot.
 def _lineage_champion_dir(lineage_id: str) -> Path:
     return _online_eval_root() / "champions" / lineage_id
 
 
+# Collapse whitespace and lowercase text for heuristic trigger matching.
 def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip().lower())
 
 
+# Tolerate surrounding model explanations, but accept only dictionary-shaped JSON results.
 def _parse_json_object(text: str) -> dict[str, Any]:
     raw = str(text or "").strip()
     if not raw:
@@ -143,6 +165,7 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return {}
 
 
+# Group detailed actions into statistical categories, including add_denied under denied.
 def _action_bucket(action: str) -> str:
     raw = str(action or "none").strip().lower() or "none"
     if raw.endswith("_denied"):
@@ -152,6 +175,7 @@ def _action_bucket(action: str) -> str:
     return "other"
 
 
+# Find the last message of a given role for sample construction and evaluation.
 def _latest_message(messages: list[dict[str, Any]], role: str) -> str:
     wanted = str(role or "").strip().lower()
     for item in reversed(list(messages or [])):
@@ -160,6 +184,8 @@ def _latest_message(messages: list[dict[str, Any]], role: str) -> str:
     return ""
 
 
+# Keep only nonempty user
+# and assistant messages for stable replay content and sample hashes.
 def _normalized_messages(value: Any) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     if not isinstance(value, list):
@@ -174,6 +200,8 @@ def _normalized_messages(value: Any) -> list[dict[str, str]]:
     return out
 
 
+# Compile observable skill requirements into programmatic and optional model-judged rules, retaining at most eight.
+# The hard flag tracks hard failures; heuristic format checks do not guarantee semantic compliance.
 def _compile_eval_rules(skill: dict[str, Any], *, include_llm_rules: bool = False) -> list[dict[str, Any]]:
     corpus = "\n".join(
         [
@@ -185,6 +213,7 @@ def _compile_eval_rules(skill: dict[str, Any], *, include_llm_rules: bool = Fals
         ]
     )
     low = _normalize_text(corpus)
+    # Every skill gets a nonempty-answer rule; infer others from its name, description, triggers, and instructions.
     rules: list[dict[str, Any]] = [
         {
             "rule_id": "response_nonempty",
@@ -197,6 +226,7 @@ def _compile_eval_rules(skill: dict[str, Any], *, include_llm_rules: bool = Fals
     ]
 
     skill_requirement = _skill_alignment_requirement(skill)
+    # Delegate semantic alignment to a model judge, evaluating observable answers without requiring hidden tool traces.
     if include_llm_rules and skill_requirement:
         rules.append(
             {
@@ -313,6 +343,7 @@ def _compile_eval_rules(skill: dict[str, Any], *, include_llm_rules: bool = Fals
     return rules[:8]
 
 
+# Extract skill identity and instructions for the judge, limiting judgments to observable response requirements.
 def _skill_alignment_requirement(skill: dict[str, Any], *, max_chars: int = 3200) -> str:
     parts: list[str] = []
     name = str(skill.get("name") or "").strip()
@@ -345,6 +376,7 @@ def _skill_alignment_requirement(skill: dict[str, Any], *, max_chars: int = 3200
     )
 
 
+# Parse paragraph-count constraints in Chinese or English; return 0 if no upper limit is recognized.
 def _paragraph_limit(text: str) -> int:
     for match in _RE_PARAGRAPH_LIMIT.finditer(str(text or "")):
         try:
@@ -357,6 +389,7 @@ def _paragraph_limit(text: str) -> int:
     return 0
 
 
+# Run deterministic or heuristic text rules, returning a boolean and details without model calls.
 def _evaluate_rule(rule: dict[str, Any], response_text: str) -> dict[str, Any]:
     params = rule.get("params") if isinstance(rule.get("params"), dict) else {}
     mode = str(params.get("mode") or "").strip()
@@ -410,6 +443,7 @@ def _evaluate_rule(rule: dict[str, Any], response_text: str) -> dict[str, Any]:
     }
 
 
+# Reuse synchronous programmatic rules; use side_query for model rules, explicitly skipping them if unavailable.
 async def _evaluate_rule_async(
     rule: dict[str, Any],
     response_text: str,
@@ -440,6 +474,7 @@ async def _evaluate_rule_async(
             "passed": False,
             "details": {"error": "missing_requirement_text"},
         }
+    # Keep skipped rules marked as skipped with passed=False; summaries must not count them as passes.
     if side_query is None:
         return {
             "rule_id": rule.get("rule_id", ""),
@@ -490,6 +525,7 @@ async def _evaluate_rule_async(
     }
 
 
+# Read discoverable skill identity, content, and path as the baseline for rule compilation and candidate mutation.
 def _active_skill_snapshots() -> dict[str, dict[str, Any]]:
     try:
         from .skills import discover_skills
@@ -513,6 +549,7 @@ def _active_skill_snapshots() -> dict[str, dict[str, Any]]:
     return snapshots
 
 
+# Group online provenance events by skill name to avoid mixing replay evidence from different capabilities.
 def _rows_by_skill(provenance_rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in provenance_rows:
@@ -525,6 +562,7 @@ def _rows_by_skill(provenance_rows: list[dict[str, Any]]) -> dict[str, list[dict
     return grouped
 
 
+# Extract dialogue windows, deduplicate by content hash, and assign evaluation splits; optionally persist the sample pool.
 def _build_replay_pool(
     skill_name: str,
     rows: list[dict[str, Any]],
@@ -534,6 +572,7 @@ def _build_replay_pool(
 ) -> list[dict[str, Any]]:
     samples: dict[str, dict[str, Any]] = {}
 
+    # Require user content in a dialogue, then derive a stable sample id from the skill name and messages.
     def add_sample(source: dict[str, Any], source_kind: str) -> None:
         messages = _normalized_messages(source.get("messages"))
         if not messages or not _latest_message(messages, "user"):
@@ -569,6 +608,7 @@ def _build_replay_pool(
     return _freeze_replay_pool(skill_name=skill_name, samples=ordered)
 
 
+# Map sample ids reproducibly into [0, 1] without depending on per-run random seeds.
 def _split_score(sample_id: str) -> float:
     raw = str(sample_id or "")
     seed = raw[:8] if len(raw) >= 8 else _stable_hash(raw)[:8]
@@ -578,8 +618,10 @@ def _split_score(sample_id: str) -> float:
         return 0.0
 
 
+# Split development and promotion sets by stable scores; fill a missing side when at least two samples exist.
 def _assign_replay_splits(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = [dict(item) for item in samples]
+    # Use a lone sample for development; promotion checks will detect insufficient test evidence.
     if len(out) < 2:
         for item in out:
             item["split"] = "mutate_dev"
@@ -589,6 +631,7 @@ def _assign_replay_splits(samples: list[dict[str, Any]]) -> list[dict[str, Any]]
         score = _split_score(str(item.get("sample_id") or ""))
         item["split"] = "mutate_dev" if score < DEFAULT_DEV_SPLIT_RATIO else "promotion_test"
 
+    # Tiny proportional splits may populate one side only; backfill both sides when at least two samples are available.
     if not any(item.get("split") == "promotion_test" for item in out):
         out[-1]["split"] = "promotion_test"
     if not any(item.get("split") == "mutate_dev" for item in out):
@@ -596,6 +639,7 @@ def _assign_replay_splits(samples: list[dict[str, Any]]) -> list[dict[str, Any]]
     return out
 
 
+# Merge and persist existing and new samples, then split them together; tiny-pool backfill may change as the pool grows.
 def _freeze_replay_pool(*, skill_name: str, samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
     lineage_id = _lineage_id_for_skill(skill_name)
     path = _lineage_dataset_dir(lineage_id) / "replay_pool.jsonl"
@@ -620,11 +664,13 @@ def _freeze_replay_pool(*, skill_name: str, samples: list[dict[str, Any]]) -> li
             by_id[sample_id] = dict(item)
 
     frozen = sorted(by_id.values(), key=lambda item: (str(item.get("time") or ""), str(item.get("sample_id") or "")), reverse=True)
+    # Content ids remain stable, but split/backfill rules are reapplied; tiny-sample assignments are not always permanent.
     frozen = _assign_replay_splits(frozen)
     _write_jsonl(path, frozen)
     return frozen
 
 
+# Score historical assistant answers with programmatic rules: two points per passed hard rule, one per other rule.
 def _summarize_rule_outcomes(rules: list[dict[str, Any]], samples: list[dict[str, Any]]) -> dict[str, Any]:
     outcomes: list[dict[str, Any]] = []
     for sample in samples:
@@ -640,6 +686,7 @@ def _summarize_rule_outcomes(rules: list[dict[str, Any]], samples: list[dict[str
     return _summarize_outcomes_from_rows(rules=rules, samples=samples, outcomes=outcomes)
 
 
+# Evaluate all historical-answer rules asynchronously, attaching sample, split, and score metadata to each judgment.
 async def _summarize_rule_outcomes_async(
     rules: list[dict[str, Any]],
     samples: list[dict[str, Any]],
@@ -666,6 +713,7 @@ async def _summarize_rule_outcomes_async(
     return _summarize_outcomes_from_rows(rules=rules, samples=samples, outcomes=outcomes)
 
 
+# Summarize rules, hard failures, promotion data, and model judgments; average_score is per sample, not a pass rate.
 def _summarize_outcomes_from_rows(
     *,
     rules: list[dict[str, Any]],
@@ -704,6 +752,7 @@ def _summarize_outcomes_from_rows(
         "skipped_outcome_count": sum(1 for item in outcomes if item.get("skipped")),
         "passed_rules": passed,
         "total_score": total_score,
+        # Average each sample's accumulated rule score; hard rules weigh two, so the average can exceed one.
         "average_score": _ratio(total_score, max(1, len(samples))),
         "pass_rate": _ratio(passed, total),
         "hard_failures": len(hard_failed),
@@ -726,6 +775,7 @@ def _summarize_outcomes_from_rows(
     }
 
 
+# Shallow-copy a skill snapshot, replace its instructions, and tag the mutation while retaining the baseline.
 def _snapshot_with_instructions(snapshot: dict[str, Any], *, instructions: str, label: str) -> dict[str, Any]:
     out = dict(snapshot or {})
     out["instructions"] = str(instructions or "")
@@ -733,6 +783,7 @@ def _snapshot_with_instructions(snapshot: dict[str, Any], *, instructions: str, 
     return out
 
 
+# Append failure-specific constraints in a dedicated section without duplicating identical rule text.
 def _append_eval_guards(instructions: str, additions: list[str]) -> str:
     body = str(instructions or "").rstrip()
     clean = [str(item or "").strip() for item in additions if str(item or "").strip()]
@@ -748,14 +799,17 @@ def _append_eval_guards(instructions: str, additions: list[str]) -> str:
     return body
 
 
+# Derive candidate ids from lineage, label, and snapshot content for stable identity.
 def _candidate_variant_id(*, lineage_id: str, label: str, snapshot: dict[str, Any]) -> str:
     return f"candidate-{_stable_hash({'lineage_id': lineage_id, 'label': label, 'snapshot': snapshot})[:12]}"
 
 
+# Index rules by id so failure analysis can recover their original parameters quickly.
 def _rule_by_id(rules: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(rule.get("rule_id") or ""): rule for rule in rules if str(rule.get("rule_id") or "")}
 
 
+# Generate a bounded set of small mutations by adding constraints targeted at failed rules.
 def _build_heuristic_candidate_variants(
     *,
     lineage_id: str,
@@ -828,6 +882,7 @@ def _build_heuristic_candidate_variants(
     return variants
 
 
+# Ask the model to rewrite candidates using rules and failure summaries while preserving capability identity; ignore failures.
 async def _build_llm_candidate_variant_async(
     *,
     lineage_id: str,
@@ -879,6 +934,7 @@ async def _build_llm_candidate_variant_async(
     }
 
 
+# Replay text dialogue with candidate instructions as the system prompt, without the main runtime or real tools.
 async def _generate_variant_response_async(
     *,
     variant: dict[str, Any],
@@ -906,6 +962,7 @@ async def _generate_variant_response_async(
         return f"[candidate_response_failed: {exc}]"
 
 
+# Generate candidate answers per sample, score them with the same rules, and retain output and detailed audit judgments.
 async def _evaluate_generated_variant_async(
     *,
     variant: dict[str, Any],
@@ -948,6 +1005,7 @@ async def _evaluate_generated_variant_async(
     return outputs, outcomes, summary
 
 
+# Convert candidate scores into a consistent summary with averages, hard failures, and mutation sources.
 def _variant_summary_from_eval(variant: dict[str, Any], summary: dict[str, Any], sample_count: int) -> dict[str, Any]:
     return {
         "variant_id": variant.get("variant_id", ""),
@@ -965,6 +1023,7 @@ def _variant_summary_from_eval(variant: dict[str, Any], summary: dict[str, Any],
     }
 
 
+# Compare deduplicated candidates on development data; evaluate only the winner on promotion data and collect artifacts.
 async def _build_candidate_eval_bundle_async(
     *,
     lineage_id: str,
@@ -998,7 +1057,9 @@ async def _build_candidate_eval_bundle_async(
         if key in seen:
             continue
         seen.add(key)
+        # Evaluate identical instructions once, avoiding repeated model calls for candidates differing only in labels.
         deduped.append(variant)
+    # Rank candidates on development data, then test the winner on promotion data to reduce reuse of test results for selection.
     dev_samples = [sample for sample in replay_pool if sample.get("split") == "mutate_dev"] or list(replay_pool)
     test_samples = [sample for sample in replay_pool if sample.get("split") == "promotion_test"]
     outputs: list[dict[str, Any]] = []
@@ -1025,6 +1086,7 @@ async def _build_candidate_eval_bundle_async(
     )
     best_variant, best_dev_eval, best_dev_summary = scored[0]
     best_test_summary: dict[str, Any] = {}
+    # Without promotion data, retain an empty test summary so the candidate is not treated as independently tested.
     if test_samples:
         test_outputs, test_outcomes, test_eval = await _evaluate_generated_variant_async(
             variant=best_variant,
@@ -1046,6 +1108,7 @@ async def _build_candidate_eval_bundle_async(
     }
 
 
+# Check sample and retrieval counts first, then classify health from hard failures, pass rates, relevance, and usage.
 def _skill_status(
     *,
     replay_count: int,
@@ -1073,6 +1136,7 @@ def _skill_status(
         reasons.append(f"only {promotion_test_count} promotion-test sample(s)")
     if retrieved < min_retrieved:
         reasons.append(f"only {retrieved} retrieval judgment(s)")
+    # Collect insufficient-evidence reasons first; low sample/retrieval counts cannot establish health through quality thresholds.
     if reasons:
         return "incubating", reasons
 
@@ -1097,10 +1161,12 @@ def _skill_status(
     return "healthy", ["passes replay rules and usage gates"]
 
 
+# Identify runs using UTC time to the second and a lineage suffix for output directories.
 def _run_id(lineage_id: str) -> str:
     return f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{str(lineage_id or '')[-6:]}"
 
 
+# Wrap historical-answer scores for the active version as a baseline, distinct from newly generated candidate answers.
 def _variant_summary(
     *,
     skill_name: str,
@@ -1125,6 +1191,7 @@ def _variant_summary(
     }
 
 
+# Read the current champion for a lineage from the global registry.
 def _load_champion(lineage_id: str) -> dict[str, Any]:
     registry = _read_json(_champions_registry_path(), {"champions": {}})
     if not isinstance(registry, dict):
@@ -1134,6 +1201,7 @@ def _load_champion(lineage_id: str) -> dict[str, Any]:
     return dict(item or {}) if isinstance(item, dict) else {}
 
 
+# Update the registry, lineage JSON, and readable SKILL.md snapshot without changing the active skill directory.
 def _set_champion(lineage_id: str, payload: dict[str, Any]) -> None:
     path = _champions_registry_path()
     registry = _read_json(path, {"version": 1, "champions": {}})
@@ -1152,6 +1220,7 @@ def _set_champion(lineage_id: str, payload: dict[str, Any]) -> None:
         _write_champion_skill_file(champion_dir / "SKILL.md", snapshot)
 
 
+# Export a readable skill file from the snapshot as an evaluation artifact.
 def _write_champion_skill_file(path: Path, snapshot: dict[str, Any]) -> None:
     name = str(snapshot.get("name") or "unnamed-skill").strip()
     description = str(snapshot.get("description") or "").strip()
@@ -1167,6 +1236,7 @@ def _write_champion_skill_file(path: Path, snapshot: dict[str, Any]) -> None:
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
+# Reject promotion with insufficient samples or observation status; healthy candidates must improve average score without more hard failures.
 def _promotion_decision(
     *,
     status: str,
@@ -1194,6 +1264,7 @@ def _promotion_decision(
         }
 
     previous_summary = champion.get("summary") if isinstance(champion.get("summary"), dict) else {}
+    # The first healthy version can establish a champion; replacements must also meet score-gain and hard-failure thresholds.
     if not previous_summary:
         return {
             "promoted": True,
@@ -1226,6 +1297,8 @@ def _promotion_decision(
     }
 
 
+# Save sample references, rules, answers, and judgments; select a promotion summary and update the evaluation champion.
+# Use a candidate for promotion only if its development summary beats the active version's historical aggregate and it has a promotion summary.
 def _persist_eval_artifacts(
     *,
     skill_name: str,
@@ -1251,6 +1324,7 @@ def _persist_eval_artifacts(
 
     run_id = _run_id(lineage_id)
     run_dir = _lineage_run_dir(lineage_id, run_id)
+    # The active version retains historical answers; generated candidate answers carry separate response_source and variant_id fields.
     outputs = [
         {
             "sample_id": sample.get("sample_id", ""),
@@ -1318,6 +1392,7 @@ def _persist_eval_artifacts(
         >= float(candidate_summary.get("average_score", 0.0) or 0.0) + DEFAULT_MIN_SCORE_DELTA
         and int(best_dev_summary.get("hard_failures", 0) or 0) <= int(candidate_summary.get("hard_failures", 0) or 0)
     )
+    # Replace the active promotion candidate with the mutated version only after development improvement and promotion-set evaluation.
     if best_variant and best_test_summary and candidate_beats_current:
         promotion_candidate = dict(best_test_summary)
         promotion_snapshot = best_variant.get("snapshot") if isinstance(best_variant.get("snapshot"), dict) else snapshot
@@ -1327,6 +1402,7 @@ def _persist_eval_artifacts(
         candidate=promotion_candidate,
         champion=champion_before,
     )
+    # Update only evaluation registries and snapshots; do not call evolve_skill_file or overwrite the active skill.
     if promotion.get("promoted"):
         _set_champion(
             lineage_id,
@@ -1382,6 +1458,7 @@ def _persist_eval_artifacts(
     }
 
 
+# Combine audits, usage, and definitions to build samples, score skills, evaluate candidates, and optionally persist results.
 async def _evaluate_online_skill_evolution_core(
     *,
     min_replay_samples: int = DEFAULT_MIN_REPLAY_SAMPLES,
@@ -1428,6 +1505,7 @@ async def _evaluate_online_skill_evolution_core(
                 }
             )
 
+    # Include both current definitions and historically observed skills to show unobserved or archived capabilities.
     all_names = set(active_skills)
     if isinstance(provenance_index, dict):
         all_names.update(str(name) for name in provenance_index if str(name).strip())
@@ -1629,6 +1707,7 @@ async def _evaluate_online_skill_evolution_core(
     return report
 
 
+# The synchronous entry uses asyncio.run for programmatic evaluation; callers with an event loop should use the async entry.
 def evaluate_online_skill_evolution(
     *,
     min_replay_samples: int = DEFAULT_MIN_REPLAY_SAMPLES,
@@ -1658,6 +1737,7 @@ def evaluate_online_skill_evolution(
     )
 
 
+# The async entry enables model judging and candidate-answer generation when side_query is provided.
 async def evaluate_online_skill_evolution_async(
     *,
     side_query: SideQuery | None = None,
@@ -1684,11 +1764,13 @@ async def evaluate_online_skill_evolution_async(
     )
 
 
+# Show attention-needed statuses first, placing problematic skills before healthy ones.
 def _status_rank(status: str) -> int:
     order = {"watch": 0, "incubating": 1, "unobserved": 2, "pruned": 3, "healthy": 4}
     return order.get(str(status or ""), 9)
 
 
+# Show a few failed rules and reasons instead of repeating complete judgment records in terminal summaries.
 def _format_eval_failure_summary(eval_data: dict[str, Any], *, limit: int = 2) -> str:
     failures = eval_data.get("failures") if isinstance(eval_data.get("failures"), list) else []
     parts: list[str] = []
@@ -1706,6 +1788,7 @@ def _format_eval_failure_summary(eval_data: dict[str, Any], *, limit: int = 2) -
     return "; ".join(parts)
 
 
+# Format evaluation reports for the terminal; generate one synchronously when none is supplied.
 def format_online_skill_eval(report: dict[str, Any] | None = None) -> str:
     report = report or evaluate_online_skill_evolution()
     aggregate = report.get("aggregate") if isinstance(report.get("aggregate"), dict) else {}
@@ -1808,6 +1891,7 @@ def format_online_skill_eval(report: dict[str, Any] | None = None) -> str:
     return "\n".join(lines)
 
 
+# Generate a report asynchronously with optional model judgments, then reuse synchronous formatting.
 async def format_online_skill_eval_async(
     *,
     side_query: SideQuery | None = None,

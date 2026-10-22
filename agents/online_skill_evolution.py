@@ -1,3 +1,7 @@
+# Online learning has two stages: the extractor proposes candidates from user evidence; the maintainer selects add/merge/discard.
+# The runtime injects side_query; this module owns no model client. Call confirm_write immediately before writing.
+# Record provenance for all outcomes, including empty extraction, denial, and failure, to trace learning sources later.
+
 from __future__ import annotations
 
 import json
@@ -10,6 +14,7 @@ SideQuery = Callable[[str, str], Awaitable[str]]
 ConfirmWrite = Callable[[str], Awaitable[bool]]
 
 
+# Store reusable rules before persistence; evidence explains the user input supporting them.
 @dataclass
 class OnlineSkillCandidate:
     name: str
@@ -20,6 +25,7 @@ class OnlineSkillCandidate:
     tags: list[str] = field(default_factory=list)
 
 
+# Parse the whole response, then try extracting brace-delimited JSON; return an empty object on failure for caller fallback.
 def _parse_json_object(text: str) -> dict[str, Any]:
     raw = str(text or "").strip()
     if not raw:
@@ -38,11 +44,13 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return {}
 
 
+# Normalize case and separators while preserving Chinese for exact skill-identity comparison.
 def _normalize_identity(text: str) -> str:
     raw = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", " ", str(text or "").lower())
     return re.sub(r"\s+", " ", raw).strip()
 
 
+# Combine candidate identity, triggers, and instructions for duplicate retrieval against existing skills.
 def _candidate_search_text(candidate: OnlineSkillCandidate) -> str:
     return "\n".join(
         [
@@ -55,6 +63,7 @@ def _candidate_search_text(candidate: OnlineSkillCandidate) -> str:
     )
 
 
+# Require name, description, and instructions, accepting alternative field spellings and textual or list-form tags.
 def _coerce_candidate(obj: dict[str, Any]) -> OnlineSkillCandidate | None:
     name = str(obj.get("name") or "").strip()
     description = str(obj.get("description") or "").strip()
@@ -78,6 +87,7 @@ def _coerce_candidate(obj: dict[str, Any]) -> OnlineSkillCandidate | None:
     )
 
 
+# Ask the auxiliary model for at most one candidate; consume only the first skills entry and abandon invalid first entries.
 async def extract_online_skill_candidate(
     *,
     messages: list[dict[str, Any]],
@@ -108,12 +118,14 @@ async def extract_online_skill_candidate(
     skills = parsed.get("skills")
     if not isinstance(skills, list) or not skills:
         return None
+    # Consume at most one candidate so a dialogue window does not automatically produce many low-quality skills.
     first = skills[0]
     if not isinstance(first, dict):
         return None
     return _coerce_candidate(first)
 
 
+# Compare normalized names, descriptions, and triggers; return the target name for any nonempty exact identity overlap.
 def _exact_identity_match(candidate: OnlineSkillCandidate, skills: list[Any]) -> str:
     candidate_ids = {
         _normalize_identity(candidate.name),
@@ -133,6 +145,8 @@ def _exact_identity_match(candidate: OnlineSkillCandidate, skills: list[Any]) ->
     return ""
 
 
+# Combine exact identity, retrieval, and model decisions to add, merge, or discard, confirming through a callback before writing.
+# Exact identity forces a merge; high similarity can change add to merge to reduce duplicate capabilities.
 async def maintain_online_skill_candidate(
     *,
     candidate: OnlineSkillCandidate,
@@ -184,6 +198,7 @@ async def maintain_online_skill_candidate(
     action = str(decision.get("action") or "").strip().lower()
     target_skill = str(decision.get("target_skill") or "").strip()
 
+    # Certain identity overlap overrides the model's add decision; feedback for the same capability should join its existing definition.
     if exact_target:
         action = "merge"
         target_skill = exact_target
@@ -202,6 +217,7 @@ async def maintain_online_skill_candidate(
         return {"ok": True, "action": "discard", "skill": "", "decision": decision}
 
     write_summary = f"online skill evolution: {action} {target_skill or candidate.name}"
+    # Ask the caller only immediately before writing; discarding a candidate does not require write permission.
     if confirm_write is not None and not await confirm_write(write_summary):
         return {
             "ok": False,
@@ -242,6 +258,7 @@ async def maintain_online_skill_candidate(
     return {"action": "add", "candidate": asdict(candidate), "decision": decision, **result}
 
 
+# Chain extraction and maintenance, recording success, empty candidates, and exceptions as auditable online events.
 async def online_ingest(
     *,
     messages: list[dict[str, Any]],
@@ -271,6 +288,7 @@ async def online_ingest(
         )
         return result
 
+    # Having no reusable rule is a normal learning result; record a none event for acceptance-rate statistics.
     if candidate is None:
         result = {"ok": True, "action": "none"}
         record_online_provenance(
@@ -304,6 +322,7 @@ async def online_ingest(
     return result
 
 
+# Judge retrieval relevance and actual use separately; without a model, name mentions provide only a weak usage signal.
 async def judge_retrieved_skill_usage(
     *,
     hits: list[dict[str, Any]],
@@ -313,6 +332,7 @@ async def judge_retrieved_skill_usage(
 ) -> list[dict[str, Any]]:
     if not hits:
         return []
+    # The weak fallback checks only name mentions and cannot establish semantic relevance.
     if side_query is None:
         assistant_lower = assistant_text.lower()
         return [

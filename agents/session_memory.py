@@ -1,3 +1,7 @@
+# Session-folding adapter: transcribe both protocols and validate the folding model's three-layer state.
+# episode holds tasks and completed events, working holds the current goal and next step, and tool holds tool experience.
+# Folding replaces current session history without directly creating long-term memory entries or new skills.
+
 """Session-scoped structured memory folding for conversation compaction."""
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ Guidelines:
 - If a field has no data, use an empty string or empty array rather than inventing details."""
 
 
+# Retain both ends of long text to preserve initial constraints and recent progress instead of losing the current task state.
 def _clip(text: str, limit: int = MAX_BLOCK_CHARS) -> str:
     text = str(text or "")
     if len(text) <= limit:
@@ -60,6 +65,7 @@ def _clip(text: str, limit: int = MAX_BLOCK_CHARS) -> str:
     return text[:keep] + f"\n\n[... clipped {len(text) - keep * 2} chars ...]\n\n" + text[-keep:]
 
 
+# Normalize strings and blocks; include tool names, call ids, arguments, and results explicitly in the transcript.
 def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -91,12 +97,14 @@ def _content_text(content: Any) -> str:
     return ""
 
 
+# Skip system prompts, preserve content and tool-call associations, and limit individual blocks and total transcript size.
 def build_openai_transcript(messages: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for i, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "unknown")
+        # The runtime retains system prompts separately, so including them again would waste the folding summary budget.
         if role == "system":
             continue
         lines = [f"## Message {i} ({role})"]
@@ -121,6 +129,7 @@ def build_openai_transcript(messages: list[dict[str, Any]]) -> str:
     return _clip("\n\n".join(parts), MAX_TRANSCRIPT_CHARS)
 
 
+# Convert block messages into a role-ordered transcript while preserving tool-call/result association ids.
 def build_anthropic_transcript(messages: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for i, msg in enumerate(messages):
@@ -133,6 +142,7 @@ def build_anthropic_transcript(messages: list[dict[str, Any]]) -> str:
     return _clip("\n\n".join(parts), MAX_TRANSCRIPT_CHARS)
 
 
+# Put the transcript in a separate user request from the system prompt describing the output schema.
 def build_folding_user_prompt(transcript: str) -> str:
     return (
         "Compact the following coding-agent conversation into the required structured session memory JSON.\n\n"
@@ -141,6 +151,7 @@ def build_folding_user_prompt(transcript: str) -> str:
     )
 
 
+# Remove possible code fences and explanations to extract an object string parseable by json.loads.
 def _extract_json_text(text: str) -> str:
     text = str(text or "").strip()
     fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
@@ -150,14 +161,17 @@ def _extract_json_text(text: str) -> str:
     return obj.group(0).strip() if obj else text
 
 
+# Replace non-list fields with empty lists so malformed output does not break rendering.
 def _as_list(value: Any) -> list:
     return value if isinstance(value, list) else []
 
 
+# Replace non-dictionary fields with empty objects to build the three-layer state using a consistent schema.
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+# Require a top-level JSON object, then normalize fields into stable strings, lists, and dictionaries.
 def parse_folded_memory(text: str) -> dict[str, Any]:
     parsed = json.loads(_extract_json_text(text))
     if not isinstance(parsed, dict):
@@ -167,6 +181,7 @@ def parse_folded_memory(text: str) -> dict[str, Any]:
     working = _as_dict(parsed.get("working_memory"))
     tool = _as_dict(parsed.get("tool_memory"))
 
+    # Output only the agreed three-layer fields and discard extra keys; list entries are not individually schema-validated here.
     return {
         "episode_memory": {
             "task_description": str(episode.get("task_description") or ""),
@@ -185,6 +200,7 @@ def parse_folded_memory(text: str) -> dict[str, Any]:
     }
 
 
+# When structured generation fails, retain a truncated transcript and explicit fallback status without inventing events.
 def fallback_folded_memory(transcript: str) -> dict[str, Any]:
     return {
         "episode_memory": {
@@ -201,6 +217,7 @@ def fallback_folded_memory(transcript: str) -> dict[str, Any]:
     }
 
 
+# Wrap structured state as replacement history and remind the model to verify actual files and environment before continuing.
 def format_folded_memory(memory: dict[str, Any]) -> str:
     return (
         "<session-folded-memory>\n"
