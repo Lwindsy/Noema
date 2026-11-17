@@ -175,3 +175,27 @@ def test_budget_stops_scheduling_and_keeps_complete_pairs(tmp_path, monkeypatch)
     calls.clear()
     rg.main(args[:-3] + ["--budget-usd", "5.5", "--no-mcp"])
     assert calls == [("t2", "fold"), ("t2", "nofold")]
+
+
+def test_compare_runs_pairs_arms_on_common_tasks(tmp_path, monkeypatch):
+    import eval.run_gaia as rg
+
+    monkeypatch.setattr(rg, "RUNS_DIR", tmp_path)
+
+    def put(run, mode, tid, correct, turns=5, folds=0):
+        _write(tmp_path / run / mode / tid / "result.json", {
+            "task_id": tid, "correct": correct, "turns": turns, "input_tokens": 1000, "output_tokens": 10,
+            "peak_input_tokens": 500, "folds": folds, "status": "ok", "forced_final": False})
+
+    for tid, a, b in [("t1", True, True), ("t2", True, False), ("t3", False, True), ("t4", False, False)]:
+        put("pilot", "fold", tid, a, folds=1)
+        put("gated", "fold", tid, b)
+    put("pilot", "fold", "only_in_pilot", True)
+    out = rg.compare_runs(["pilot:fold", "gated"], price_in=0.1, price_out=0.5)
+    assert out["n"] == 4
+    assert out["arms"]["pilot:fold"]["correct"] == 2 and out["arms"]["gated:fold"]["correct"] == 2
+    assert out["arms"]["pilot:fold"]["tasks_with_fold"] == 4
+    (pair,) = out["pairs"]
+    assert (pair["both"], pair["a_only"], pair["b_only"], pair["neither"]) == (1, 1, 1, 1)
+    restricted = rg.compare_runs(["pilot:fold", "gated"], ids={"t1", "t2"})
+    assert restricted["n"] == 2

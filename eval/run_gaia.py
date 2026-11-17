@@ -825,6 +825,77 @@ def build_report(run_dir: Path, price_in: float | None = None, price_out: float 
     return report
 
 
+def _load_mode_results(spec: str) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Load results for ``run`` or ``run:mode`` (mode defaults to fold)."""
+    run, _, mode = spec.partition(":")
+    mode = mode or "fold"
+    rows: dict[str, dict[str, Any]] = {}
+    for path in (RUNS_DIR / run / mode).glob("*/result.json"):
+        r = _read_json(path)
+        rows[r["task_id"]] = r
+    if not rows:
+        raise SystemExit(f"No results for {spec!r} under {RUNS_DIR}")
+    return f"{run}:{mode}", rows
+
+
+def compare_runs(specs: list[str], ids: set[str] | None = None, price_in: float | None = None,
+                 price_out: float | None = None) -> dict[str, Any]:
+    """Paired comparison of several run:mode result sets on their common tasks."""
+    loaded = [_load_mode_results(s) for s in specs]
+    common = set.intersection(*(set(rows) for _, rows in loaded))
+    if ids:
+        common &= ids
+    tasks = sorted(common)
+    out: dict[str, Any] = {"n": len(tasks), "arms": {}, "pairs": []}
+    md = [f"# Paired comparison on {len(tasks)} common tasks", "",
+          "| Arm | Pass@1 | 95% CI | Avg turns | Avg in tok | Avg out tok | Avg peak ctx | Folded tasks | Refused folds | Overflow | Timeout | Forced | Cost |",
+          "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for label, rows in loaded:
+        rs = [rows[t] for t in tasks]
+        k = sum(r["correct"] for r in rs)
+        lo, hi = _wilson(k, len(rs))
+        cost = sum(task_cost(r, price_in, price_out) for r in rs) if price_in is not None and price_out is not None else None
+        arm = {
+            "correct": k, "pass_at_1": k / len(rs) if rs else 0.0, "ci95": [lo, hi],
+            "avg_turns": _mean([r["turns"] for r in rs]),
+            "avg_input_tokens": _mean([r["input_tokens"] for r in rs]),
+            "avg_output_tokens": _mean([r["output_tokens"] for r in rs]),
+            "avg_peak_input_tokens": _mean([r.get("peak_input_tokens", 0) for r in rs]),
+            "tasks_with_fold": sum(r["folds"] > 0 for r in rs),
+            "fold_refusals": sum(r.get("fold_refusals", 0) or 0 for r in rs),
+            "overflow": sum(r["status"] == "context_overflow" for r in rs),
+            "timeout": sum(r["status"] == "timeout" for r in rs),
+            "forced_final": sum(bool(r.get("forced_final")) for r in rs),
+            "cost_usd": cost,
+        }
+        out["arms"][label] = arm
+        md.append(f"| {label} | **{100 * arm['pass_at_1']:.1f}%** ({k}) | {100 * lo:.1f}-{100 * hi:.1f}% | "
+                  f"{arm['avg_turns']:.1f} | {arm['avg_input_tokens']:,.0f} | {arm['avg_output_tokens']:,.0f} | "
+                  f"{arm['avg_peak_input_tokens']:,.0f} | {arm['tasks_with_fold']} | {arm['fold_refusals']} | "
+                  f"{arm['overflow']} | {arm['timeout']} | {arm['forced_final']} | "
+                  f"{'$%.3f' % cost if cost is not None else '-'} |")
+    md += ["", "| A vs B | both | A only | B only | neither | McNemar p |", "|---|---:|---:|---:|---:|---:|"]
+    for i in range(len(loaded)):
+        for j in range(i + 1, len(loaded)):
+            (la, a), (lb, b) = loaded[i], loaded[j]
+            both = sum(a[t]["correct"] and b[t]["correct"] for t in tasks)
+            a_only = sum(a[t]["correct"] and not b[t]["correct"] for t in tasks)
+            b_only = sum(b[t]["correct"] and not a[t]["correct"] for t in tasks)
+            p = _mcnemar_exact(a_only, b_only)
+            out["pairs"].append({"a": la, "b": lb, "both": both, "a_only": a_only, "b_only": b_only,
+                                 "neither": len(tasks) - both - a_only - b_only, "mcnemar_p": p})
+            md.append(f"| {la} vs {lb} | {both} | {a_only} | {b_only} | {len(tasks) - both - a_only - b_only} | {p:.3f} |")
+    out["markdown"] = "\n".join(md)
+    return out
+
+
+def cmd_compare(args: argparse.Namespace) -> None:
+    ids = None
+    if args.ids_file:
+        ids = {line.strip() for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines() if line.strip()}
+    print(compare_runs(args.runs, ids, args.price_in, args.price_out)["markdown"])
+
+
 def cmd_report(args: argparse.Namespace) -> None:
     run_dir = RUNS_DIR / args.name
     if not (run_dir / "manifest.json").exists():
@@ -879,6 +950,13 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--cache-write-mult", type=float, default=1.25)
     rep.add_argument("--cache-read-mult", type=float, default=0.1)
     rep.set_defaults(func=cmd_report)
+
+    cmp_ = sub.add_parser("compare", help="Paired comparison across runs, e.g. pilot:fold gated96:fold")
+    cmp_.add_argument("--runs", nargs="+", required=True, help="run or run:mode (mode defaults to fold)")
+    cmp_.add_argument("--ids-file", default=None, help="Restrict to these task ids")
+    cmp_.add_argument("--price-in", type=float, default=None)
+    cmp_.add_argument("--price-out", type=float, default=None)
+    cmp_.set_defaults(func=cmd_compare)
 
     wk = sub.add_parser("worker", help=argparse.SUPPRESS)
     wk.add_argument("--input", required=True)
