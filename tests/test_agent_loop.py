@@ -109,3 +109,17 @@ def test_compact_context_tool_folds_history(env, protocol):
     last_msgs = [m for m in mock.requests[-1]["messages"] if m.get("role") != "system"]
     assert len(last_msgs) <= 3
     assert agent._folded_session_memories[0]["trigger"] == "tool"
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_side_query_tokens_are_counted(env, protocol):
+    # Folding calls a side query (mock usage: 7777 in / 333 out); it is billed, so it must count.
+    agent, mock = env(protocol, [
+        {"tool_calls": [("run_shell", {"command": "echo step1"})], "input_tokens": 100},
+        {"tool_calls": [("compact_context", {"reason": "test"})], "input_tokens": 100},
+        {"text": "done", "input_tokens": 100},
+    ])
+    _chat(agent, "go")
+    assert mock.side_queries >= 1
+    assert agent.total_input_tokens >= 300 + 7777
+    assert agent.total_output_tokens >= 30 + 333

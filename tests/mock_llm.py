@@ -135,7 +135,7 @@ class MockLLM:
                         "id": "s", "object": "chat.completion", "created": 0, "model": "mock",
                         "choices": [{"index": 0, "finish_reason": "stop",
                                      "message": {"role": "assistant", "content": "[]"}}],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                        "usage": {"prompt_tokens": 7777, "completion_tokens": 333, "total_tokens": 8110},
                     })
                 err = validate_openai(req["messages"])
                 if err:
@@ -175,7 +175,7 @@ class MockLLM:
                     return self._json(200, {
                         "id": "msg_s", "type": "message", "role": "assistant", "model": "mock",
                         "content": [{"type": "text", "text": "[]"}], "stop_reason": "end_turn",
-                        "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+                        "stop_sequence": None, "usage": {"input_tokens": 7777, "output_tokens": 333},
                     })
                 err = validate_anthropic(req["messages"])
                 if err:

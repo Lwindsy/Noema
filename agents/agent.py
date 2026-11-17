@@ -401,6 +401,7 @@ class Agent:
                     model=model, max_tokens=max(1, int(max_tokens)), system=system,
                 messages=[{"role": "user", "content": user_message}],
                 )
+                self._record_side_usage(getattr(resp, "usage", None), anthropic=True)
                 text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
                 if not text.strip():
                     block_types = [str(getattr(b, "type", "")) for b in getattr(resp, "content", [])]
@@ -426,6 +427,7 @@ class Agent:
                     ],
 
                 )
+                self._record_side_usage(getattr(resp, "usage", None), anthropic=False)
                 if not resp.choices:
                     logging.warning("side_query returned no OpenAI-compatible choices: model=%s", model)
                     return ""
@@ -878,6 +880,21 @@ class Agent:
     def _print_cost(self) -> None:
         cost, priced = self._cost_estimate()
         print_cost(self.total_input_tokens, self.total_output_tokens, cost, priced, self.total_cache_read_tokens)
+
+    def _record_side_usage(self, usage: Any, *, anthropic: bool) -> None:
+        """Side queries (fold summaries, memory selection) are billed too, so count them."""
+        if usage is None:
+            return
+        if anthropic:
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            self.total_input_tokens += (getattr(usage, "input_tokens", 0) or 0) + cache_read + cache_write
+            self.total_cache_read_tokens += cache_read
+            self.total_cache_write_tokens += cache_write
+            self.total_output_tokens += getattr(usage, "output_tokens", 0) or 0
+        else:
+            self.total_input_tokens += getattr(usage, "prompt_tokens", 0) or 0
+            self.total_output_tokens += getattr(usage, "completion_tokens", 0) or 0
 
     async def aclose(self) -> None:
         """Finish background work and shut MCP servers down while the event loop still runs."""
