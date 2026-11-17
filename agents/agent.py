@@ -20,6 +20,7 @@ import anthropic
 import openai
 
 from agents.mcp_client import McpManager
+from agents.pricing import estimate_cost
 from agents.memory import MemoryPrefetch, start_memory_prefetch, format_memories_for_injection
 from agents.prompt import build_system_prompt
 from agents.session_memory import (
@@ -113,6 +114,7 @@ SNIPPABLE_TOOLS = {"read_file", "grep_search", "list_files", "run_shell"}
 MICROCOMPACT_IDLE_S = 5 * 60  # 5 minutes
 
 KEEP_RECENT_RESULTS = 3
+TOOL_ABORTED_RESULT = "Tool execution aborted before this call ran."
 
 
 
@@ -141,6 +143,69 @@ def _to_openai_tools(tools: list[ToolDef]) -> list[dict]:
         }
         for t in tools
     ]
+
+
+def _prompt_cache_enabled(api_base: str | None, anthropic_base_url: str | None) -> bool:
+    """NOEMA_PROMPT_CACHE=1/0 forces caching on/off. By default it is on only for the official
+    Anthropic API, because some Anthropic-compatible gateways reject `cache_control`."""
+    raw = (os.environ.get("NOEMA_PROMPT_CACHE") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if api_base:  # OpenAI-compatible: providers cache prefixes automatically, nothing to mark.
+        return False
+    return not anthropic_base_url or "anthropic.com" in anthropic_base_url
+
+
+_EPHEMERAL = {"type": "ephemeral"}
+
+
+def _apply_anthropic_cache_breakpoints(params: dict) -> None:
+    """Mark tools, system and the newest stored history block as cache breakpoints (3 of 4).
+
+    The next request's breakpoint lands a few blocks later; its 20-position lookback finds this
+    one, so the whole previous prefix is read from cache instead of re-billed at full price.
+    Only copies of the request payload are modified, never the stored history.
+    """
+    tools = params.get("tools") or []
+    if tools:
+        params["tools"] = tools[:-1] + [{**tools[-1], "cache_control": _EPHEMERAL}]
+    system = params.get("system")
+    if isinstance(system, str) and system:
+        params["system"] = [{"type": "text", "text": system, "cache_control": _EPHEMERAL}]
+    messages = list(params.get("messages") or [])
+    if messages:
+        last = dict(messages[-1])
+        content = last.get("content")
+        if isinstance(content, str) and content:
+            last["content"] = [{"type": "text", "text": content, "cache_control": _EPHEMERAL}]
+        elif isinstance(content, list) and content:
+            last["content"] = content[:-1] + [{**content[-1], "cache_control": _EPHEMERAL}]
+        messages[-1] = last
+        params["messages"] = messages
+
+
+def _with_runtime_guidance(messages: list, guidance: str, *, openai_format: bool) -> list:
+    """Return a copy of ``messages`` with per-turn runtime guidance appended to the tail."""
+    if not guidance or not messages:
+        return messages
+    messages = list(messages)
+    last = dict(messages[-1])
+    if openai_format:
+        if last.get("role") == "user" and isinstance(last.get("content"), str):
+            last["content"] = last["content"] + "\n\n" + guidance
+            messages[-1] = last
+        else:
+            messages.append({"role": "user", "content": guidance})
+        return messages
+    if last.get("role") != "user":
+        return messages
+    content = last.get("content")
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+    last["content"] = blocks + [{"type": "text", "text": guidance}]
+    messages[-1] = last
+    return messages
 
 
 # Store protocol clients, tools, message history, and runtime state for one session.
@@ -176,6 +241,11 @@ class Agent:
 
         self.total_input_tokens = 0
         self.total_output_tokens = 0
+        # Subsets of total_input_tokens served from / written to the provider's prompt cache.
+        self.total_cache_read_tokens = 0
+        self.total_cache_write_tokens = 0
+        self._runtime_guidance = ""
+        self._prompt_cache_enabled = _prompt_cache_enabled(api_base, anthropic_base_url)
         self.last_input_token_count = 0
         self.current_turns = 0
         self.last_api_call_time = 0
@@ -525,7 +595,10 @@ class Agent:
             self._system_prompt = self._base_system_prompt + self._build_plan_mode_prompt()
         else:
             self._system_prompt = self._base_system_prompt
-        self._system_prompt += self._build_fold_guidance_section()
+        # Per-turn guidance (utilization, error streaks) changes every request. Keeping it out of
+        # the system prompt keeps the cached prefix (tools -> system -> history) byte-stable;
+        # it is appended to the tail of each request instead, see _with_runtime_guidance.
+        self._runtime_guidance = self._build_fold_guidance_section().strip()
         if self.use_openai and self._openai_messages:
             self._openai_messages[0]["content"] = self._system_prompt
 
@@ -780,6 +853,8 @@ class Agent:
             self._openai_messages.append({"role": "system", "content":self._system_prompt})
         self.total_input_tokens = 0
         self.total_output_tokens = 0
+        self.total_cache_read_tokens = 0
+        self.total_cache_write_tokens = 0
         self.last_input_token_count = 0
         print_info("Conversation cleared.")
 
@@ -794,7 +869,23 @@ class Agent:
     # Get the current cost.
     # Estimate cost using fixed input/output prices from the code, without querying live model pricing.
     def _get_current_cost_usd(self) -> float:
-        return (self.total_input_tokens / 1_000_000) * 3 + (self.total_output_tokens / 1_000_000) * 15
+        return self._cost_estimate()[0]
+
+    def _cost_estimate(self) -> tuple[float, bool]:
+        return estimate_cost(self.model, self.total_input_tokens, self.total_output_tokens,
+                             self.total_cache_read_tokens, self.total_cache_write_tokens)
+
+    def _print_cost(self) -> None:
+        cost, priced = self._cost_estimate()
+        print_cost(self.total_input_tokens, self.total_output_tokens, cost, priced, self.total_cache_read_tokens)
+
+    async def aclose(self) -> None:
+        """Finish background work and shut MCP servers down while the event loop still runs."""
+        await self.drain_background_skill_tasks()
+        try:
+            await self._mcp_manager.disconnect_all()
+        except Exception:
+            pass
 
     # Check the budget.
     # Check accumulated cost and tool-call rounds; return a structured result shared by both protocol loops.
@@ -1370,6 +1461,100 @@ class Agent:
             print_sub_agent_end(agent_type, description)
             return f"Sub-agent error: {e}"
 
+    # ------------------------------------------------------------------ #
+    # Shared tool dispatch, used by both protocol loops
+    # ------------------------------------------------------------------ #
+    async def _dispatch_tool_calls(
+        self,
+        calls: list[dict[str, Any]],
+        early_executions: dict[str, asyncio.Task] | None = None,
+    ) -> tuple[dict[str, str], str | None]:
+        """Check permissions for, then execute, the tool calls of one model turn.
+
+        ``calls`` are provider-neutral dicts ``{"id", "name", "input"}``. Returns
+        ``(results_by_call_id, reset_text)``. ``reset_text`` is set when a tool
+        (``compact_context``) replaced the conversation history: the caller must append it
+        as a fresh user message instead of tool results, and the remaining calls are dropped.
+        Consecutive approved read-only tools run concurrently; everything else runs in order.
+        Calls missing from the result map (abort) must be answered by the caller.
+        """
+        early_executions = early_executions or {}
+        results: dict[str, str] = {}
+        approved: list[dict[str, Any]] = []
+
+        # Phase 1: permission decisions in model order; confirmation prompts happen here.
+        for call in calls:
+            if self._aborted:
+                break
+            name, inp = call["name"], call["input"]
+            print_tool_call(name, inp)
+            if call["id"] in early_executions:
+                # Already permission-checked when it was scheduled during streaming.
+                approved.append(call)
+                continue
+            perm = check_permission(name, inp, self.permission_mode, self._plan_file_path)
+            if perm["action"] == "deny":
+                print_info(f"Denied: {perm.get('message', '')}")
+                self._record_tool_outcome(name, False)
+                results[call["id"]] = f"Action denied: {perm.get('message', '')}"
+                continue
+            if perm["action"] == "confirm" and perm.get("message") and perm["message"] not in self._confirmed_paths:
+                if not await self._confirm_dangerous(perm["message"]):
+                    self._record_tool_outcome(name, False)
+                    results[call["id"]] = "User denied this action."
+                    continue
+                self._confirmed_paths.add(perm["message"])
+            approved.append(call)
+
+        # Phase 2: group consecutive concurrency-safe calls, keep the rest sequential.
+        batches: list[tuple[bool, list[dict[str, Any]]]] = []
+        for call in approved:
+            concurrent = call["name"] in CONCURRENCY_SAFE_TOOLS or call["id"] in early_executions
+            if concurrent and batches and batches[-1][0]:
+                batches[-1][1].append(call)
+            else:
+                batches.append((concurrent, [call]))
+
+        try:
+            for concurrent, batch in batches:
+                if self._aborted:
+                    break
+                if concurrent:
+                    pairs = await asyncio.gather(
+                        *(self._run_approved_tool(c, early_executions.get(c["id"])) for c in batch)
+                    )
+                    for call, (raw, res) in zip(batch, pairs):
+                        self._record_tool_outcome(call["name"], not self._looks_like_tool_failure(call["name"], raw, res))
+                        results[call["id"]] = res
+                    continue
+                for call in batch:
+                    if self._aborted:
+                        break
+                    raw, res = await self._run_approved_tool(call)
+                    self._record_tool_outcome(call["name"], not self._looks_like_tool_failure(call["name"], raw, res))
+                    if self._context_cleared:
+                        self._context_cleared = False
+                        return results, res
+                    results[call["id"]] = res
+        finally:
+            for task in early_executions.values():
+                if not task.done():
+                    task.cancel()
+        return results, None
+
+    async def _run_approved_tool(self, call: dict[str, Any], early_task: asyncio.Task | None = None) -> tuple[str, str]:
+        """Run (or await an early-started) tool; exceptions become error text, never propagate."""
+        try:
+            if early_task is not None:
+                raw = await early_task
+            else:
+                raw = await self._execute_tool_call(call["name"], call["input"])
+        except Exception as e:
+            raw = f"Error executing tool: {e}"
+        raw = _safe_utf8_text(raw)
+        res = self._persist_large_result(call["name"], raw)
+        print_tool_result(call["name"], res)
+        return raw, res
 # -------------- Anthropic backend ---------------
     # Run the Anthropic inference/tool loop, preserving adjacent assistant/tool_use and user/tool_result pairs.
     async def  _chat_anthropic(self, user_message: str) -> None:
@@ -1452,9 +1637,16 @@ class Agent:
 
             # Record request timing and token usage for cost display and budget control.
             self.last_api_call_time = time.time()
-            self.total_input_tokens += response.usage.input_tokens
+            # With caching, usage.input_tokens only counts tokens after the last breakpoint;
+            # the real prompt size also includes cache reads and writes.
+            cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
+            cache_write = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
+            prompt_tokens = response.usage.input_tokens + cache_read + cache_write
+            self.total_input_tokens += prompt_tokens
+            self.total_cache_read_tokens += cache_read
+            self.total_cache_write_tokens += cache_write
             self.total_output_tokens += response.usage.output_tokens
-            self.last_input_token_count = response.usage.input_tokens
+            self.last_input_token_count = prompt_tokens
 
             # Anthropic responses may mix text and tool_use blocks; select only tool calls here.
             tool_uses = [b for b in response.content if b.type == "tool_use"]
@@ -1468,14 +1660,15 @@ class Agent:
             # No tool calls means the model has produced its final response and the turn is complete.
             if not tool_uses:
                 if not self.is_sub_agent:
-                    print_cost(self.total_input_tokens, self.total_output_tokens)
+                    self._print_cost()
                 break
 
-            # With tool calls, proceed to tool execution and check turn/budget limits.
+            # Tool calls requested: enforce the turn/cost budget before running anything.
             self.current_turns += 1
             budget = self._check_budget()
             if budget["exceeded"]:
                 print_info(f"Budget exceeded: {budget['reason']}")
+                # Every tool_use must be answered, otherwise the next request is rejected.
                 self._anthropic_messages.append({
                     "role": "user",
                     "content": [
@@ -1487,82 +1680,29 @@ class Agent:
                         for tu in tool_uses
                     ],
                 })
+                for task in early_executions.values():
+                    task.cancel()
                 break
 
-
-            # Collect this round's tool results and send them back to the model as tool_result messages.
-            tool_results: list[dict] = []
-            context_break = False
-
-            for tu in tool_uses:
-                # context_break indicates that a tool cleared context, requiring remaining tools in this round to stop.
-                if context_break or self._aborted:
-                    break
-
-                # Convert tool arguments to a plain dict for permission checks, display, and execution.
-                inp = dict(tu.input) if hasattr(tu, "items") else tu.input
-                print_tool_call(tu.name, inp)
-
-                # For tools started during streaming, wait for completion and collect the result.
-                early_task = early_executions.get(tu.id)
-                if early_task:
-                    try:
-                        raw = await early_task
-                    except Exception as e:
-                        raw = f"Error executing tool: {e}"
-                    raw = _safe_utf8_text(raw)
-                    res = self._persist_large_result(tu.name, raw)
-                    print_tool_result(tu.name, res)
-                    self._record_tool_outcome(tu.name, not self._looks_like_tool_failure(tu.name, raw, res))
-                    tool_results.append({"type": "tool_result", "tool_use_id": tu.id, "content": res})
-                    continue
-
-                # For other tools, check permissions immediately before execution.
-
-                perm = check_permission(tu.name, inp, self.permission_mode, self._plan_file_path)
-                if perm["action"] == "deny":
-                    # Return a tool_result for denied calls as well, explaining the failure to the model.
-                    print_info(f"Denied: {perm.get('message', '')}")
-                    self._record_tool_outcome(tu.name, False)
-                    tool_results.append({"type": "tool_result", "tool_use_id": tu.id,
-                                         "content": f"Action denied: {perm.get('message', '')}"})
-                    continue
-
-                if perm["action"] == "confirm" and perm.get("message") and perm["message"] not in self._confirmed_paths:
-                    # High-risk operations require confirmation; cache approvals for the same message to avoid repeated questions.
-                    confirmed = await self._confirm_dangerous(perm["message"])
-                    if not confirmed:
-                        self._record_tool_outcome(tu.name, False)
-                        tool_results.append(
-                            {"type": "tool_result", "tool_use_id": tu.id, "content": "User denied this action."})
-                        continue
-                    self._confirmed_paths.add(perm["message"])
-
-                # Execute permitted tools and persist large output as a returnable summary or reference.
-                try:
-                    raw = await self._execute_tool_call(tu.name, inp)
-                except Exception as e:
-                    raw = f"Error executing tool: {e}"
-                raw = _safe_utf8_text(raw)
-                res = self._persist_large_result(tu.name, raw)
-                print_tool_result(tu.name, res)
-                self._record_tool_outcome(tu.name, not self._looks_like_tool_failure(tu.name, raw, res))
-
-                if self._context_cleared:
-                    # If tool execution clears context, write its result as a new user message
-                    # and stop the remaining tools in this round to avoid mixing old and new context.
-                    self._context_cleared = False
-                    self._anthropic_messages.append({"role": "user", "content": res})
-                    context_break = True
-                    break
-
-                # Anthropic links each tool_result to its preceding tool_use block via tool_use_id.
-                tool_results.append({"type": "tool_result", "tool_use_id": tu.id, "content": res})
-
-            if not context_break and tool_results:
-                # Anthropic requires an assistant/tool_use message to be followed immediately by a user/tool_result message,
-                # which must include matching results for all tool_use blocks in the round.
-                self._anthropic_messages.append({"role": "user", "content": tool_results})
+            calls = [
+                {"id": tu.id, "name": tu.name, "input": dict(tu.input) if isinstance(tu.input, dict) else {}}
+                for tu in tool_uses
+            ]
+            # Permission checks, confirmation, execution and result handling are shared with the
+            # OpenAI loop so the two protocols cannot drift apart.
+            results, reset_text = await self._dispatch_tool_calls(calls, early_executions)
+            if reset_text is not None:
+                # compact_context replaced the history; continue from the folded state.
+                self._anthropic_messages.append({"role": "user", "content": reset_text})
+            else:
+                self._anthropic_messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": c["id"],
+                         "content": results.get(c["id"], TOOL_ABORTED_RESULT)}
+                        for c in calls
+                    ],
+                })
 
             self._context_cleared = False
 
@@ -1595,6 +1735,11 @@ class Agent:
                 "tools": _sanitize_for_utf8(get_active_tool_definitions(self.tools)),
                 "messages": _sanitize_for_utf8(self._anthropic_messages),
             }
+            if self._prompt_cache_enabled:
+                _apply_anthropic_cache_breakpoints(create_params)
+            create_params["messages"] = _with_runtime_guidance(
+                create_params["messages"], self._runtime_guidance, openai_format=False
+            )
             # Add thinking parameters to Anthropic requests when thinking mode is enabled.
             if self._thinking_mode  in ("adaptive", "enabled"):
                 create_params["thinking"]={"type": "enabled", "budget_tokens": max_output - 1}
@@ -1723,6 +1868,7 @@ class Agent:
 
             if response.get("usage"):
                 self.total_input_tokens += response["usage"]["prompt_tokens"]
+                self.total_cache_read_tokens += response["usage"].get("cached_tokens", 0) or 0
                 self.total_output_tokens += response["usage"]["completion_tokens"]
                 self.last_input_token_count = response["usage"]["prompt_tokens"]
 
@@ -1735,106 +1881,46 @@ class Agent:
 
             if not tool_calls:
                 if not self.is_sub_agent:
-                    print_cost(self.total_input_tokens, self.total_output_tokens)
+                    self._print_cost()
                 break
 
+            # Tool calls requested: enforce the turn/cost budget before running anything.
             self.current_turns += 1
             budget = self._check_budget()
             if budget["exceeded"]:
                 print_info(f"Budget exceeded: {budget['reason']}")
+                # Every tool_call must be answered, otherwise the next request is rejected.
+                for tc in tool_calls:
+                    self._openai_messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id"),
+                        "content": f"Tool execution skipped: {budget['reason']}",
+                    })
                 break
 
-            # Store permission decisions with original tool calls; denied calls must also return a result for the matching id.
-            oai_checked: list[dict] = []
+            calls: list[dict] = []
+            unsupported: dict[str, str] = {}
             for tc in tool_calls:
-                if self._aborted:
-                    break
-
-                if tc.get("type") != "function":
+                if tc.get("type", "function") != "function":
+                    unsupported[tc.get("id")] = f"Unsupported tool call type: {tc.get('type')}"
                     continue
-
-                fn_name = tc["function"]["name"]
                 try:
-                    inp = json.loads(tc["function"]["arguments"])
+                    inp = json.loads(tc["function"].get("arguments") or "{}")
                 except Exception:
                     inp = {}
+                calls.append({"id": tc["id"], "name": tc["function"]["name"],
+                              "input": inp if isinstance(inp, dict) else {}})
 
-                print_tool_call(fn_name, inp)
-
-                perm = check_permission(fn_name, inp, self.permission_mode, self._plan_file_path)
-
-                if perm["action"] == "deny":
-                    print_info(f"Denied: {perm.get('message', '')}")
-                    self._record_tool_outcome(fn_name, False)
-                    oai_checked.append({"tc": tc, "fn": fn_name, "inp": inp, "allowed": False,
-                                        "result": f"Action denied: {perm.get('message', '')}"})
-                    continue
-                if perm["action"] == "confirm" and perm.get("message") and perm["message"] not in self._confirmed_paths:
-                    confirmed = await self._confirm_dangerous(perm["message"])
-                    if not confirmed:
-                        self._record_tool_outcome(fn_name, False)
-                        oai_checked.append({"tc": tc, "fn": fn_name, "inp": inp, "allowed": False,
-                                            "result": "User denied this action."})
-                        continue
-                    self._confirmed_paths.add(perm["message"])
-                oai_checked.append({"tc": tc, "fn": fn_name, "inp": inp, "allowed": True})
-
-                oai_batches: list[dict] = []
-                for ct in oai_checked:
-                    # Batch only explicitly concurrency-safe read tools with permission; run all others serially.
-                    safe = ct["allowed"] and ct["fn"] in CONCURRENCY_SAFE_TOOLS
-                    if safe and oai_batches and oai_batches[-1]["concurrent"]:
-                        oai_batches[-1]["items"].append(ct)
-                    else:
-                        oai_batches.append({"concurrent": safe, "items": [ct]})
-
-                oai_context_break = False
-                for batch in oai_batches:
-                    if oai_context_break or self._aborted:
-                        break
-
-                    if batch["concurrent"]:
-                        # Execute one concurrent read-only tool and return its call description and processed result to the batch collector.
-                        async def _run_oai_safe(ct_item: dict) -> tuple[dict, str]:
-                            raw = await self._execute_tool_call(ct_item["fn"], ct_item["inp"])
-                            raw = _safe_utf8_text(raw)
-                            res = self._persist_large_result(ct_item["fn"], raw)
-                            print_tool_result(ct_item["fn"], res)
-                            return ct_item, res
-
-                        results = await asyncio.gather(*[_run_oai_safe(ct) for ct in batch["items"]])
-                        for ct_item, res in results:
-                            self._record_tool_outcome(
-                                ct_item["fn"],
-                                not self._looks_like_tool_failure(ct_item["fn"], "", res),
-                            )
-                            self._openai_messages.append(
-                                {"role": "tool", "tool_call_id": ct_item["tc"]["id"], "content": res})
-                    else:
-                        for ct in batch["items"]:
-                            if not ct["allowed"]:
-                                self._openai_messages.append(
-                                    {"role": "tool", "tool_call_id": ct["tc"]["id"], "content": ct["result"]})
-                                continue
-
-                            raw = await self._execute_tool_call(ct["fn"], ct["inp"])
-                            raw = _safe_utf8_text(raw)
-                            res = self._persist_large_result(ct["fn"], raw)
-                            print_tool_result(ct["fn"], res)
-                            self._record_tool_outcome(
-                                ct["fn"],
-                                not self._looks_like_tool_failure(ct["fn"], raw, res),
-                            )
-
-                            if self._context_cleared:
-                                self._context_cleared = False
-                                self._openai_messages.append({"role": "user", "content": res})
-                                oai_context_break = True
-                                break
-
-                            self._openai_messages.append(
-                                {"role": "tool", "tool_call_id": ct["tc"]["id"], "content": res})
-
+            # Shared with the Anthropic loop: permissions, confirmation, batching, execution.
+            results, reset_text = await self._dispatch_tool_calls(calls)
+            if reset_text is not None:
+                # compact_context replaced the history; continue from the folded state.
+                self._openai_messages.append({"role": "user", "content": reset_text})
+            else:
+                for tc in tool_calls:
+                    tc_id = tc.get("id")
+                    content = unsupported.get(tc_id) or results.get(tc_id, TOOL_ABORTED_RESULT)
+                    self._openai_messages.append({"role": "tool", "tool_call_id": tc_id, "content": content})
             self._context_cleared = False
             self._refresh_runtime_system_prompt()
             await self._check_and_compact()
@@ -1846,7 +1932,9 @@ class Agent:
             stream = await self._openai_client.chat.completions.create(
                 model=self.model,
                 tools=_sanitize_for_utf8(_to_openai_tools(get_active_tool_definitions(self.tools))),
-                messages=_sanitize_for_utf8(self._openai_messages),
+                messages=_with_runtime_guidance(
+                    _sanitize_for_utf8(self._openai_messages), self._runtime_guidance, openai_format=True
+                ),
                 stream=True,
                 stream_options={"include_usage": True},
             )
@@ -1860,9 +1948,13 @@ class Agent:
             async for chunk in stream:
                 # Usage may arrive in a trailing chunk without choices; record it before handling empty choices.
                 if chunk.usage:
+                    details = getattr(chunk.usage, "prompt_tokens_details", None)
+                    cached = (getattr(details, "cached_tokens", 0) if details else 0) or \
+                        getattr(chunk.usage, "prompt_cache_hit_tokens", 0) or 0
                     usage = {
                         "prompt_tokens": chunk.usage.prompt_tokens,
                         "completion_tokens": chunk.usage.completion_tokens,
+                        "cached_tokens": cached,
                     }
 
                 if not chunk.choices:

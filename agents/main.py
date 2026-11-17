@@ -116,11 +116,21 @@ def _resolve_api_config(cli_api_base: str | None) -> tuple[str | None, str | Non
     anthropic_api_base = _clean_env(os.environ.get("ANTHROPIC_BASE_URL"))
 
     resolved_api_base = _clean_env(cli_api_base) or generic_api_base or openai_api_base or anthropic_api_base
+    # Explicit override for gateways whose URL does not reveal the protocol.
+    forced_protocol = (_clean_env(os.environ.get("NOEMA_PROTOCOL")) or "").lower()
 
     if resolved_api_base:
-        if _is_anthropic_compatible_base_url(resolved_api_base):
-            return resolved_api_base, generic_api_key or anthropic_api_key or openai_api_key, False
-        return resolved_api_base, generic_api_key or openai_api_key or anthropic_api_key, True
+        if forced_protocol in ("anthropic", "openai"):
+            use_openai = forced_protocol == "openai"
+        elif _is_anthropic_compatible_base_url(resolved_api_base):
+            use_openai = False
+        else:
+            # A base URL taken from ANTHROPIC_BASE_URL is an Anthropic endpoint even when its
+            # path has no "/anthropic" segment (official API, company relays).
+            use_openai = resolved_api_base != anthropic_api_base
+        if use_openai:
+            return resolved_api_base, generic_api_key or openai_api_key or anthropic_api_key, True
+        return resolved_api_base, generic_api_key or anthropic_api_key or openai_api_key, False
 
     if anthropic_api_key or anthropic_api_base:
         return anthropic_api_base, generic_api_key or anthropic_api_key or openai_api_key, False
@@ -330,13 +340,15 @@ async def run_repl(agent: Agent) -> None:
         except Exception as e:
             if "abort" not in str(e).lower():
                 print_error(str(e))
-    await agent.drain_background_skill_tasks()
+    await agent.aclose()
 
 
 # After a one-shot task, wait for background skill tasks so early process exit does not lose audit records.
 async def run_one_shot(agent: Agent, prompt: str) -> None:
-    await agent.chat(prompt)
-    await agent.drain_background_skill_tasks()
+    try:
+        await agent.chat(prompt)
+    finally:
+        await agent.aclose()
 
 
 def main() -> None:

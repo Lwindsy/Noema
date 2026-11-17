@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .frontmatter import parse_frontmatter
-from .tools import tool_definitions, ToolDef
+from .tools import tool_definitions
 
 # ─── Read-only tools (for explore and plan agents) ──────────
 
@@ -110,7 +110,7 @@ def _load_agents_from_dir(directory: Path, agents: dict[str, dict]) -> None:
         if not entry.suffix == ".md":
             continue
         try:
-            raw = entry.read_text()
+            raw = entry.read_text(encoding="utf-8")
             result = parse_frontmatter(raw)
             meta = result.meta
             name = meta.get("name") or entry.stem

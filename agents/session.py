@@ -30,7 +30,7 @@ def get_project_session_dir() -> Path:
 # Save complete state by session id; default=str tolerates values that are not directly serializable.
 def save_session(session_id: str, data: dict[str, Any]) -> None:
     _ensure_dir()
-    (SESSION_DIR / f"{session_id}.json").write_text(json.dumps(data, indent=2, default=str))
+    (SESSION_DIR / f"{session_id}.json").write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
 
 
 # Append each fold state to historical JSONL and overwrite latest JSON for both auditing and quick access.
@@ -52,7 +52,7 @@ def load_session(session_id: str) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
 
@@ -63,7 +63,7 @@ def list_sessions() -> list[dict[str, Any]]:
     results = []
     for f in SESSION_DIR.glob("*.json"):
         try:
-            data = json.loads(f.read_text())
+            data = json.loads(f.read_text(encoding="utf-8"))
             if "metadata" in data:
                 results.append(data["metadata"])
         except Exception:
