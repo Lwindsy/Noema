@@ -591,7 +591,8 @@ async def _run_worker(inp: dict[str, Any], out: dict[str, Any]) -> None:
         out["turns"] = agent.current_turns
         out["folds"] = agent._fold_count
         out["fold_triggers"] = dict(Counter(r.get("trigger", "?") for r in agent._folded_session_memories))
-        out["tool_calls"] = _count_tool_calls(agent)
+        # Prefer the agent's cumulative counter: folding replaces the message history.
+        out["tool_calls"] = dict(getattr(agent, "tool_call_counts", None) or _count_tool_calls(agent))
         out["trajectory"] = {
             "messages": agent._openai_messages if agent.use_openai else agent._anthropic_messages,
             "folded_session_memories": agent._folded_session_memories,

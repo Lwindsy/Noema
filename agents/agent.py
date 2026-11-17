@@ -244,6 +244,9 @@ class Agent:
         # Subsets of total_input_tokens served from / written to the provider's prompt cache.
         self.total_cache_read_tokens = 0
         self.total_cache_write_tokens = 0
+        # Cumulative per-tool call counts; message history cannot be used for this because
+        # folding replaces it.
+        self.tool_call_counts: dict[str, int] = {}
         self._runtime_guidance = ""
         self._prompt_cache_enabled = _prompt_cache_enabled(api_base, anthropic_base_url)
         self.last_input_token_count = 0
@@ -1498,6 +1501,9 @@ class Agent:
         early_executions = early_executions or {}
         results: dict[str, str] = {}
         approved: list[dict[str, Any]] = []
+
+        for call in calls:
+            self.tool_call_counts[call["name"]] = self.tool_call_counts.get(call["name"], 0) + 1
 
         # Phase 1: permission decisions in model order; confirmation prompts happen here.
         for call in calls:

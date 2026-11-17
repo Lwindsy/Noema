@@ -194,6 +194,8 @@ def test_context_budget_fold_survives_nofold_overflows(tmp_path, mock_server):
     assert fold["status"] == "ok", fold
     assert fold["folds"] >= 1
     assert fold["fold_triggers"].get("auto", 0) >= 1
+    # Three run_shell calls happened even though folding replaced the history in between.
+    assert fold["tool_calls"].get("run_shell") == 3
 
     state2, url2 = mock_server("long")
     nofold = _run_worker(tmp_path, url2, "nofold", context_window=40000)
