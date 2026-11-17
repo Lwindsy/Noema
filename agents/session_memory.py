@@ -225,5 +225,6 @@ def format_folded_memory(memory: dict[str, Any]) -> str:
         "but verify file contents and live environment state before making code changes.\n\n"
         f"{json.dumps(memory, ensure_ascii=False, indent=2)}\n"
         "</session-folded-memory>\n\n"
-        "Continue the task from this state."
+        "Continue the same task from this state: resume from the current next step yourself. "
+        "Do not stop to ask the user just because the history was compacted."
     )

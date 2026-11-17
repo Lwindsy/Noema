@@ -97,7 +97,8 @@ def test_tool_exception_is_reported_not_raised(env, protocol):
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-def test_compact_context_tool_folds_history(env, protocol):
+def test_compact_context_tool_folds_history(env, protocol, monkeypatch):
+    monkeypatch.setenv("NOEMA_FOLD_MIN_UTILIZATION", "0")  # test the fold mechanics, not the gate
     agent, mock = env(protocol, [
         {"tool_calls": [("run_shell", {"command": "echo step1"})]},
         {"tool_calls": [("compact_context", {"reason": "test"})]},
@@ -112,7 +113,8 @@ def test_compact_context_tool_folds_history(env, protocol):
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-def test_side_query_tokens_are_counted(env, protocol):
+def test_side_query_tokens_are_counted(env, protocol, monkeypatch):
+    monkeypatch.setenv("NOEMA_FOLD_MIN_UTILIZATION", "0")  # test the fold mechanics, not the gate
     # Folding calls a side query (mock usage: 7777 in / 333 out); it is billed, so it must count.
     agent, mock = env(protocol, [
         {"tool_calls": [("run_shell", {"command": "echo step1"})], "input_tokens": 100},

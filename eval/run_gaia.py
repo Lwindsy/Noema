@@ -262,6 +262,7 @@ def run_one(task: dict[str, Any], mode: str, cfg: dict[str, Any], run_dir: Path,
         "llm_calls": worker.get("llm_calls", 0),
         "tool_calls": worker.get("tool_calls", {}),
         "folds": worker.get("folds", 0),
+        "fold_refusals": worker.get("fold_refusals", 0),
         "fold_triggers": worker.get("fold_triggers", {}),
         "workspace": str(workspace),
     }
@@ -590,6 +591,7 @@ async def _run_worker(inp: dict[str, Any], out: dict[str, Any]) -> None:
         out["llm_calls"] = len(input_samples)
         out["turns"] = agent.current_turns
         out["folds"] = agent._fold_count
+        out["fold_refusals"] = getattr(agent, "fold_refusals", 0)
         out["fold_triggers"] = dict(Counter(r.get("trigger", "?") for r in agent._folded_session_memories))
         # Prefer the agent's cumulative counter: folding replaces the message history.
         out["tool_calls"] = dict(getattr(agent, "tool_call_counts", None) or _count_tool_calls(agent))
@@ -729,6 +731,7 @@ def _mode_stats(results: list[dict[str, Any]], price_in: float | None, price_out
         "avg_wall_time_s": _mean([r["wall_time_s"] for r in results]),
         "tasks_with_fold": sum(r["folds"] > 0 for r in results),
         "total_folds": sum(r["folds"] for r in results),
+        "fold_refusals": sum(r.get("fold_refusals", 0) or 0 for r in results),
         "fold_triggers": dict(sum((Counter(r.get("fold_triggers", {})) for r in results), Counter())),
         "cache_hit_rate": (sum(r.get("cache_read_tokens", 0) or 0 for r in results) / sum(inp_tok)) if sum(inp_tok) else 0.0,
     }
@@ -781,7 +784,8 @@ def build_report(run_dir: Path, price_in: float | None = None, price_out: float 
         levels = ", ".join(f"{lv} {_pct(c, n)} ({c}/{n})" for lv, (c, n) in sorted(s["by_level"].items()))
         md.append(f"- **{mode}** by type: {types}; by level: {levels}")
         md.append(f"  status: {s['status']}; forced final answers: {s['forced_final']}; "
-                  f"fold triggers: {s['fold_triggers'] or '-'}; prompt cache hit rate: {100 * s['cache_hit_rate']:.0f}%")
+                  f"fold triggers: {s['fold_triggers'] or '-'}; refused folds: {s['fold_refusals']}; "
+                  f"prompt cache hit rate: {100 * s['cache_hit_rate']:.0f}%")
 
     if "fold" in per_mode and "nofold" in per_mode:
         common = sorted(set(per_mode["fold"]) & set(per_mode["nofold"]))

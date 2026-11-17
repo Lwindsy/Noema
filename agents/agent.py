@@ -160,6 +160,21 @@ def _prompt_cache_enabled(api_base: str | None, anthropic_base_url: str | None) 
 
 _EPHEMERAL = {"type": "ephemeral"}
 
+# Model-initiated folds below this context utilization are refused unless tools keep failing
+# or the same tool keeps repeating. The GAIA pilot showed the model folding at ~25% utilization
+# as a "strategy reset", which added turns and cost without improving accuracy.
+DEFAULT_FOLD_MIN_UTILIZATION = 0.5
+FOLD_FAILURE_STREAK = 3
+FOLD_REPEAT_COUNT = 4
+
+
+def _fold_min_utilization() -> float:
+    raw = (os.environ.get("NOEMA_FOLD_MIN_UTILIZATION") or "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else DEFAULT_FOLD_MIN_UTILIZATION
+    except ValueError:
+        return DEFAULT_FOLD_MIN_UTILIZATION
+
 
 def _apply_anthropic_cache_breakpoints(params: dict) -> None:
     """Mark tools, system and the newest stored history block as cache breakpoints (3 of 4).
@@ -247,6 +262,8 @@ class Agent:
         # Cumulative per-tool call counts; message history cannot be used for this because
         # folding replaces it.
         self.tool_call_counts: dict[str, int] = {}
+        self.fold_refusals = 0
+        self._skip_fold_outcome = False
         self._runtime_guidance = ""
         self._prompt_cache_enabled = _prompt_cache_enabled(api_base, anthropic_base_url)
         self.last_input_token_count = 0
@@ -587,7 +604,9 @@ class Agent:
             f"- Recent tool error streak: {self._tool_error_streak}\n"
             f"- Same tool repeat count: {self._same_tool_repeat_count}\n"
             f"- Last fold: {last_fold}\n"
-            "- If the context is getting long, the same tool is being retried without progress, or tool failures are accumulating, call `compact_context` before trying more tools.\n"
+            f"- Call `compact_context` only when context utilization is at least {_fold_min_utilization():.0%}, "
+            f"after {FOLD_FAILURE_STREAK}+ consecutive tool failures, or after repeating the same tool "
+            f"{FOLD_REPEAT_COUNT}+ times without progress. Otherwise the request is refused; keep working.\n"
             "- If you folded very recently and the next step is clear, prefer continuing rather than folding again.\n"
         )
 
@@ -609,6 +628,10 @@ class Agent:
 
     # Update consecutive-error and repeated-tool counters as context-folding signals.
     def _record_tool_outcome(self, tool_name: str, success: bool) -> None:
+        if tool_name == "compact_context" and self._skip_fold_outcome:
+            # A refused fold is neither progress nor a tool failure.
+            self._skip_fold_outcome = False
+            return
         if tool_name == self._last_tool_name:
             self._same_tool_repeat_count += 1
         else:
@@ -1308,6 +1331,20 @@ class Agent:
     # When the model requests folding, mark the context replaced so the outer loop abandons the old tool-call chain.
     async def _execute_compact_context_tool(self, inp: dict) -> str:
         reason = str(inp.get("reason") or "").strip()
+        min_util = _fold_min_utilization()
+        utilization = self.last_input_token_count / self.effective_window if self.effective_window else 1.0
+        if (
+            utilization < min_util
+            and self._tool_error_streak < FOLD_FAILURE_STREAK
+            and self._same_tool_repeat_count < FOLD_REPEAT_COUNT
+        ):
+            self.fold_refusals += 1
+            self._skip_fold_outcome = True
+            return (
+                f"Not folded: the context is only {utilization:.0%} full. Folding is allowed from {min_util:.0%} "
+                f"utilization, or after {FOLD_FAILURE_STREAK} consecutive tool failures. "
+                "Keep working with the current context; do not call compact_context again before then."
+            )
         compacted = await self._compact_conversation(trigger="tool")
         if not compacted:
             self._record_tool_outcome("compact_context", False)
@@ -1318,7 +1355,8 @@ class Agent:
         suffix = f"\nReason: {reason}" if reason else ""
         return (
             "Context compacted into structured session memory. "
-            "Continue from the folded memory now present in the conversation context."
+            "Continue the same task from the folded memory now present in the conversation context: "
+            "take the next step yourself instead of stopping to ask the user."
             f"{suffix}"
         )
 
