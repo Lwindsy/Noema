@@ -234,7 +234,7 @@ analysis_progress.md
 # GAIA eval outputs
 eval/runs/
 
-# --- Public-repo hygiene (see 仓库清理指南.md, kept local) ---
+# --- Public-repo hygiene ---
 # Benchmark data: GAIA is gated and HLE carries a canary string; do not republish them.
 data/*
 !data/README.md
