@@ -32,6 +32,8 @@ SideQueryFn = Callable[[str, str], Any]  # actually Awaitable[str]
 VALID_TYPES = {"user", "feedback", "project", "reference"}
 MAX_INDEX_LINES = 200       # Maximum MEMORY.md lines injected into the system prompt.
 MAX_INDEX_BYTES = 25000     # Maximum MEMORY.md bytes injected into the system prompt.
+MIN_CJK_PREFETCH_CHARS = 4
+_CJK_PREFETCH_CHAR = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 
 
 class MemoryEntry:
@@ -365,8 +367,12 @@ def start_memory_prefetch(
 
     Return a MemoryPrefetch handle rather than memory content. The agent loop checks completion later and injects the retrieved memory into the current message."""
 
-    # Prefetch memory only for multiword input, avoiding a side query for every short command.
-    if not re.search(r"\s", query.strip()):
+    # Skip short commands while allowing longer CJK queries without spaces.
+    stripped_query = query.strip()
+    if (
+        not re.search(r"\s", stripped_query)
+        and len(_CJK_PREFETCH_CHAR.findall(stripped_query)) < MIN_CJK_PREFETCH_CHARS
+    ):
         return None
 
     # Memory usage in the current session must stay within budget.
