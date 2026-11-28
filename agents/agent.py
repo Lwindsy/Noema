@@ -244,6 +244,8 @@ class Agent:
         self.thinking = thinking
         self.model = model
         self.use_openai = bool(api_base)
+        self._api_key = api_key
+        self._anthropic_base_url = anthropic_base_url
         self.is_sub_agent = is_sub_agent
         self.tools = custom_tools or tool_definitions
         self.max_cost_usd = max_cost_usd
@@ -1385,6 +1387,8 @@ class Agent:
             sub_agent = Agent(
                 model=self.model,
                 api_base=str(self._openai_client.base_url) if self.use_openai and self._openai_client else None,
+                api_key=self._api_key,
+                anthropic_base_url=self._anthropic_base_url,
                 custom_system_prompt=result["prompt"],
                 custom_tools=tools,
                 is_sub_agent=True,
@@ -1504,6 +1508,8 @@ class Agent:
         sub_agent = Agent(
             model=self.model,
             api_base=str(self._openai_client.base_url) if self.use_openai and self._openai_client else None,
+            api_key=self._api_key,
+            anthropic_base_url=self._anthropic_base_url,
             custom_system_prompt=config["system_prompt"],
             custom_tools=config["tools"],
             is_sub_agent=True,
