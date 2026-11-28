@@ -1442,7 +1442,7 @@ class Agent:
                     target_mode = self._pre_plan_mode or "default"
 
                 # Exit plan mode.
-                self._pre_plan_mode = target_mode
+                self.permission_mode = target_mode
                 self._pre_plan_mode = None
                 saved_plan_path = self._plan_file_path
                 self._plan_file_path = None
