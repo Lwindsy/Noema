@@ -30,6 +30,8 @@ Example configuration:
 from __future__ import annotations
 
 import asyncio
+import shutil
+import sys
 import json
 import os
 import subprocess
@@ -40,6 +42,20 @@ from .ui import print_error, print_info
 
 
 # Single MCP connection: one McpConnection per MCP server subprocess.
+
+
+def _resolve_command(command: str, args: list[str]) -> tuple[str, list[str]]:
+    """Make `npx`-style commands work on Windows.
+
+    `create_subprocess_exec` does not consult PATHEXT, so `npx` (really `npx.cmd`) is not
+    found on Windows. Resolve the real path and run batch files through `cmd /c`.
+    """
+    if sys.platform != "win32":
+        return command, list(args)
+    resolved = shutil.which(command) or command
+    if resolved.lower().endswith((".cmd", ".bat")):
+        return "cmd", ["/c", resolved, *args]
+    return resolved, list(args)
 
 
 class McpConnection:
@@ -73,8 +89,9 @@ class McpConnection:
         # - stdin: the client writes JSON-RPC requests to the server.
         # - stdout: the server sends JSON-RPC responses to the client.
         # - stderr: keep a separate error pipe instead of inheriting the current terminal output.
+        command, args = _resolve_command(self.command, self.args)
         self._process = await asyncio.create_subprocess_exec(
-            self.command, *self.args,
+            command, *args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -182,6 +199,29 @@ class McpConnection:
             )
         # For nonstandard content, fall back to a JSON string to avoid losing data.
         return json.dumps(result)
+
+    async def aclose(self) -> None:
+        """Close the server and release its pipes while the event loop is still running.
+
+        Leaving the subprocess transport to garbage collection after the loop has closed makes
+        Windows (Proactor loop) print "unclosed transport ... I/O operation on closed pipe".
+        """
+        proc, reader = self._process, self._reader_task
+        self.close()
+        if reader is not None:
+            try:
+                await reader
+            except BaseException:
+                pass
+        if proc is None:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except BaseException:
+            pass
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
 
     def close(self) -> None:
         """Close the MCP server subprocess and fail outstanding requests."""
@@ -295,7 +335,7 @@ class McpManager:
     async def disconnect_all(self) -> None:
         """Disconnect all MCP servers and clear the tool cache."""
         for conn in self._connections.values():
-            conn.close()
+            await conn.aclose()
         self._connections.clear()
         self._tools.clear()
         self._connected = False
@@ -326,7 +366,7 @@ class McpManager:
         if not path.exists():
             return
         try:
-            raw = json.loads(path.read_text())
+            raw = json.loads(path.read_text(encoding="utf-8"))
             # Support two formats:
             # 1. {"mcpServers": {"name": {...}}}
             # 2. {"name": {...}}

@@ -186,16 +186,21 @@ def print_divider() -> None:
 
 
 # Show estimated accumulated cost at fixed local rates using agent-provided measurements.
-def print_cost(input_tokens: int, output_tokens: int) -> None:
-    cost_in = (input_tokens / 1_000_000) * 3
-    cost_out = (output_tokens / 1_000_000) * 15
-    total = cost_in + cost_out
+def print_cost(input_tokens: int, output_tokens: int, cost: float | None = None,
+               priced: bool = True, cache_read_tokens: int = 0) -> None:
+    if cost is None:
+        from .pricing import DEFAULT_PRICE
+        cost = (input_tokens * DEFAULT_PRICE.input + output_tokens * DEFAULT_PRICE.output) / 1_000_000
+        priced = False
     table = Table.grid(padding=(0, 2))
     table.add_column(style="cyan")
     table.add_column(style="white")
     table.add_row("input", f"{input_tokens} tokens")
+    if cache_read_tokens:
+        table.add_row("cached", f"{cache_read_tokens} tokens")
     table.add_row("output", f"{output_tokens} tokens")
-    table.add_row("estimate", f"${total:.4f}")
+    note = "" if priced else "  (unknown model: default $3/$15 per MTok; set NOEMA_PRICE_IN/OUT)"
+    table.add_row("estimate", f"${cost:.4f}{note}")
     console.print(Panel(table, title="Cost", border_style="cyan", box=box.ROUNDED))
 
 

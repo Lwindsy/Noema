@@ -45,6 +45,8 @@ Noema/
 │   ├── main.py                    # CLI entry point, REPL, and argument parsing
 │   ├── agent.py                   # Runtime, model calls, tool scheduling, and context compaction
 │   ├── tools.py                   # Built-in tools and permission system
+│   ├── shell_safety.py            # Shell command risk analysis (tokenized, nested shells, inline code)
+│   ├── pricing.py                 # Model price table for cost estimates
 │   ├── prompt.py                  # Dynamic system prompt construction
 │   ├── skills.py                  # Skill loading, retrieval, execution, creation, and evolution
 │   ├── online_skill_evolution.py  # Online extraction and add/merge/discard decisions
@@ -57,9 +59,13 @@ Noema/
 ├── .noema/
 │   ├── skills/                    # Project-level skills
 │   └── skill-evolution/           # Local skill evolution audit artifacts
+├── eval/                          # Reproducible GAIA evaluation (fold / nofold ablation)
+├── tests/                         # Unit tests and mock-LLM end-to-end tests
+├── scripts/                       # One-click Windows eval scripts, CI workflow template
 ├── wiki/
 │   └── assets/                    # Architecture diagrams and other visual assets
 ├── Dockerfile
+├── pyproject.toml
 ├── requirements.txt
 └── README.md
 ```
@@ -70,8 +76,8 @@ Noema/
 
 Recommended environment:
 
-- Python 3.11+
-- macOS or Linux
+- Python 3.10+
+- Windows, macOS or Linux (CI runs the tests on Ubuntu and Windows)
 - Git
 - ripgrep (optional, recommended)
 - Access to an OpenAI-compatible or Anthropic-compatible model API
@@ -80,8 +86,8 @@ Install dependencies:
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"          # installs the `noema` command; runtime deps only: pip install -r requirements.txt
 ```
 
 ### 2. Configure `.env`
@@ -259,6 +265,29 @@ Local audit artifacts:
 .noema/skill-evolution/skill_usage_stats.json
 .noema/skill-evolution/history/
 ```
+
+## Tests
+
+```bash
+python -m pytest
+```
+
+The tests never call a real model. `tests/mock_llm.py` is a local server that speaks both the OpenAI and
+Anthropic streaming protocols and, like the real APIs, rejects requests where a tool call has no matching
+result. Coverage includes:
+
+- The agent loop on both protocols: several tool calls in one turn, denied tools, a turn budget that runs
+  out mid-turn, tool exceptions, `compact_context` folding, and the utilization gate for folding
+- Shell risk analysis: `/bin/rm`, `find -delete`, inline `python -c` / `node -e` code, `curl | sh` and
+  nested shells are flagged; ordinary commands are not
+- Prompt caching: byte-stable request prefixes, Anthropic cache breakpoints, token accounting with caching
+- Permission rules, BM25 skill retrieval, sessions, frontmatter, API configuration, pricing, MCP shutdown
+- The GAIA harness: scoring, statistics, budget guard and the worker end to end
+
+## Evaluation
+
+See [eval/README.md](eval/README.md) for the GAIA harness and [data/README.md](data/README.md) for
+obtaining the benchmark data (it is not distributed with this repository).
 
 ## Further Reading
 

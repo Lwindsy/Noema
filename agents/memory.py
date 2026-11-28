@@ -87,7 +87,7 @@ def list_memories() -> list[MemoryEntry]:
         if f.name == "MEMORY.md":
             continue
         try:
-            result = parse_frontmatter(f.read_text())
+            result = parse_frontmatter(f.read_text(encoding="utf-8"))
             meta = result.meta
             # Files without name/type are not valid memory entries.
             if not meta.get("name") or not meta.get("type"):
@@ -113,7 +113,7 @@ def save_memory(name: str, description: str, type: str, content: str) -> str:
     d = get_memory_dir()
     filename = f"{type}_{_slugify(name)}.md"
     text = format_frontmatter({"name": name, "description": description, "type": type}, content)
-    (d / filename).write_text(text)
+    (d / filename).write_text(text, encoding="utf-8")
     _update_memory_index()
     return filename
 
@@ -136,7 +136,7 @@ def _update_memory_index() -> None:
     lines = ["# Memory Index", ""]
     for m in memories:
         lines.append(f"- **[{m.name}]({m.filename})** ({m.type}) — {m.description}")
-    _get_index_path().write_text("\n".join(lines))
+    _get_index_path().write_text("\n".join(lines), encoding="utf-8")
 
 
 def load_memory_index() -> str:
@@ -144,7 +144,7 @@ def load_memory_index() -> str:
     index_path = _get_index_path()
     if not index_path.exists():
         return ""
-    content = index_path.read_text()
+    content = index_path.read_text(encoding="utf-8")
     lines = content.split("\n")
     if len(lines) > MAX_INDEX_LINES:
         content = "\n".join(lines[:MAX_INDEX_LINES]) + "\n\n[... truncated, too many memory entries ...]"
@@ -186,7 +186,7 @@ def scan_memory_headers() -> list[MemoryHeader]:
         try:
             stat = f.stat()
             # The implementation reads the whole file but parses only the first 30 lines, reducing model input rather than disk reads.
-            raw = f.read_text()
+            raw = f.read_text(encoding="utf-8")
             # Parse only the first 30 lines, which generally cover frontmatter.
             first30 = "\n".join(raw.split("\n")[:30])
             result = parse_frontmatter(first30)
@@ -314,7 +314,7 @@ async def select_relevant_memories(
         result: list[RelevantMemory] = []
         for h in selected:
             # Read each selected memory file.
-            content = Path(h.file_path).read_text()
+            content = Path(h.file_path).read_text(encoding="utf-8")
             # Truncate large files so one memory does not consume too much context.
             if len(content.encode()) > MAX_MEMORY_BYTES_PER_FILE:
                 # This also truncates by characters, so encoded Chinese may exceed the byte constant; callers account for the total budget.

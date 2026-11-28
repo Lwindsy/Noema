@@ -230,3 +230,21 @@ analysis_progress.md
 /wiki/**/*.md
 /*.md
 !/README.md
+
+# GAIA eval outputs
+eval/runs/
+
+# --- Public-repo hygiene ---
+# Benchmark data: GAIA is gated and HLE carries a canary string; do not republish them.
+data/*
+!data/README.md
+# Third-party papers
+paper/
+# IDE / OS files
+.idea/
+.DS_Store
+# Runtime artifacts (sessions contain conversation history; eval outputs contain absolute paths)
+.noema/sessions/
+.noema/.DS_Store
+# Third-party skill bundling ~160 novel texts; not part of this project
+.noema/skills/Chinese-WebNovel-Skill/

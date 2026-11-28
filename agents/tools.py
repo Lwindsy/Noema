@@ -34,14 +34,6 @@ CONCURRENCY_SAFE_TOOLS = {"read_file", "list_files", "grep_search"}
 
 
 
-def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[ToolDef]:
-    """Return currently available tool definitions, excluding inactive deferred tools and unrelated metadata before API calls."""
-    tools = all_tools if all_tools is not None else tool_definitions
-    return [
-        {k: v for k, v in t.items() if k != "deferred"}
-        for t in tools
-        if not t.get("deferred") or t["name"] in _activated_tools
-    ]
 
 
 
@@ -259,7 +251,7 @@ def _resolve_tool_path(raw_path: str, *, must_exist: bool = True) -> Path:
 def _read_file(inp:dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"])
-        content = path.read_text(errors="replace")
+        content = path.read_text(encoding="utf-8", errors="replace")
         lines = content.split("\n")
         numbered = "\n".join(f"{i + 1:4d} | {line}" for i, line in enumerate(lines))
         return numbered
@@ -271,7 +263,7 @@ def _write_file(inp:dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"], must_exist=False)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(inp["content"])
+        path.write_text(inp["content"], encoding="utf-8")
         _auto_update_memory_index(str(path))
         lines = inp["content"].split("\n")
         line_count = len(lines)
@@ -292,7 +284,7 @@ def _auto_update_memory_index(file_path:str) -> None:
                 if f.name == "MEMORY.md":
                     continue
                 try:
-                    raw = f.read_text()
+                    raw = f.read_text(encoding="utf-8")
                     name_match = re.search(r"^name:\s*(.+)$", raw, re.MULTILINE)
                     type_match = re.search(r"^type:\s*(.+)$", raw, re.MULTILINE)
                     desc_match = re.search(r"^description:\s*(.+)$", raw, re.MULTILINE)
@@ -303,7 +295,7 @@ def _auto_update_memory_index(file_path:str) -> None:
                         lines.append(f"- **[{n}]({f.name})** ({t}) — {d}")
                 except Exception:
                     pass
-            (mem_path / "MEMORY.md").write_text("\n".join(lines))
+            (mem_path / "MEMORY.md").write_text("\n".join(lines), encoding="utf-8")
     except Exception:
         pass
 
@@ -349,7 +341,7 @@ def _generate_diff(old_content: str, old_string: str, new_string: str) -> str:
 def _edit_file(inp: dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"])
-        content = path.read_text(errors="replace")
+        content = path.read_text(encoding="utf-8", errors="replace")
 
         actual = _find_actual_string(content, inp["old_string"])
         if not actual:
@@ -360,7 +352,7 @@ def _edit_file(inp: dict) -> str:
             return f"Error: old_string found {occurrences} times in {inp['file_path']}. Must be unique."
 
         new_content = content.replace(actual, inp["new_string"], 1)
-        path.write_text(new_content)
+        path.write_text(new_content, encoding="utf-8")
 
         diff = _generate_diff(content, actual, inp["new_string"])
 
@@ -411,7 +403,7 @@ def _grep_search(inp: dict) -> str:
             args.extend(["--", pattern, path])
 
             result = subprocess.run(
-                args, capture_output=True, text=True, timeout=10
+                args, capture_output=True, text=True, errors="replace", timeout=10
             )
             if result.returncode == 1:
                 return "No matches found."
@@ -451,7 +443,7 @@ def _grep_python(pattern: str, directory: str, include: str | None) -> str:
             if include_pattern and not fnmatch.fnmatch(name, include_pattern):
                 continue
             try:
-                text = Path(full).read_text(errors="replace")
+                text = Path(full).read_text(encoding="utf-8", errors="replace")
                 for i, line in enumerate(text.split("\n")):
                     if regex.search(line):
                         matches.append(f"{full}:{i+1}:{line}")
@@ -526,6 +518,9 @@ def _run_shell(inp: dict) -> str:
             shell=True,
             capture_output=True,
             text=True,
+            # Decode with the platform encoding but never crash on undecodable output
+            # (common on Windows when a tool prints UTF-8 into a GBK console).
+            errors="replace",
             timeout=timeout_s,
         )
         output = result.stdout or ""
@@ -542,27 +537,9 @@ def _run_shell(inp: dict) -> str:
 
 # Dangerous-command detection patterns.
 
-DANGEROUS_PATTERNS = [
-    re.compile(r"\brm\s"),
-    re.compile(r"\bgit\s+(push|reset|clean|checkout\s+\.)"),
-    re.compile(r"\bsudo\b"),
-    re.compile(r"\bmkfs\b"),
-    re.compile(r"\bdd\s"),
-    re.compile(r">\s*/dev/"),
-    re.compile(r"\bkill\b"),
-    re.compile(r"\bpkill\b"),
-    re.compile(r"\breboot\b"),
-    re.compile(r"\bshutdown\b"),
-    re.compile(r"\bdel\s", re.IGNORECASE),
-    re.compile(r"\brmdir\s", re.IGNORECASE),
-    re.compile(r"\bformat\s", re.IGNORECASE),
-    re.compile(r"\btaskkill\s", re.IGNORECASE),
-    re.compile(r"\bRemove-Item\s", re.IGNORECASE),
-    re.compile(r"\bStop-Process\s", re.IGNORECASE),
-]
-# Check listed risk patterns; no match does not prove a command safe.
-def is_dangerous(command: str) -> bool:
-    return any(p.search(command) for p in DANGEROUS_PATTERNS)
+# Risk analysis lives in shell_safety: it tokenizes the command, unwraps nested shells
+# and inspects inline interpreter code instead of regex-matching the raw string.
+from .shell_safety import is_dangerous, split_simple_commands  # noqa: E402
 
 # Permission rules.
 # Parse tool(pattern) rules; a rule without arguments matches the entire tool.
@@ -577,7 +554,7 @@ def _load_settings(file_path: Path) -> dict | None:
     if not file_path.exists():
         return None
     try:
-        return json.loads(file_path.read_text())
+        return json.loads(file_path.read_text(encoding="utf-8"))
     except Exception:
         return None
 
@@ -635,12 +612,26 @@ def _matches_rule(rule: dict, tool_name: str, inp: dict) -> bool:
 # Check all deny rules before allow rules so explicit denials take precedence.
 def _check_permission_rules(tool_name: str, inp: dict) -> str | None:
     rules = load_permission_rules()
+    # Compound shell commands are judged per simple command: any denied part denies the whole
+    # command, and allow rules apply only if every part is allowed. Otherwise an allow rule
+    # for `npm test*` would also auto-approve `npm test; rm -rf ~`. Commands that cannot be
+    # split reliably (substitution, heredoc) are never auto-allowed.
+    candidates = [inp]
+    allow_possible = True
+    if tool_name == "run_shell":
+        parts = split_simple_commands(inp.get("command", ""))
+        if parts is None:
+            allow_possible = False
+        elif parts:
+            candidates = [inp] + [{**inp, "command": part} for part in parts]
     for rule in rules["deny"]:
-        if _matches_rule(rule, tool_name, inp):
+        if any(_matches_rule(rule, tool_name, c) for c in candidates):
             return "deny"
-    for rule in rules["allow"]:
-        if _matches_rule(rule, tool_name, inp):
-            return "allow"
+    if not allow_possible or not rules["allow"]:
+        return None
+    checked = candidates[1:] if len(candidates) > 1 else candidates
+    if all(any(_matches_rule(rule, tool_name, c) for rule in rules["allow"]) for c in checked):
+        return "allow"
     return None
 
 
