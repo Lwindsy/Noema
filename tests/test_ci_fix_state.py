@@ -256,6 +256,33 @@ def test_load_rejects_damaged_state(state, checkout, tmp_path, change):
         fs.FixState.load(path.parent)
 
 
+@pytest.mark.parametrize("pattern", [".", "./", "*", "**", "**/*", "*/*", "*.*", "?", "[?]", "./**/[]"])
+def test_scope_requires_a_concrete_name_at_all_entry_points(state, tmp_path, pattern):
+    allowed = ["src/*.py", "requirements*.txt", "pkg/"]
+    hypothesis(state, expected_scope=allowed)
+    mixed = [*allowed, pattern]
+    with pytest.raises(ValueError, match=r"expected_scope.*src/\*\.py"):
+        hypothesis(state, expected_scope=mixed, refuted_by="new evidence")
+    assert state.hypotheses[0]["status"] == "active" and state.budget_used["hypotheses"] == 0
+    with pytest.raises(ValueError, match="specific file"):
+        fs.scope_findings([".github/workflows/ci.yml"], mixed)
+
+    directory = tmp_path / "state"
+    data = state.to_dict()
+    data["hypotheses"][0]["expected_scope"] = mixed
+    (directory / "state.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="specific file"):
+        fs.FixState.load(directory)
+
+
+def test_named_patterns_and_directories_only_cover_matching_changes(state, tmp_path):
+    allowed = ["src/*.py", "requirements*.txt", "pkg/"]
+    assert hypothesis(state, expected_scope=allowed)["expected_scope"] == allowed
+    assert fs.FixState.load(tmp_path / "state").hypotheses == state.hypotheses
+    paths = ["src/sub/check.py", "requirements-dev.txt", "pkg/data", ".github/workflows/ci.yml"]
+    assert [f["file"] for f in fs.scope_findings(paths, allowed)] == [".github/workflows/ci.yml"]
+
+
 def test_scope_is_case_sensitive_with_whole_path_globs():
     changed = ["pkg/x", "pkg2/x", "nested/a/t.py", "doc/x", "item.7", "config.ini", "DOC/x", "src/ab", "lost"]
     findings = fs.scope_findings(

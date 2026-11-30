@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from uuid import uuid4
 
-from .pilot import _batch_lock
+from .locks import directory_lock
 from .redact import redact_text
 from .worktree_diff import worktree_patch
 
@@ -60,6 +60,8 @@ def _strings(values, field, limit):
 def _scope(patterns):
     _strings(patterns, "expected_scope", MAX_SCOPE)
     for pattern in patterns:
+        if not pattern.strip("*?[]/."):
+            raise ValueError("expected_scope must name a specific file, directory, or pattern such as 'src/*.py'")
         parts = pattern.split("/")
         if (
             pattern.startswith("/")
@@ -263,7 +265,7 @@ class FixState:
         )
         _validate(data, directory)
         directory.mkdir(parents=True, exist_ok=True)
-        with _batch_lock(directory / ".fix-state.lock"):
+        with directory_lock(directory / ".fix-state.lock"):
             path = directory / "state.json"
             if path.exists() or path.is_symlink():
                 raise ValueError("Repair state already exists")
@@ -315,7 +317,7 @@ class FixState:
 
     @contextmanager
     def _edit(self):
-        with _batch_lock(self._directory / ".fix-state.lock"):
+        with directory_lock(self._directory / ".fix-state.lock"):
             if _read(self._directory) != self._data:
                 raise ValueError("Repair state changed on disk; reload before writing")
             data = self.to_dict()
@@ -433,8 +435,7 @@ def scope_findings(changed_files, expected_scope):
 
     def matches(path, pattern):
         return (
-            pattern == "."
-            or path == pattern
+            path == pattern
             or path.startswith(pattern + "/")
             or (any(c in pattern for c in "*?[") and fnmatchcase(path, pattern))
         )
