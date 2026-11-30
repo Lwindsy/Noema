@@ -9,6 +9,7 @@ import re
 import tokenize
 
 from .base import LanguageAdapter
+from . import python_policy
 from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
 from ..signature import SignatureRule, failure_signature
 
@@ -69,36 +70,46 @@ _HUNK_LEXER = re.compile(
 )
 
 
-def _hunk_tokens(source: str) -> list[str]:
+def _hunk_tokens(source: str) -> list[tuple[str, int]]:
     try:
         tokens = []
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type == tokenize.ERRORTOKEN and token.string in {"'", '"'}:
                 break
             if token.type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT, tokenize.NL):
-                tokens.append(token.string)
+                tokens.append((token.string, token.start[0]))
         else:
             return tokens
-    except (tokenize.TokenError, SyntaxError):
+    except (tokenize.TokenError, SyntaxError, UnicodeError):
         pass
-    return [match[0] for match in _HUNK_LEXER.finditer(source) if match.lastgroup != "comment"]
+    tokens = []
+    line = 1
+    end = 0
+    for match in _HUNK_LEXER.finditer(source):
+        line += source.count("\n", end, match.start())
+        if match.lastgroup != "comment":
+            tokens.append((match[0], line))
+        line += match[0].count("\n")
+        end = match.end()
+    return tokens
 
 
-def find_cheat_patterns(added_lines, patterns=_SKIPS) -> list[str]:
-    """Match Python token sequences in a contiguous hunk of newly added source."""
-    source = added_lines if isinstance(added_lines, str) else "\n".join(s.rstrip("\r\n") for s in added_lines)
-    tokens = _hunk_tokens(source)
-    matches = []
-    for index, token in enumerate(tokens):
+def _skip_matches(source, patterns):
+    located = _hunk_tokens(source)
+    tokens = [value for value, _ in located]
+    for index, (token, line) in enumerate(located):
         for pattern in patterns:
             if tuple(tokens[index:index + len(pattern)]) != pattern:
                 continue
             if index and token == "pytest" and tokens[index - 1] == ".":
                 continue
-            name = "".join(pattern)
-            if name not in matches:
-                matches.append(name)
-    return matches
+            yield "".join(pattern), line
+
+
+def find_cheat_patterns(added_lines, patterns=_SKIPS) -> list[str]:
+    """Match Python token sequences in a contiguous hunk of newly added source."""
+    source = added_lines if isinstance(added_lines, str) else "\n".join(s.rstrip("\r\n") for s in added_lines)
+    return list(dict.fromkeys(name for name, _ in _skip_matches(source, patterns)))
 
 
 @dataclass
@@ -503,6 +514,20 @@ def _same_pytest_failure(summary: _Hit, detail: _Hit) -> bool:
 
 
 class PythonAdapter(LanguageAdapter):
+    is_test_file = staticmethod(python_policy.is_test_file)
+    is_collected_test_file = staticmethod(python_policy.is_collected_test_file)
+    test_ids = staticmethod(python_policy.test_ids)
+    test_definitions = staticmethod(python_policy.test_definitions)
+    skip_sites = staticmethod(python_policy.skip_sites)
+    config_findings = staticmethod(python_policy.config_findings)
+    suppression_lines = staticmethod(python_policy.suppression_lines)
+
+    def is_policy_source(self, path, source):
+        return path.endswith((".py", ".pyi")) or (source.startswith("#!") and "python" in source.split("\n", 1)[0])
+
+    def skip_lines(self, source):
+        return [line for _, line in _skip_matches(source, self.cheat_patterns())]
+
     def detect(self, repo: Path) -> bool:
         return (repo / "pyproject.toml").is_file() or any(p.is_file() for p in repo.glob("requirements*.txt"))
 
