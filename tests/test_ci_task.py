@@ -13,7 +13,7 @@ def record():
         repo="owner/example", failed_sha="a" * 40, failed_at="2025-03-30T00:00:00Z",
         workflow_path=".github/workflows/ci.yml", job_name="build", step_name="tests",
         repro_command=None, env=None, log_snapshot="logs/crb-example-aaaaaaaa.txt",
-        reference_fix_sha="b" * 40,
+        reference_fix_sha="b" * 40, failed_jobs=[{"job_name": "build", "steps": ["tests"]}],
     )
 
 
@@ -29,6 +29,11 @@ def test_task_round_trip(tmp_path, record):
     ("split", "validation"), ("failed_sha", "a" * 39),
     ("reference_fix_sha", "x" * 40), ("failed_at", "2025-02-30T00:00:00Z"),
     ("env", []), ("repro_command", 123),
+    ("failed_jobs", None), ("failed_jobs", {"job_name": "build", "steps": []}),
+    ("failed_jobs", [{}]), ("failed_jobs", [{"job_name": 1, "steps": []}]),
+    ("failed_jobs", [{"job_name": "build", "steps": "tests"}]),
+    ("failed_jobs", [{"job_name": "build", "steps": [4]}]),
+    ("failed_jobs", [{"job_name": "build", "steps": [], "diff": "patch"}]),
 ])
 def test_invalid_field(tmp_path, record, field, invalid):
     path = tmp_path / "tasks.jsonl"
@@ -44,6 +49,14 @@ def test_missing_field_reports_line(tmp_path, record):
     path.write_text(complete + "\n" + json.dumps(record), encoding="utf-8")
     with pytest.raises(ValueError, match="tasks.jsonl:2:.*env"):
         list(read_tasks(path))
+
+
+def test_read_first_version_without_failed_jobs(tmp_path, record):
+    del record["failed_jobs"]
+    path = tmp_path / "tasks.jsonl"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    task, = read_tasks(path)
+    assert task.failed_jobs == []
 
 
 def test_normalize_offset_across_day_boundary():

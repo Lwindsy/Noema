@@ -3,9 +3,15 @@
 import json
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypedDict
+
+
+class FailedJob(TypedDict):
+    job_name: str
+    steps: list[str]
 
 
 def utc_timestamp(value: str | datetime) -> str:
@@ -38,6 +44,7 @@ class Task:
     env: dict | None
     log_snapshot: str
     reference_fix_sha: str
+    failed_jobs: list[FailedJob] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         for key in ("id", "source", "language", "repo", "workflow_path", "log_snapshot"):
@@ -57,6 +64,13 @@ class Task:
                 raise ValueError(f"{key} must be a string or null")
         if self.env is not None and not isinstance(self.env, dict):
             raise ValueError("env must be an object or null")
+        if not isinstance(self.failed_jobs, list):
+            raise ValueError("failed_jobs must be a list")
+        for job in self.failed_jobs:
+            if (not isinstance(job, dict) or job.keys() != {"job_name", "steps"}
+                    or not isinstance(job["job_name"], str) or not isinstance(job["steps"], list)
+                    or not all(isinstance(step, str) for step in job["steps"])):
+                raise ValueError("failed_jobs entries require a string job_name and a list of string steps")
 
 
 def read_tasks(path: Path) -> Iterator[Task]:
