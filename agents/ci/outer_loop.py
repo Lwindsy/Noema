@@ -3,6 +3,7 @@
 import base64
 from collections import Counter
 from datetime import datetime, timezone
+from http.client import HTTPException
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -11,8 +12,18 @@ import shutil
 import time
 from uuid import uuid4
 
-from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, GitHubAPI, component, repository, role_token
-from .workspace import _git, _remove_readonly
+from .github_api import (
+    ADMIN_ENV,
+    DEFAULT_ORG,
+    EVAL_ENV,
+    APIError,
+    GitHubAPI,
+    RateLimitError,
+    component,
+    repository,
+    role_token,
+)
+from .workspace import WorkspaceError, _git, _remove_readonly
 
 
 _ON = re.compile(r"""^(?:on|'on'|"on")[ \t]*:(?=[ \t\r\n#]|$)""")
@@ -186,7 +197,9 @@ def _push(scratch, target, sha, branch, token):
     if result.returncode == 0 and any(line.startswith("*\t") for line in result.stdout.splitlines()):
         return None
     output = (result.stderr + result.stdout).lower()
-    if "shallow" in output:
+    if re.search(
+        r"\bshallow (?:updates?|history|roots?) (?:not allowed|is not allowed|rejected|not supported)", output
+    ):
         return "shallow_history"
     if any(
         hint in output
@@ -204,27 +217,59 @@ def _push(scratch, target, sha, branch, token):
     return "remote_rejected"
 
 
-def check_verdict(checks, elapsed, *, first_wait=300, timeout=3600, early_failure=True):
+def _history_url(task):
+    return f"https://github.com/{repository(task.repo)}.git"
+
+
+def _deepen(scratch, task):
+    # _git constructs a fresh, anonymous environment. Only _push receives the auth header.
+    fetch = _git(
+        scratch,
+        "fetch",
+        "--unshallow",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        _history_url(task),
+        task.failed_sha,
+        ok=None,
+        timeout=1800,
+    )
+    return (
+        fetch.returncode == 0
+        and _git(scratch, "rev-parse", "--is-shallow-repository", offline=True).stdout.strip() == "false"
+    )
+
+
+def check_verdict(checks, elapsed, *, workflow_runs=(), first_wait=300, timeout=3600, early_failure=True):
     """Return None while polling should continue."""
-    bad = any(c.get("conclusion") in _BAD for c in checks)
-    complete = bool(checks) and all(c["status"] == "completed" for c in checks)
+    rows = [*workflow_runs, *checks]
+    bad = any(c.get("conclusion") in _BAD for c in rows)
+    complete = bool(workflow_runs) and all(c["status"] == "completed" for c in rows)
     if bad and (early_failure or complete):
         return "failed"
     if complete:
         return "passed" if any(c.get("conclusion") == "success" for c in checks) else "no_signal"
-    if not checks and elapsed >= min(first_wait, timeout):
+    if not rows and elapsed >= first_wait:
         return "no_signal"
     return "timeout" if elapsed >= timeout else None
 
 
-def _checks(api, target, sha, deadline):
+def _pages(api, endpoint, key, deadline):
     rows = []
     page = 1
     while True:
-        data = api.request(
-            "GET", f"/repos/{target}/commits/{sha}/check-runs?per_page=100&page={page}", deadline=deadline
-        )
-        batch = data["check_runs"]
+        separator = "&" if "?" in endpoint else "?"
+        data = api.request("GET", f"{endpoint}{separator}per_page=100&page={page}", deadline=deadline)
+        batch = data[key]
+        if not isinstance(batch, list) or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("status"), str)
+            or not isinstance(row.get("conclusion"), (str, type(None)))
+            for row in batch
+        ):
+            raise ValueError("Invalid GitHub run status")
         rows.extend(batch)
         total = data.get("total_count")
         if not batch or (len(rows) >= total if total is not None else len(batch) < 100):
@@ -234,6 +279,81 @@ def _checks(api, target, sha, deadline):
 
 def _stamp(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _observe(api, target, sha, clock, sleep, interval, timeout, first_wait, early_failure):
+    started = clock()
+    deadline = started + timeout
+    runs, checks = [], []
+    first = reason = None
+    polls = errors = 0
+    observed_empty = False
+    verdict = "timeout"
+    while clock() < deadline:
+        polls += 1
+        pause = interval
+        try:
+            # Read the workflow barrier first, then the checks belonging to this SHA.
+            current_runs = _pages(
+                api, f"/repos/{target}/actions/runs?head_sha={sha}", "workflow_runs", deadline
+            )
+            if current_runs:
+                runs = current_runs
+            current_checks = _pages(api, f"/repos/{target}/commits/{sha}/check-runs", "check_runs", deadline)
+            observed_empty = not (current_runs or current_checks or runs or checks)
+            if current_checks:
+                checks = current_checks
+                if first is None:
+                    first = _stamp(clock())
+            verdict = None
+            if current_checks or current_runs or not (checks or runs):
+                verdict = check_verdict(
+                    current_checks,
+                    clock() - started,
+                    workflow_runs=current_runs,
+                    first_wait=first_wait,
+                    timeout=timeout,
+                    early_failure=early_failure,
+                )
+            if verdict is not None:
+                runs, checks = current_runs, current_checks
+                break
+            limit = deadline if runs or checks else min(deadline, started + first_wait)
+        except (APIError, OSError, HTTPException) as exc:
+            errors += 1
+            observed_empty = False
+            if early_failure and any(r.get("conclusion") in _BAD for r in runs):
+                verdict = "failed"
+                break
+            if (
+                isinstance(exc, APIError)
+                and exc.status not in (0, 408, 429)
+                and exc.status < 500
+                and not isinstance(exc, RateLimitError)
+            ):
+                verdict, reason = "api_error", f"http_{exc.status}"
+                break
+            if isinstance(exc, RateLimitError) and exc.retry_at is not None:
+                pause = max(pause, exc.retry_at - clock())
+            limit = deadline
+        except Exception:
+            # A push has already happened. Keep its identity even if a response cannot be interpreted.
+            errors += 1
+            verdict, reason = "api_error", "invalid_response"
+            break
+        verdict = "timeout"
+        sleep(min(pause, max(0, limit - clock())))
+    else:
+        if observed_empty and clock() - started >= first_wait:
+            verdict = "no_signal"
+    return verdict, reason, runs, checks, first, polls, errors
+
+
+def _run_url(target, value):
+    match = re.match(
+        rf"^(https://github\.com/{re.escape(target)}/actions/runs/\d+)(?=[/?#]|$)", str(value), re.I
+    )
+    return match[1] if match else None
 
 
 def run_outer_loop(
@@ -251,6 +371,7 @@ def run_outer_loop(
     timeout=3600,
     first_wait=300,
     early_failure=True,
+    deepen_on_rejection=True,
     clock=time.time,
     sleep=time.sleep,
 ):
@@ -284,59 +405,48 @@ def run_outer_loop(
         sha = _candidate(scratch, workspace, task, workflow_text, run_id)
         start = clock()
         reason = _push(scratch, eval_repo, sha, branch, token)
+        deepened, deepen_seconds = False, 0
+        if reason == "shallow_history" and deepen_on_rejection:
+            begin_fetch = clock()
+            try:
+                deepened = _deepen(scratch, task)
+            except (WorkspaceError, OSError, ValueError):
+                deepened = False
+            deepen_seconds = clock() - begin_fetch
+            reason = _push(scratch, eval_repo, sha, branch, token) if deepened else "deepen_failed"
     finally:
         if os.name == "nt":
             shutil.rmtree(scratch, onerror=_remove_readonly)
         else:
             shutil.rmtree(scratch)
-    first = url = None
-    polls, checks = 0, []
-    verdict = "push_rejected" if reason else None
-    poll_start = clock()
-    while verdict is None:
-        elapsed = clock() - poll_start
-        if polls and elapsed >= timeout:
-            verdict = check_verdict(
-                checks, elapsed, first_wait=first_wait, timeout=timeout, early_failure=early_failure
-            )
-            if verdict:
-                break
-        polls += 1
-        try:
-            observed = _checks(api, eval_repo, sha, poll_start + timeout)
-            if observed or first is None:
-                checks = observed
-        except TimeoutError:
-            verdict = "timeout"
-            break
-        if checks and first is None:
-            first = _stamp(clock())
-        for check in checks:
-            match = re.match(
-                rf"^(https://github\.com/{re.escape(eval_repo)}/actions/runs/\d+)(?:/|$)",
-                check.get("details_url") or "",
-                re.I,
-            )
-            if match:
-                url = match[1]
-                break
-        elapsed = clock() - poll_start
-        verdict = check_verdict(
-            checks, elapsed, first_wait=first_wait, timeout=timeout, early_failure=early_failure
+    if reason:
+        verdict, runs, checks, first, polls, errors = "push_rejected", [], [], None, 0, 0
+    else:
+        verdict, reason, runs, checks, first, polls, errors = _observe(
+            api, eval_repo, sha, clock, sleep, interval, timeout, first_wait, early_failure
         )
-        if verdict is None:
-            deadline = min(first_wait, timeout) if first is None else timeout
-            sleep(min(interval, max(0, deadline - elapsed)))
     end = clock()
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
-    public = [
-        {
-            k: str(c[k]).replace(encoded, "[REDACTED]").replace(token, "[REDACTED]")
-            if c.get(k) is not None
+
+    def safe(value):
+        return (
+            str(value).replace(encoded, "[REDACTED]").replace(token, "[REDACTED]")
+            if value is not None
             else None
-            for k in ("name", "status", "conclusion")
-        }
-        for c in checks
+        )
+
+    public = [{k: safe(c.get(k)) for k in ("name", "status", "conclusion")} for c in checks]
+    workflows = [
+        dict(
+            id=r.get("id") if isinstance(r.get("id"), int) else safe(r.get("id")),
+            status=safe(r["status"]),
+            conclusion=safe(r.get("conclusion")),
+            html_url=safe(_run_url(eval_repo, r.get("html_url"))),
+        )
+        for r in runs
+    ]
+    urls = [r["html_url"] for r in workflows] + [
+        safe(_run_url(eval_repo, c.get("details_url"))) for c in checks
     ]
     return dict(
         task_id=task.id,
@@ -347,10 +457,14 @@ def run_outer_loop(
         reason=reason,
         conclusions=dict(Counter(c["conclusion"] or "pending" for c in public)),
         checks=public,
+        workflow_runs=workflows,
         push_started=_stamp(start),
         first_check=first,
         ended=_stamp(end),
         elapsed_seconds=end - start,
         polls=polls,
-        actions_url=url,
+        poll_errors=errors,
+        actions_url=next((url for url in urls if url), None),
+        deepened=deepened,
+        deepen_seconds=deepen_seconds,
     )

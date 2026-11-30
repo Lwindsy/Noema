@@ -53,12 +53,17 @@ def test_failure_conclusions(bad):
     rows = [check(conclusion=bad), check("queued", None)]
     assert outer.check_verdict(rows, 0) == "failed"
     assert outer.check_verdict(rows, 0, early_failure=False) is None
-    assert outer.check_verdict(rows[:1], 0, early_failure=False) == "failed"
+    assert outer.check_verdict(rows[:1], 0, workflow_runs=[check()], early_failure=False) == "failed"
 
 
 def test_check_verdict_no_signal_success_and_timeout():
-    assert outer.check_verdict([check(), check(conclusion="skipped")], 0) == "passed"
-    assert outer.check_verdict([check(conclusion="skipped"), check(conclusion="neutral")], 0) == "no_signal"
+    assert outer.check_verdict([check(), check(conclusion="skipped")], 0, workflow_runs=[check()]) == "passed"
+    assert (
+        outer.check_verdict(
+            [check(conclusion="skipped"), check(conclusion="neutral")], 0, workflow_runs=[check()]
+        )
+        == "no_signal"
+    )
     assert outer.check_verdict([], 299) is None
     assert outer.check_verdict([], 300) == "no_signal"
     assert outer.check_verdict([check("in_progress", None)], 3600) == "timeout"
@@ -127,6 +132,7 @@ def repos(tmp_path, monkeypatch):
     (work / t.workflow_path).write_bytes(b"agent edits\n")
     (work / ".github/workflows/shared.yml").write_bytes(b"untrusted replacement\n")
     monkeypatch.setattr(outer, "_remote_url", lambda target: remote.as_uri())
+    monkeypatch.setattr(outer, "_history_url", lambda task: upstream.as_uri())
     workflow = (
         "name: Demo\r\non: [pull_request]\r\njobs:\r\n  main:\r\n    uses: ./.github/workflows/shared.yml\r\n"
     )
@@ -159,9 +165,17 @@ class Clock:
         self.now += delay
 
 
-def run(repos, exchange, run_id="one", token="synthetic-evaluator-value", **kwargs):
+def run(repos, exchange, run_id="one", token="synthetic-evaluator-value", workflows=None, **kwargs):
     t, work, _, workflow = repos
     clock = Clock()
+
+    def dispatch(method, path, *args):
+        if "/actions/runs?" in path:
+            if workflows is not None:
+                return workflows(method, path, *args)
+            return 200, {}, {"workflow_runs": [dict(id=17, status="completed", conclusion="success")]}
+        return exchange(method, path, *args)
+
     return outer.run_outer_loop(
         t,
         work,
@@ -170,7 +184,7 @@ def run(repos, exchange, run_id="one", token="synthetic-evaluator-value", **kwar
         run_id,
         org="eval",
         token=token,
-        api=GitHubAPI(token, exchange=exchange, clock=clock, sleep=clock.sleep),
+        api=GitHubAPI(token, exchange=dispatch, clock=clock, sleep=clock.sleep),
         clock=clock,
         sleep=clock.sleep,
         interval=2,
@@ -262,9 +276,32 @@ def test_receiver_rejects_new_shallow_boundary(repos, tmp_path, monkeypatch):
     git(tmp_path, "init", "--bare", "--template=", str(bare))
     git(bare, "config", "receive.shallowUpdate", "false")
     monkeypatch.setattr(outer, "_remote_url", lambda target: bare.as_uri())
-    result = run(repos, lambda *a: pytest.fail("rejected push must not poll"))
+    result = run(repos, lambda *a: pytest.fail("rejected push must not poll"), deepen_on_rejection=False)
     assert (result["verdict"], result["reason"]) == ("push_rejected", "shallow_history")
     assert git(bare, "for-each-ref") == ""
+    task, work, _, _ = repos
+    before = snapshot(work)
+    original = subprocess.run
+    operations = []
+
+    def inspect_env(cmd, **kwargs):
+        if "--unshallow" in cmd or "push" in cmd:
+            operations.append("fetch" if "--unshallow" in cmd else "push")
+        if "--unshallow" in cmd:
+            assert "GIT_CONFIG_COUNT" not in kwargs["env"]
+            assert not any("TOKEN" in k or "AUTH" in k for k in kwargs["env"])
+            assert cmd[-1] == task.failed_sha and cmd[-2].startswith("file://")
+        return original(cmd, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", inspect_env)
+        repaired = run(repos, lambda *a: (200, {}, dict(check_runs=[check()])))
+    assert operations == ["push", "fetch", "push"]
+    assert repaired["deepened"] and repaired["deepen_seconds"] >= 0 and repaired["verdict"] == "passed"
+    assert git(bare, "rev-parse", repaired["branch"]) == repaired["sha"]
+    assert git(bare, "rev-parse", "--is-shallow-repository") == "false"
+    assert snapshot(work) == before and not list(work.parent.glob(".noema-eval-*"))
+    verify_workspace(work, task)
 
 
 def test_existing_branch_at_identical_commit_is_not_success(repos, tmp_path):
@@ -327,7 +364,12 @@ def test_existing_branch_and_unique_run_names(repos):
     ],
 )
 def test_poll_timings(repos, rows, kwargs, expected, polls):
-    result = run(repos, lambda *a: (200, {}, dict(check_runs=rows)), **kwargs)
+    result = run(
+        repos,
+        lambda *a: (200, {}, dict(check_runs=rows)),
+        workflows=(lambda *a: (200, {}, {"workflow_runs": []})) if not rows else None,
+        **kwargs,
+    )
     assert result["verdict"] == expected and result["polls"] == polls
     assert bool(result["first_check"]) == bool(rows)
 
@@ -347,7 +389,15 @@ def test_late_first_signal_and_wait_for_other_jobs(repos):
     def exchange(*args):
         return 200, {}, dict(check_runs=next(observations))
 
-    result = run(repos, exchange, first_wait=5, timeout=20, early_failure=False)
+    work = iter([[], [], [], [check("in_progress", None)], [check("in_progress", None)], [check()]])
+    result = run(
+        repos,
+        exchange,
+        first_wait=5,
+        timeout=20,
+        early_failure=False,
+        workflows=lambda *a: (200, {}, dict(workflow_runs=next(work))),
+    )
     assert result["polls"] == 6 and result["verdict"] == "failed" and result["elapsed_seconds"] == 9
 
 
@@ -375,7 +425,7 @@ def test_owner_guard_before_network_and_shallow_rejection(repos, monkeypatch):
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(outer, "_git", reject)
-    result = run(repos, forbidden, token="fake-private")
+    result = run(repos, forbidden, token="fake-private", deepen_on_rejection=False)
     assert result["reason"] == "shallow_history" and result["verdict"] == "push_rejected"
     assert "fake-private" not in repr(result)
     with pytest.raises(ValueError, match="workflow path"):
@@ -392,7 +442,11 @@ def test_eval_token_environment_is_separate_from_admin(repos, monkeypatch):
 
     def authenticate(token, **kwargs):
         assert token == secret
-        return GitHubAPI(token, exchange=lambda *a: (200, {}, dict(check_runs=[check()])), **kwargs)
+        return GitHubAPI(
+            token,
+            exchange=lambda *a: (200, {}, dict(check_runs=[check()], workflow_runs=[check()])),
+            **kwargs,
+        )
 
     monkeypatch.setattr(outer, "GitHubAPI", authenticate)
     with pytest.raises(ValueError, match="role"):
@@ -421,3 +475,149 @@ def test_missing_reusable_workflow_preserves_workspace(repos):
             token="dummy",
         )
     assert before == snapshot(work) and not list(work.parent.glob(".noema-eval-*"))
+
+
+def observe(exchange, *, timeout=10, first_wait=3):
+    clock = Clock()
+    api = GitHubAPI("dummy-only", exchange=exchange, clock=clock, sleep=clock.sleep)
+    return outer._observe(api, "eval/demo", "a" * 40, clock, clock.sleep, 2, timeout, first_wait, True)
+
+
+def test_needs_workflow_barrier_and_workflow_pages(repos):
+    rounds = []
+
+    def workflows(method, path, *args):
+        assert "head_sha=" in path
+        if path.endswith("page=1"):
+            rounds.append(path)
+            return 200, {}, {"workflow_runs": [dict(check(), id=1)], "total_count": 2}
+        status = check("in_progress", None) if len(rounds) == 1 else check(conclusion="failure")
+        return (
+            200,
+            {},
+            {
+                "workflow_runs": [dict(status, id=2, html_url="https://github.com/eval/demo/actions/runs/2")],
+                "total_count": 2,
+            },
+        )
+
+    def checks(*args):
+        rows = [check()] if len(rounds) == 1 else [check(), check(conclusion="failure", name="dependent")]
+        return 200, {}, {"check_runs": rows}
+
+    result = run(repos, checks, workflows=workflows)
+    assert result["polls"] == 2 and result["verdict"] == "failed"
+    assert [r["id"] for r in result["workflow_runs"]] == [1, 2]
+    assert (
+        result["actions_url"]
+        == result["workflow_runs"][1]["html_url"]
+        == "https://github.com/eval/demo/actions/runs/2"
+    )
+
+
+@pytest.mark.parametrize(
+    ("workflow", "checks", "elapsed", "expected"),
+    [
+        ([], [check()], 5, None),
+        ([check("queued", None)], [], 5, None),
+        ([check()], [], 0, "no_signal"),
+        ([check(conclusion="startup_failure")], [], 0, "failed"),
+        ([check()], [check(conclusion="neutral")], 0, "no_signal"),
+        ([check("in_progress", None)], [check(conclusion="failure")], 0, "failed"),
+    ],
+)
+def test_workflow_required_for_terminal_verdict(workflow, checks, elapsed, expected):
+    assert outer.check_verdict(checks, elapsed, workflow_runs=workflow, first_wait=2) == expected
+
+
+def test_transient_poll_errors_recover_and_leave_result(repos):
+    checks = iter([OSError("fake-private"), TimeoutError("fake-private"), 503, 200])
+
+    def exchange(*args):
+        reply = next(checks)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply, {}, {"check_runs": [check()]}
+
+    result = run(repos, exchange, timeout=20, token="fake-private")
+    assert result["verdict"] == "passed" and result["poll_errors"] == 3 and result["polls"] == 4
+    assert result["sha"] and result["branch"] and "fake-private" not in repr(result)
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_permanent_api_error_keeps_pushed_identity(repos, status):
+    def denied(*args):
+        return status, {"X-RateLimit-Reset": "3600"}, {}
+
+    result = run(repos, denied)
+    assert (result["verdict"], result["reason"], result["poll_errors"]) == ("api_error", f"http_{status}", 1)
+    assert result["sha"] == git(repos[2], "rev-parse", result["branch"])
+    assert result["workflow_runs"][0]["id"] == 17
+
+
+def test_persistent_outage_uses_total_deadline():
+    verdict, reason, _, _, _, polls, errors = observe(lambda *a: (502, {}, {}), timeout=7, first_wait=3)
+    assert (verdict, reason, polls, errors) == ("timeout", None, 4, 4)
+
+
+def test_excessive_rate_wait_does_not_retry_before_reset():
+    verdict, reason, _, _, _, polls, errors = observe(
+        lambda *a: (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1600"}, {}), timeout=7
+    )
+    assert (verdict, reason, polls, errors) == ("timeout", None, 1, 1)
+
+
+def test_deepen_failure_removes_scratch_without_second_push(repos, monkeypatch):
+    _, work, _, _ = repos
+    before = snapshot(work)
+    attempts = []
+
+    def push(*args):
+        attempts.append(args[2])
+        return "shallow_history"
+
+    monkeypatch.setattr(outer, "_push", push)
+    monkeypatch.setattr(outer, "_history_url", lambda t: (work.parent / "absent").as_uri())
+    result = run(repos, lambda *a: pytest.fail("rejected candidate must not poll"))
+    assert (result["verdict"], result["reason"], result["deepened"]) == (
+        "push_rejected",
+        "deepen_failed",
+        False,
+    )
+    assert len(attempts) == 1 and snapshot(work) == before and not list(work.parent.glob(".noema-eval-*"))
+
+
+def test_only_one_deepening_attempt_and_duration_recorded(repos, monkeypatch):
+    task, work, _, workflow = repos
+    clock, pushes = Clock(), []
+
+    def reject(scratch, target, sha, branch, token):
+        pushes.append((scratch, sha, branch))
+        return "shallow_history"
+
+    def deepen(scratch, record):
+        assert scratch == pushes[0][0] and record == task
+        clock.sleep(7)
+        return True
+
+    monkeypatch.setattr(outer, "_push", reject)
+    monkeypatch.setattr(outer, "_deepen", deepen)
+    result = outer.run_outer_loop(
+        task,
+        work,
+        workflow,
+        "eval/demo",
+        "one",
+        org="eval",
+        token="synthetic-value",
+        api=object(),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    assert len(pushes) == 2 and pushes[0] == pushes[1]
+    assert (result["reason"], result["deepened"], result["deepen_seconds"], result["polls"]) == (
+        "shallow_history",
+        True,
+        7,
+        0,
+    )

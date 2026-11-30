@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import sys
 import time
 
 from .github_api import (
@@ -89,7 +90,7 @@ def apply_forks(
 ):
     forks = _validated(plan, org)
     if execute and not api.authenticated:
-        raise ValueError("Executing the plan requires an admin token")
+        raise ValueError("Executing the plan requires an admin token or authenticated gh")
     if wait <= 0 or interval <= 0:
         raise ValueError("Expected positive fork readiness limits")
     results = []
@@ -170,9 +171,13 @@ def register_cli(commands):
         cmd = actions.add_parser(name)
         cmd.add_argument("--org", default=DEFAULT_ORG)
         cmd.add_argument("--admin-token-env", default=ADMIN_ENV)
+        cmd.add_argument(
+            "--via-gh", action="store_true", help="Use the current gh login for management requests"
+        )
         if name == "plan":
             cmd.add_argument("--tasks", type=Path, required=True)
             cmd.add_argument("--task", action="append", help="Select a task ID (repeatable)")
+            cmd.add_argument("--task-file", type=Path, help="Read additional task IDs, one per line")
             cmd.add_argument("--out", type=Path, required=True)
         else:
             cmd.add_argument("--plan", type=Path, required=True)
@@ -181,13 +186,24 @@ def register_cli(commands):
 
 
 def run_cli(args):
-    api = GitHubAPI(role_token(args.admin_token_env, forbidden=EVAL_ENV))
+    api = (
+        GitHubAPI(via_gh=True)
+        if args.via_gh
+        else GitHubAPI(role_token(args.admin_token_env, forbidden=EVAL_ENV))
+    )
+    if args.action in ("plan", "check") and not api.authenticated:
+        print("Anonymous GitHub API requests are limited to 60 per hour.", file=sys.stderr)
     if args.action == "plan":
         tasks = list(read_tasks(args.tasks))
         ids = set(args.task or [])
+        if args.task_file is not None:
+            ids.update(
+                s.strip() for s in args.task_file.read_text(encoding="utf-8-sig").splitlines() if s.strip()
+            )
         if ids - {t.id for t in tasks}:
             raise ValueError("Unknown task ID in selection")
-        plan = plan_forks((t for t in tasks if not ids or t.id in ids), api, args.org)
+        selected = args.task is not None or args.task_file is not None
+        plan = plan_forks((t for t in tasks if not selected or t.id in ids), api, args.org)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(
             json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"

@@ -1,5 +1,6 @@
 import json
 import io
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -129,7 +130,8 @@ def test_idempotent_apply_after_partial_failure_and_check():
 
 
 @pytest.mark.parametrize(
-    ("status", "headers"), [(403, {"X-RateLimit-Reset": "103"}), (429, {"Retry-After": "3"})]
+    ("status", "headers"),
+    [(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "103"}), (429, {"Retry-After": "3"})],
 )
 def test_rate_limit_and_retry_budget(status, headers):
     calls, sleeps = [], []
@@ -295,3 +297,210 @@ def test_http_transport_uses_header_only_and_never_redirects(monkeypatch):
     assert req.get_header("Authorization") == "Bearer " + secret
     assert req.full_url == "https://api.github.com/repos/eval/demo/actions/permissions"
     assert secret.encode() not in req.data and req.get_method() == "PUT"
+
+
+def test_plan_follows_renamed_repo_and_preserves_dataset_name():
+    seen = []
+
+    def exchange(method, path, payload, token, timeout):
+        seen.append(path)
+        if path == "/repos/old/project":
+            return 301, {"Location": "https://api.github.com/repositories/37"}, {}
+        if path == "/repositories/37":
+            return 200, {}, upstream("new-owner/project")
+        return 404, {}, {}
+
+    plan = plan_forks([task("first", "old/project")], GitHubAPI(exchange=exchange), "eval")
+    (item,) = plan["forks"]
+    assert item["source"] == "new-owner/project" and item["tasks"][0]["repo"] == "old/project"
+    assert seen == ["/repos/old/project", "/repositories/37", "/repos/eval/project"]
+
+
+@pytest.mark.parametrize(
+    ("method", "location"),
+    [
+        ("POST", "/repositories/4"),
+        ("PUT", "https://api.github.com/repos/a/b"),
+        ("GET", "//example.invalid/a"),
+        ("GET", "https://api.github.com.example.invalid/a"),
+        ("GET", "http://api.github.com/a"),
+        ("GET", "https://api.github.com:444/a"),
+        ("GET", "https://name@api.github.com/a"),
+    ],
+)
+def test_redirect_boundaries(method, location):
+    calls = []
+
+    def exchange(*args):
+        calls.append(args[1])
+        return 307, {"Location": location}, {}
+
+    with pytest.raises(APIError, match="307"):
+        GitHubAPI("test-private", exchange=exchange).request(method, "/repos/a/b")
+    assert calls == ["/repos/a/b"]
+
+
+def test_redirect_limit_and_permissions_403():
+    calls = []
+
+    def redirect(*args):
+        calls.append(args[1])
+        return 302, {"Location": f"/repositories/{len(calls)}"}, {}
+
+    with pytest.raises(APIError, match="302"):
+        GitHubAPI(exchange=redirect).request("GET", "/repos/a/b")
+    assert len(calls) == 4
+
+    def denied(*args):
+        return 403, {"X-RateLimit-Reset": "110", "X-RateLimit-Remaining": "9"}, {}
+
+    with pytest.raises(APIError, match="403"):
+        GitHubAPI(exchange=denied, clock=lambda: 100, sleep=lambda n: pytest.fail("unexpected wait")).request(
+            "GET", "/repos/a/b"
+        )
+
+
+def test_task_file_union_and_empty_file(tmp_path, monkeypatch, capsys):
+    svc = Service()
+    monkeypatch.delenv("NOEMA_CI_ADMIN_TOKEN", raising=False)
+    monkeypatch.setattr(cli.eval_forks, "GitHubAPI", lambda token: GitHubAPI(token, exchange=svc))
+    manifest, ids, output = [tmp_path / name for name in ("tasks", "ids", "plan")]
+    rows = [
+        Task(
+            k,
+            "crb",
+            "dev",
+            "python",
+            "up/demo",
+            "a" * 40,
+            "2024-01-01T00:00:00Z",
+            "ci.yml",
+            None,
+            None,
+            None,
+            None,
+            "logs/t",
+            "b" * 40,
+        )
+        for k in ("a", "b", "c")
+    ]
+    write_tasks(manifest, rows)
+    ids.write_text("\ufeff   b \n\nb\n", encoding="utf-8")
+    args = [
+        "forks",
+        "plan",
+        "--tasks",
+        str(manifest),
+        "--task-file",
+        str(ids),
+        "--out",
+        str(output),
+        "--org",
+        "eval",
+    ]
+    assert cli.main(args + ["--task", "a"]) == 0
+    assert "60 per hour" in capsys.readouterr().err
+    assert [t["task_id"] for t in json.loads(output.read_text())["forks"][0]["tasks"]] == ["a", "b"]
+    ids.write_text("\n", encoding="utf-8")
+    assert cli.main(args) == 0 and json.loads(output.read_text())["forks"] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "rc"),
+    [(200, b'{"enabled":true}', 0), (204, b"", 0), (403, b'{"message":"test-only"}', 1)],
+)
+def test_gh_include_response_parser(status, body, rc):
+    public = f"HTTP/2.0 {status} Example\r\nX-RateLimit-Remaining: 2\r\n\r\n".encode() + body
+    reply = subprocess.CompletedProcess(["gh"], rc, public, b"private client diagnostic")
+    code, headers, parsed = github_api._gh_response(reply)
+    assert code == status and headers["x-ratelimit-remaining"] == "2"
+    assert parsed == ({"enabled": True} if status == 200 else {})
+
+
+def test_logged_in_gh_handles_all_management_commands(tmp_path, monkeypatch, capsys):
+    fixture_secret = "private-test-value"
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "NOEMA_CI_ADMIN_TOKEN", "NOEMA_CI_EVAL_TOKEN", "GH_DEBUG"):
+        monkeypatch.setenv(name, fixture_secret)
+    monkeypatch.setattr(
+        cli.eval_forks, "role_token", lambda *a, **kw: pytest.fail("gh must keep its own login")
+    )
+    service = Service()
+
+    def fake_gh(cmd, **kwargs):
+        assert cmd[:6] == ["gh", "api", "--hostname", "github.com", "--include", "--method"]
+        assert cmd[-2] == "--" and cmd[-1].startswith("/") and not cmd[-1].startswith("//")
+        assert fixture_secret not in repr(cmd) + repr(kwargs) and kwargs["stderr"] is subprocess.DEVNULL
+        assert "auth" not in cmd
+        data = kwargs["input"]
+        assert ("--input" in cmd) == (data is not None)
+        if data:
+            assert cmd[cmd.index("--input") + 1] == "-"
+        status, headers, body = service(
+            cmd[6], cmd[-1], json.loads(data) if data else None, None, kwargs["timeout"]
+        )
+        output = f"HTTP/2 {status}\n\n".encode() + json.dumps(body).encode()
+        return subprocess.CompletedProcess(cmd, int(status >= 400), output, fixture_secret.encode())
+
+    monkeypatch.setattr(github_api.subprocess, "run", fake_gh)
+    manifest, plan = tmp_path / "tasks.jsonl", tmp_path / "plan.json"
+    write_tasks(
+        manifest,
+        [
+            Task(
+                "a",
+                "crb",
+                "dev",
+                "python",
+                "up/demo",
+                "a" * 40,
+                "2025-01-01T00:00:00Z",
+                "ci.yml",
+                None,
+                None,
+                None,
+                None,
+                "logs/a",
+                "b" * 40,
+            )
+        ],
+    )
+    assert (
+        cli.main(["forks", "plan", "--via-gh", "--org", "eval", "--tasks", str(manifest), "--out", str(plan)])
+        == 0
+    )
+    args = ["--via-gh", "--org", "eval", "--plan", str(plan)]
+    assert cli.main(["forks", "apply", *args]) == 0
+    assert all(method == "GET" for method, _, _ in service.calls)
+    assert cli.main(["forks", "apply", *args, "--execute"]) == 0
+    assert [m for m, _, _ in service.calls if m != "GET"] == ["POST", "PUT"]
+    assert cli.main(["forks", "check", *args]) == 0
+    captured = capsys.readouterr()
+    assert not captured.err and fixture_secret not in captured.out + plan.read_text()
+
+
+def test_gh_validates_paths_and_does_not_report_subprocess_stderr(monkeypatch):
+    calls = []
+
+    def fail(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 4, b"", b"private-gh-diagnostic")
+
+    monkeypatch.setattr(github_api.subprocess, "run", fail)
+    api = GitHubAPI(via_gh=True)
+    for path in ("//other.example/path", "https://other.example/path"):
+        with pytest.raises(ValueError, match="API path"):
+            api.request("GET", path)
+    assert not calls
+    with pytest.raises(APIError) as caught:
+        api.request("GET", "/repos/eval/example")
+    assert caught.value.status == 401 and "private-gh-diagnostic" not in str(caught.value)
+
+
+def test_anonymous_check_notice(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("NOEMA_CI_ADMIN_TOKEN", raising=False)
+    service = Service()
+    monkeypatch.setattr(cli.eval_forks, "GitHubAPI", lambda token: GitHubAPI(token, exchange=service))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"org": "eval", "forks": []}), encoding="utf-8")
+    assert cli.main(["forks", "check", "--org", "eval", "--plan", str(plan)]) == 0
+    assert "60 per hour" in capsys.readouterr().err
