@@ -258,6 +258,7 @@ def test_apply_failed_never_pushes_even_with_baseline(integration, monkeypatch):
     (outcome,) = rows(path)
     assert outcome["verdict"] == "apply_failed" and "git apply exited" in outcome["message"]
     assert "unmatched synthetic context" not in path.read_text() and FIXED not in path.read_text()
+    assert "item" not in outcome["message"]
     assert not list(args["workspace_root"].iterdir())
 
 
@@ -279,6 +280,7 @@ def test_checkout_reasons_and_timeout(tmp_path, monkeypatch, error, reason):
     monkeypatch.setattr(pilot, "checkout_workspace", fail)
     (row,) = rows(pilot.run_pilot(**args, checkout_timeout=321))
     assert (row["verdict"], row["reason"]) == ("checkout_failed", reason) and SECRET not in str(row)
+    assert (row["reference_file_count"], row["reference_touches_workflows"]) == (1, False)
     if reason == "host_fidelity":
         assert row["reasons"] == error.reasons
     assert not list(args["workspace_root"].iterdir())
@@ -470,3 +472,270 @@ def test_batch_lock_released_after_exception(tmp_path):
             raise LookupError("interrupted")
     with pilot._batch_lock(lock):
         assert lock.exists()
+
+
+def added_file(name):
+    return (
+        f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n"
+        f"@@ -0,0 +1 @@\n+{FIXED}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("names", "touches"),
+    [
+        ([".github/workflows/private-check.yml"], True),
+        ([".github/workflows/private-check.yml", "src/private-patch.py"], True),
+        (["src/private-patch.py", ".github/workflows-backup/private.yml"], False),
+    ],
+)
+def test_preflight_check_only_and_run_agree_on_patch_scope(
+    integration, tmp_path, monkeypatch, capsys, names, touches
+):
+    args, _, task = integration
+    root = args["import_dir"]
+    (root / "oracle" / (task.id + ".json")).write_text(
+        json.dumps({"diff": "".join(map(added_file, names))}), encoding="utf-8"
+    )
+    output = tmp_path / "pre" / "checks.jsonl"
+    task_file = tmp_path / "sample"
+    task_file.write_text(task.id + "\n", encoding="utf-8")
+
+    def forbidden(*a, **kw):
+        pytest.fail("preflight accessed credentials or attempted an outer loop")
+
+    original = pilot._git
+    calls = []
+
+    def check_git(path, *cmd, **kwargs):
+        if cmd[0] == "apply":
+            calls.append(cmd)
+            assert "--numstat" in cmd or "--check" in cmd
+        return original(path, *cmd, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(pilot, "_git", check_git)
+        m.setattr(pilot, "run_outer_loop", forbidden)
+        m.setattr(GitHubAPI, "request", forbidden)
+        m.setattr(pilot, "role_token", forbidden)
+        m.delenv("TEST_PILOT_TOKEN")
+        command = [
+            "pilot",
+            "preflight",
+            "--task-file",
+            str(task_file),
+            "--import-dir",
+            str(root),
+            "--workspace-root",
+            str(args["workspace_root"]),
+            "--out",
+            str(output),
+            "--workers",
+            "2",
+            "--checkout-timeout",
+            "10",
+        ]
+        assert cli.main(command) == 0
+        m.setattr(pilot, "checkout_workspace", forbidden)
+        assert cli.main(command) == 0
+    (rec,) = rows(output)
+    assert (
+        rec["status"],
+        rec["reference_file_count"],
+        rec["reference_touches_workflows"],
+        rec["workflow_rewritable"],
+    ) == ("ok", len(names), touches, True)
+    assert rec["checkout_seconds"] >= 0 and sum("--check" in c for c in calls) == 1
+    printed = capsys.readouterr().out
+    assert f"touches_workflows={int(touches)}" in printed and "ok=1" in printed
+    assert all(s not in output.read_text() + printed for s in [*names, FIXED, "diff --git", SECRET])
+    assert not list(args["workspace_root"].iterdir())
+    (row,) = rows(pilot.run_pilot(**args))
+    assert row["reference_file_count"] == len(names) and row["reference_touches_workflows"] is touches
+
+
+def test_preflight_failure_privacy_and_resume(tmp_path, monkeypatch, capsys):
+    tasks = [record("apply"), record("fidelity"), record("timeout"), record("other"), record("workflow")]
+    args = setup_batch(tmp_path, tasks, monkeypatch)
+    name = "private-source-name.py"
+    patch = PATCH.replace("a/item", "a/" + name).replace("b/item", "b/" + name)
+    for t in tasks:
+        (args["import_dir"] / "oracle" / (t.id + ".json")).write_text(
+            json.dumps({"diff": patch}), encoding="utf-8"
+        )
+    (args["import_dir"] / "workflows/workflow.yml").write_text("jobs: {}\n", encoding="utf-8")
+
+    def checkout(t, path, *, timeout):
+        assert timeout == 11
+        if t.id == "fidelity":
+            raise HostFidelityError([dict(kind="symlinks", paths=[name])])
+        if t.id == "timeout":
+            raise WorkspaceTimeoutError(name)
+        if t.id == "other":
+            raise OSError(FIXED)
+        path.mkdir()
+        git(path, "init", "--template=")
+        if t.id == "workflow":
+            (path / name).write_bytes(b"before\n")
+            git(path, "add", name)
+
+    monkeypatch.setattr(pilot, "checkout_workspace", checkout)
+    out = tmp_path / "summary.jsonl"
+
+    def go(ids):
+        return pilot.preflight(
+            ids, args["import_dir"], args["workspace_root"], out, workers=3, checkout_timeout=11
+        )
+
+    go(["apply"])
+    go(args["task_ids"])
+    go(["timeout"])
+    data = {r["task_id"]: r for r in rows(out)}
+    assert len(data) == len(rows(out)) == 5
+    assert data["apply"]["status"] == "apply_failed" and "git apply" in data["apply"]["message"]
+    for key, reason in [("fidelity", "host_fidelity"), ("timeout", "timeout"), ("other", "other")]:
+        assert (data[key]["status"], data[key]["reason"]) == ("checkout_failed", reason)
+    assert data["fidelity"]["reasons"] == [dict(kind="symlinks", example_count=1)]
+    assert data["workflow"]["status"] == "error" and data["workflow"]["workflow_rewritable"] is False
+    assert all(
+        r["reference_file_count"] == 1
+        and r["reference_touches_workflows"] is False
+        and r["checkout_seconds"] >= 0
+        for r in data.values()
+    )
+    public = out.read_text() + capsys.readouterr().out
+    assert name not in public and FIXED not in public and SECRET not in public
+    assert not list(args["workspace_root"].iterdir())
+
+
+def test_preflight_rejects_non_dev_before_reading_answers(tmp_path, monkeypatch):
+    args = setup_batch(tmp_path, [replace(record("foreign"), split="test")], monkeypatch)
+    monkeypatch.setattr(pilot, "_read_patch", lambda *a: pytest.fail("unexpected reference read"))
+    with pytest.raises(ValueError, match="development"):
+        pilot.preflight(args["task_ids"], args["import_dir"], None, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_reference_scope_counts_workflow_renamed_out(tmp_path, monkeypatch):
+    task = record("a")
+    args = setup_batch(tmp_path, [task], monkeypatch)
+    git(tmp_path, "init", "--template=")
+    patch = (
+        "diff --git a/.github/workflows/old.yml b/archive/old.yml\nsimilarity index 100%\n"
+        "rename from .github/workflows/old.yml\nrename to archive/old.yml\n"
+    )
+    (args["import_dir"] / "oracle/a.json").write_text(json.dumps({"diff": patch}), encoding="utf-8")
+    work = tmp_path / "isolated" / "attempt"
+    work.mkdir(parents=True)
+    metadata = {}
+    pilot._reference(task, args["import_dir"], work, metadata)
+    assert metadata == dict(reference_file_count=1, reference_touches_workflows=True)
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], (30, 3600, 300)),
+        (["--poll-interval", "7", "--poll-timeout", "9000", "--first-wait", "42"], (7, 9000, 42)),
+    ],
+)
+def test_run_passes_polling_limits_to_both_arms(integration, tmp_path, monkeypatch, flags, expected):
+    args, _, task = integration
+    ids, plan = tmp_path / "ids", tmp_path / "plan.json"
+    ids.write_text(task.id, encoding="utf-8")
+    plan.write_text(json.dumps(args["plan"]), encoding="utf-8")
+    calls = []
+
+    def observe(*args, **kw):
+        calls.append((kw["interval"], kw["timeout"], kw["first_wait"]))
+        return {"verdict": "passed"}
+
+    monkeypatch.setattr(pilot, "run_outer_loop", observe)
+    assert (
+        cli.main(
+            [
+                "pilot",
+                "run",
+                "--task-file",
+                str(ids),
+                "--plan",
+                str(plan),
+                "--org",
+                "eval",
+                "--import-dir",
+                str(args["import_dir"]),
+                "--results-dir",
+                str(args["results_dir"]),
+                "--eval-token-env",
+                "TEST_PILOT_TOKEN",
+                "--with-baseline",
+                *flags,
+            ]
+        )
+        == 0
+    )
+    assert calls == [expected, expected]
+
+
+def test_report_counts_workflow_scope_and_legacy_rows(tmp_path):
+    path = tmp_path / "results.jsonl"
+    records = [
+        dict(task_id="a", verdict="passed", reference_touches_workflows=True),
+        dict(task_id="b", verdict="passed", reference_touches_workflows=False),
+        dict(task_id="c", verdict="failed"),
+        dict(task_id="d", verdict="apply_failed", reference_touches_workflows=True),
+    ]
+    path.write_text("".join(json.dumps(dict(r, repo="up/demo")) + "\n" for r in records), encoding="utf-8")
+    result = pilot.write_report(path, tmp_path / "report")
+    groups = result["verdicts_by_workflow"]
+    assert (
+        groups["yes"]["passed"]
+        == groups["yes"]["apply_failed"]
+        == groups["no"]["passed"]
+        == groups["unknown"]["failed"]
+        == 1
+    )
+    for verdict, count in result["verdicts"].items():
+        assert sum(g[verdict] for g in groups.values()) == count
+    assert "| passed | 1 | 1 | 0 |" in (tmp_path / "report/report.md").read_text(encoding="utf-8")
+
+
+def test_preflight_malformed_patch_uses_available_file_metadata(tmp_path, monkeypatch):
+    args = setup_batch(tmp_path, [record("a")], monkeypatch)
+    filename = ".github/workflows/synthetic-private.yml"
+    (args["import_dir"] / "oracle/a.json").write_text(
+        json.dumps({"diff": "not a patch: " + FIXED, "changed_files": [filename]}), encoding="utf-8"
+    )
+
+    def checkout(t, work, **kw):
+        work.mkdir()
+        git(work, "init", "--template=")
+
+    monkeypatch.setattr(pilot, "checkout_workspace", checkout)
+    out = pilot.preflight(["a"], args["import_dir"], args["workspace_root"], tmp_path / "preflight.jsonl")
+    (rec,) = rows(out)
+    assert (rec["status"], rec["reference_file_count"], rec["reference_touches_workflows"]) == (
+        "apply_failed",
+        1,
+        True,
+    )
+    assert filename not in out.read_text() and FIXED not in out.read_text()
+
+
+def test_checkout_failure_survives_unavailable_reference(tmp_path, monkeypatch):
+    args = setup_batch(tmp_path, [record("a")], monkeypatch)
+    (args["import_dir"] / "oracle/a.json").unlink()
+
+    def fail(*a, **kw):
+        raise WorkspaceTimeoutError("synthetic checkout timeout")
+
+    monkeypatch.setattr(pilot, "checkout_workspace", fail)
+    out = pilot.preflight(["a"], args["import_dir"], args["workspace_root"], tmp_path / "preflight.jsonl")
+    (rec,) = rows(out)
+    assert (
+        rec["status"],
+        rec["reason"],
+        rec["reference_file_count"],
+        rec["reference_touches_workflows"],
+    ) == ("checkout_failed", "timeout", None, None)
+    assert rec["workflow_rewritable"] and rec["checkout_seconds"] >= 0

@@ -14,10 +14,11 @@ import re
 import shutil
 from statistics import median, NormalDist
 from threading import Lock
+import time
 from uuid import uuid4
 
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, component, repository, role_token
-from .outer_loop import run_outer_loop
+from .outer_loop import rewrite_trigger, run_outer_loop
 from .redact import redact_text
 from .task import read_tasks
 from .workspace import (
@@ -45,6 +46,7 @@ VERDICTS = (
     "error",
 )
 ENVIRONMENT_ERRORS = {"checkout_failed", "push_rejected", "api_error", "error"}
+PREFLIGHT_STATUSES = ("ok", "apply_failed", "checkout_failed", "error")
 _OUTER_FIELDS = (
     "verdict",
     "reason",
@@ -105,14 +107,54 @@ def _artifact(root, directory, task_id, suffix):
 def _read_patch(task, root):
     if task.split != "dev":
         raise ValueError("Reference repairs require a development task")
-    patch = json.loads(_artifact(root, "oracle", task.id, ".json").read_text(encoding="utf-8"))["diff"]
+    reference = json.loads(_artifact(root, "oracle", task.id, ".json").read_text(encoding="utf-8"))
+    patch = reference["diff"]
     if not isinstance(patch, str):
         raise ValueError("Invalid reference patch format")
+    return patch, reference.get("changed_files")
+
+
+def _reference(task, root, owned, row):
+    patch, listed = _read_patch(task, root)
+    if isinstance(listed, list) and all(isinstance(p, str) for p in listed):
+        # Preserve the importer's aggregate when Git cannot parse a malformed diff.
+        row.update(
+            reference_file_count=len(set(listed)),
+            reference_touches_workflows=any(
+                p.removeprefix("./").startswith(".github/workflows/") for p in listed
+            ),
+        )
+    # numstat parses the patch without applying it. Do not discover an enclosing
+    # repository: a worktree prefix would silently filter the reported paths.
+    result = _git(
+        owned,
+        "apply",
+        "--numstat",
+        "-z",
+        "-",
+        binary=True,
+        offline=True,
+        ok=None,
+        input_data=patch.encode("utf-8"),
+        extra_env={"GIT_CEILING_DIRECTORIES": str(owned.parent)},
+    )
+    if result.returncode == 0:
+        paths = {record.split(b"\t", 2)[2] for record in result.stdout.split(b"\0") if record}
+        # Git reports the destination for a rename; moving a workflow out also changes it.
+        renamed_out = re.search(r'^rename from "?\.github/workflows/', patch, re.M) is not None
+        row.update(
+            reference_file_count=len(paths),
+            reference_touches_workflows=renamed_out
+            or any(p.startswith(b".github/workflows/") for p in paths),
+        )
     return patch
 
 
-def _apply_reference(patch, work):
-    for options in (("--check",), ()):
+def _apply_reference(patch, work, *, check_only=False):
+    commands = [("--check",)]
+    if not check_only:
+        commands.append(())
+    for options in commands:
         result = _git(
             work,
             "apply",
@@ -126,19 +168,7 @@ def _apply_reference(patch, work):
             ok=None,
         )
         if result.returncode:
-            # Git can quote entire patch hunks in stderr. Keep only diagnostic categories.
-            stderr = result.stderr.decode("utf-8", "replace")
-            safe_lines = [
-                line
-                for line in stderr.splitlines()
-                if re.fullmatch(
-                    r"error: (?:patch failed: [\w./ +@-]+:\d+|[\w./ +@-]+: (?:patch does not apply|"
-                    r"already exists in working directory|does not match index)|corrupt patch at line \d+)",
-                    line,
-                )
-            ]
-            if safe_lines:
-                return f"git apply exited {result.returncode}: " + " / ".join(safe_lines[:3])[:500]
+            # Git can quote filenames and entire hunks. Retain only its diagnostic category.
             diagnostics = result.stderr.lower()
             for marker in (
                 b"patch does not apply",
@@ -193,12 +223,25 @@ def _checkout_error(exc):
     return result
 
 
-def _evaluate(task, target, work, root, attempt, baseline, lock, token, org, checkout_timeout):
+def _prepare(task, root, owned, row, checkout_timeout):
+    failure = None
+    start = time.monotonic()
     try:
-        checkout_workspace(task, work, timeout=checkout_timeout)
+        checkout_workspace(task, owned / "checkout", timeout=checkout_timeout)
     except Exception as exc:
-        return _checkout_error(exc)
-    patch = _read_patch(task, root)
+        failure = _checkout_error(exc)
+    if "checkout_seconds" in row:
+        row["checkout_seconds"] = time.monotonic() - start
+    try:
+        patch = _reference(task, root, owned, row)
+    except Exception:
+        if failure is None:
+            raise
+        patch = None
+    return patch, failure
+
+
+def _evaluate(task, target, work, root, attempt, baseline, lock, token, org, patch, polling):
     try:
         failure = _apply_reference(patch, work)
     except Exception as exc:
@@ -210,7 +253,15 @@ def _evaluate(task, target, work, root, attempt, baseline, lock, token, org, che
     def arm(label):
         try:
             outer = run_outer_loop(
-                task, work, workflow, target, f"{attempt}-{label}", org=org, token=token, push_lock=lock
+                task,
+                work,
+                workflow,
+                target,
+                f"{attempt}-{label}",
+                org=org,
+                token=token,
+                push_lock=lock,
+                **polling,
             )
             if outer["verdict"] not in OUTER_VERDICTS:
                 raise ValueError("Unexpected outer-loop verdict")
@@ -260,7 +311,7 @@ def _batch_lock(path):
         yield
 
 
-def _latest(path, *, recover=False):
+def _latest(path, *, recover=False, field="verdict"):
     latest = {}
     with path.open("a+b" if recover else "rb") as stream:
         stream.seek(0)
@@ -272,8 +323,8 @@ def _latest(path, *, recover=False):
                     stream.truncate(stream.tell() - len(raw))
                     break
                 raise ValueError(f"Invalid pilot result on line {number}") from None
-            if row.get("verdict") not in VERDICTS:
-                raise ValueError(f"Invalid pilot verdict on line {number}")
+            if row.get(field) not in (VERDICTS if field == "verdict" else PREFLIGHT_STATUSES):
+                raise ValueError(f"Invalid pilot {field} on line {number}")
             latest[row["task_id"]] = row
             if recover and not raw.endswith(b"\n"):
                 stream.write(b"\n")
@@ -295,6 +346,146 @@ def _cohort(path, selected):
             temp.unlink(missing_ok=True)
 
 
+def _select_batch(task_ids, root, workers, checkout_timeout):
+    if workers < 1 or not math.isfinite(checkout_timeout) or checkout_timeout <= 0:
+        raise ValueError("Invalid worker count or checkout timeout")
+    index = _dev_index(read_tasks(root / "tasks/dev.jsonl"))
+    ids = list(dict.fromkeys(task_ids))
+    if set(ids) - index.keys():
+        raise ValueError("Sample contains a task outside the development manifest")
+    return [index[key] for key in ids]
+
+
+def _work_root(root, workspace_root):
+    path = Path(workspace_root).resolve() if workspace_root is not None else root.parent / "pilot-workspaces"
+    runtime_root = Path(__file__).resolve().parents[2]
+    inside_other_checkout = any(
+        (p / ".git").exists() and not root.is_relative_to(p) and not runtime_root.is_relative_to(p)
+        for p in (path, *path.parents)
+    )
+    if inside_other_checkout or path.is_relative_to(root) or path.is_relative_to(root.parent / "workspaces"):
+        raise ValueError("Use a separate pilot workspace root")
+    return path
+
+
+def _dispatch(
+    pending, prior, size, workspace_root, path, workers, operation, *, field, token=None, baseline=False
+):
+    """Write each completed row durably before removing its private workspace."""
+    counts = Counter(row[field] for row in prior.values())
+    touched = sum(row.get("reference_touches_workflows") is True for row in prior.values())
+    if not pending:
+        return counts, touched
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    write_lock = Lock()
+    finished = 0
+
+    def process(task):
+        nonlocal finished, touched
+        attempt = uuid4().hex
+        owned = workspace_root / attempt
+        created = False
+        row = dict(
+            task_id=task.id, repo=task.repo, reference_file_count=None, reference_touches_workflows=None
+        )
+        if field == "status":
+            row.update(checkout_seconds=None, workflow_rewritable=None)
+        else:
+            row.update(attempt=attempt, sample_size=size, with_baseline=baseline)
+        try:
+            try:
+                owned.mkdir()
+                created = True
+                result = operation(task, owned, attempt, row)
+            except Exception as exc:
+                result = (
+                    _error(exc)
+                    if field == "verdict"
+                    else dict(
+                        verdict="error", error_type=type(exc).__name__, message="Preflight inspection failed"
+                    )
+                )
+            row[field] = result.pop("verdict")
+            row.update(result)
+            row = _safe(row, token)
+            line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+            with write_lock:
+                with path.open("ab") as out:
+                    out.write(line)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if task.id in prior:
+                    counts.subtract([prior[task.id][field]])
+                    touched -= int(prior[task.id].get("reference_touches_workflows") is True)
+                counts.update([row[field]])
+                touched += int(row["reference_touches_workflows"] is True)
+                finished += 1
+                print(
+                    f"Sample {sum(counts.values())}/{size} (attempt {finished}/{len(pending)}) {dict(+counts)}",
+                    flush=True,
+                )
+        finally:
+            if created:
+                if os.name == "nt":
+                    shutil.rmtree(owned, onerror=_remove_readonly)
+                else:
+                    shutil.rmtree(owned)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _ in pool.map(process, pending):
+            pass
+    return counts, touched
+
+
+def preflight(task_ids, import_dir, workspace_root, out, *, workers=4, checkout_timeout=CHECKOUT_TIMEOUT):
+    """Check development references without applying them, loading credentials or publishing commits."""
+    root, path = Path(import_dir).resolve(), Path(out)
+    selected = _select_batch(task_ids, root, workers, checkout_timeout)
+    workspace_root = _work_root(root, workspace_root)
+
+    def inspect(task, owned, _attempt, row):
+        workflow_error = None
+        try:
+            workflow = _artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+            rewrite_trigger(workflow)
+            row["workflow_rewritable"] = True
+        except (OSError, ValueError) as exc:
+            row["workflow_rewritable"] = False
+            workflow_error = dict(
+                verdict="error",
+                error_type=type(exc).__name__,
+                message="Workflow snapshot cannot be rewritten",
+            )
+        patch, failure = _prepare(task, root, owned, row, checkout_timeout)
+        work = owned / "checkout"
+        if failure is not None:
+            failure["message"] = "Could not check out the failed commit"
+            if "reasons" in failure:
+                failure["reasons"] = [
+                    dict(kind=r["kind"], example_count=len(r["paths"])) for r in failure["reasons"]
+                ]
+            return failure
+        failure = _apply_reference(patch, work, check_only=True)
+        if failure is not None:
+            return dict(verdict="apply_failed", message=failure)
+        return workflow_error or dict(verdict="ok")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _batch_lock(path.with_name(path.name + ".lock")):
+        recorded = _latest(path, recover=True, field="status")
+        prior = {t.id: recorded[t.id] for t in selected if t.id in recorded}
+        pending = [t for t in selected if t.id not in prior]
+        counts, touched = _dispatch(
+            pending, prior, len(selected), workspace_root, path, workers, inspect, field="status"
+        )
+        print(
+            "Preflight "
+            + ", ".join(f"{s}={counts[s]}" for s in PREFLIGHT_STATUSES)
+            + f", touches_workflows={touched}"
+        )
+    return path
+
+
 def run_pilot(
     task_ids,
     import_dir,
@@ -308,21 +499,18 @@ def run_pilot(
     token_env=EVAL_ENV,
     org=DEFAULT_ORG,
     checkout_timeout=CHECKOUT_TIMEOUT,
+    interval=30,
+    timeout=3600,
+    first_wait=300,
 ):
     """Append one durable row per attempt. A retry filter selects only matching latest results."""
     root = Path(import_dir).resolve()
-    index = _dev_index(read_tasks(root / "tasks/dev.jsonl"))
-    ids = list(dict.fromkeys(task_ids))
-    if set(ids) - index.keys():
-        raise ValueError("Sample contains a task outside the development manifest")
-    selected = [index[key] for key in ids]
-    if (
-        workers < 1
-        or not math.isfinite(checkout_timeout)
-        or checkout_timeout <= 0
-        or set(retry) - set(VERDICTS)
-    ):
-        raise ValueError("Invalid worker count, checkout timeout or retry filter")
+    selected = _select_batch(task_ids, root, workers, checkout_timeout)
+    polling = dict(interval=interval, timeout=timeout, first_wait=first_wait)
+    if not all(map(math.isfinite, polling.values())) or interval <= 0 or timeout <= 0 or first_wait < 0:
+        raise ValueError("Invalid outer-loop polling limits")
+    if set(retry) - set(VERDICTS):
+        raise ValueError("Invalid retry filter")
     if component(org).casefold() != plan["org"].casefold():
         raise ValueError("Fork plan organisation mismatch")
     targets = {}
@@ -335,21 +523,8 @@ def run_pilot(
                 raise ValueError("Duplicate fork mapping")
             targets[item["task_id"]] = (item["repo"], target, fork["state"])
 
-    workspace_root = (
-        Path(workspace_root).resolve() if workspace_root is not None else root.parent / "pilot-workspaces"
-    )
+    workspace_root = _work_root(root, workspace_root)
     results_dir = Path(results_dir).resolve()
-    runtime_root = Path(__file__).resolve().parents[2]
-    inside_other_checkout = any(
-        (p / ".git").exists() and not root.is_relative_to(p) and not runtime_root.is_relative_to(p)
-        for p in (workspace_root, *workspace_root.parents)
-    )
-    if (
-        inside_other_checkout
-        or workspace_root.is_relative_to(root)
-        or workspace_root.is_relative_to(root.parent / "workspaces")
-    ):
-        raise ValueError("Use a separate pilot workspace root")
     results_dir.mkdir(parents=True, exist_ok=True)
     path = results_dir / "results.jsonl"
     with _batch_lock(results_dir / ".pilot.lock"):
@@ -357,7 +532,7 @@ def run_pilot(
         if token and any(token in field for task in selected for field in (task.id, task.repo)):
             raise ValueError("Credential in public pilot metadata")
         prior = _latest(path, recover=True)
-        if prior.keys() - set(ids):
+        if prior.keys() - {t.id for t in selected}:
             raise ValueError("Existing results include tasks outside the sample")
         _cohort(path, selected)
         pending = [
@@ -369,78 +544,47 @@ def run_pilot(
             return path
         if not token:
             raise ValueError("Evaluation token required")
-        workspace_root.mkdir(parents=True, exist_ok=True)
         locks = {target.casefold(): Lock() for _, target, _ in targets.values()}
-        write_lock = Lock()
-        counts = Counter(row["verdict"] for row in prior.values())
-        finished = 0
 
-        def process(task):
-            nonlocal finished
-            attempt = uuid4().hex
-            owned = workspace_root / attempt
-            created = False
-            try:
-                try:
-                    owned.mkdir()
-                    created = True
-                    mapping = targets.get(task.id)
-                    if (
-                        not mapping
-                        or mapping[0].casefold() != task.repo.casefold()
-                        or mapping[2] not in ("ready", "missing")
-                    ):
-                        raise ValueError("No usable fork mapping for this task")
-                    target = mapping[1]
-                    result = _evaluate(
-                        task,
-                        target,
-                        owned / "checkout",
-                        root,
-                        attempt,
-                        with_baseline,
-                        locks[target.casefold()],
-                        token,
-                        org,
-                        checkout_timeout,
-                    )
-                except Exception as exc:
-                    result = _error(exc)
-                row = _safe(
-                    dict(
-                        task_id=task.id,
-                        repo=task.repo,
-                        attempt=attempt,
-                        sample_size=len(ids),
-                        with_baseline=with_baseline,
-                        **result,
-                    ),
-                    token,
-                )
-                line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-                with write_lock:
-                    with path.open("ab") as out:
-                        out.write(line)
-                        out.flush()
-                        os.fsync(out.fileno())
-                    if task.id in prior:
-                        counts.subtract([prior[task.id]["verdict"]])
-                    counts.update([row["verdict"]])
-                    finished += 1
-                    print(
-                        f"Sample {sum(counts.values())}/{len(ids)} (attempt {finished}/{len(pending)}) {dict(+counts)}",
-                        flush=True,
-                    )
-            finally:
-                if created:
-                    if os.name == "nt":
-                        shutil.rmtree(owned, onerror=_remove_readonly)
-                    else:
-                        shutil.rmtree(owned)
+        def evaluate(task, owned, attempt, row):
+            mapping = targets.get(task.id)
+            if (
+                not mapping
+                or mapping[0].casefold() != task.repo.casefold()
+                or mapping[2] not in ("ready", "missing")
+            ):
+                _reference(task, root, owned, row)
+                raise ValueError("No usable fork mapping for this task")
+            patch, failure = _prepare(task, root, owned, row, checkout_timeout)
+            if failure is not None:
+                return failure
+            target = mapping[1]
+            return _evaluate(
+                task,
+                target,
+                owned / "checkout",
+                root,
+                attempt,
+                with_baseline,
+                locks[target.casefold()],
+                token,
+                org,
+                patch,
+                polling,
+            )
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for _ in pool.map(process, pending):
-                pass
+        _dispatch(
+            pending,
+            prior,
+            len(selected),
+            workspace_root,
+            path,
+            workers,
+            evaluate,
+            field="verdict",
+            token=token,
+            baseline=with_baseline,
+        )
     return path
 
 
@@ -488,6 +632,7 @@ def summarize(path):
     if rows.keys() - cohort.keys():
         raise ValueError("Result file contains tasks outside the recorded sample")
     counts = {key: 0 for key in VERDICTS}
+    by_workflow = {group: dict.fromkeys(VERDICTS, 0) for group in ("yes", "no", "unknown")}
     times, first, details, pairs = [], [], [], Counter()
     deepened = 0
     for key, repo in cohort.items():
@@ -495,6 +640,9 @@ def summarize(path):
         verdict = row.get("verdict")
         if verdict:
             counts[verdict] += 1
+            touches = row.get("reference_touches_workflows")
+            group = "yes" if touches is True else "no" if touches is False else "unknown"
+            by_workflow[group][verdict] += 1
         if any(
             arm.get("deepened")
             and arm.get("verdict") in ("passed", "failed", "no_signal", "timeout", "api_error")
@@ -517,6 +665,8 @@ def summarize(path):
                 repo=repo,
                 verdict=verdict,
                 baseline=baseline,
+                reference_file_count=row.get("reference_file_count"),
+                reference_touches_workflows=row.get("reference_touches_workflows"),
                 elapsed_seconds=row.get("elapsed_seconds"),
                 actions_url=_report_url(row.get("actions_url")),
             )
@@ -527,6 +677,7 @@ def summarize(path):
         recorded=len(rows),
         pending=n - len(rows),
         verdicts=counts,
+        verdicts_by_workflow=by_workflow,
         deepened=deepened,
         overall=_proportion(counts["passed"], n),
         adjusted=_proportion(counts["passed"], n - sum(counts[v] for v in ENVIRONMENT_ERRORS)),
@@ -557,6 +708,19 @@ def write_report(path, out):
         "|---|---:|",
     ]
     lines.extend(f"| {v} | {n} |" for v, n in summary["verdicts"].items())
+    grouped = summary["verdicts_by_workflow"]
+    lines.extend(
+        [
+            "",
+            "## Reference changes under .github/workflows/",
+            "",
+            "| Verdict | Workflow changed | No workflow change | Unknown |",
+            "|---|---:|---:|---:|",
+        ]
+    )
+    lines.extend(
+        f"| {v} | {grouped['yes'][v]} | {grouped['no'][v]} | {grouped['unknown'][v]} |" for v in VERDICTS
+    )
     lines.extend(
         [
             "",
@@ -611,18 +775,24 @@ def register_cli(commands):
     sample.add_argument("--count", "-n", type=int, required=True)
     sample.add_argument("--seed", type=int, required=True)
     sample.add_argument("--out", type=Path, required=True)
+    pre = actions.add_parser("preflight", help="Check reference applicability without pushing")
     run = actions.add_parser("run")
-    run.add_argument("--task-file", "--sample", type=Path, required=True)
-    run.add_argument("--import-dir", type=Path, required=True)
+    for cmd in (pre, run):
+        cmd.add_argument("--task-file", "--sample", type=Path, required=True)
+        cmd.add_argument("--import-dir", type=Path, required=True)
+        cmd.add_argument(
+            "--workspace-root", type=Path, help="Defaults to pilot-workspaces beside the import directory"
+        )
+        cmd.add_argument("--workers", type=int, default=4)
+        cmd.add_argument("--checkout-timeout", type=float, default=CHECKOUT_TIMEOUT)
+    pre.add_argument("--out", type=Path, required=True)
     run.add_argument("--plan", type=Path, required=True)
-    run.add_argument(
-        "--workspace-root", type=Path, help="Defaults to pilot-workspaces beside the import directory"
-    )
     run.add_argument("--results-dir", type=Path, required=True)
-    run.add_argument("--workers", type=int, default=4)
     run.add_argument("--with-baseline", action="store_true")
     run.add_argument("--retry", choices=VERDICTS, action="append", default=[])
-    run.add_argument("--checkout-timeout", type=float, default=CHECKOUT_TIMEOUT)
+    run.add_argument("--poll-interval", type=float, default=30, help="Seconds between Actions polls")
+    run.add_argument("--poll-timeout", type=float, default=3600, help="Total Actions wait in seconds")
+    run.add_argument("--first-wait", type=float, default=300, help="Seconds to wait for the first signal")
     run.add_argument("--eval-token-env", default=EVAL_ENV)
     run.add_argument("--org", default=DEFAULT_ORG)
     report = actions.add_parser("report")
@@ -639,6 +809,16 @@ def run_cli(args):
         write_report(args.results, args.out)
     else:
         keys = [s.strip() for s in args.task_file.read_text(encoding="utf-8-sig").splitlines() if s.strip()]
+        if args.action == "preflight":
+            preflight(
+                keys,
+                args.import_dir,
+                args.workspace_root,
+                args.out,
+                workers=args.workers,
+                checkout_timeout=args.checkout_timeout,
+            )
+            return 0
         run_pilot(
             keys,
             args.import_dir,
@@ -651,5 +831,8 @@ def run_cli(args):
             token_env=args.eval_token_env,
             org=args.org,
             checkout_timeout=args.checkout_timeout,
+            interval=args.poll_interval,
+            timeout=args.poll_timeout,
+            first_wait=args.first_wait,
         )
     return 0
