@@ -32,7 +32,8 @@ _USES = re.compile(
     r"""^\s*(?:-\s+)?(?:uses|'uses'|"uses")\s*:\s*(?:"([^"]+)"|'([^']+)'|([^#]+?))\s*(?:#.*)?$"""
 )
 _BLOCK = re.compile(r"""^(\s*)(?:-\s+)?[^#:\n]+:\s*[|>][0-9+-]*\s*(?:#.*)?$""")
-_BAD = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
+_INFRA = ("cancelled", "timed_out", "startup_failure", "stale", "action_required")
+_ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
 DEFAULT_RUNNER_MAP = {"ubuntu-latest": "ubuntu-24.04"}
 _KEY = re.compile(r"""(?P<q>['"]?)(?P<key>[\w.-]+)(?P=q)\s*:\s*""")
 _MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}")
@@ -417,15 +418,36 @@ def _deepen(scratch, task):
 def check_verdict(checks, elapsed, *, workflow_runs=(), first_wait=300, timeout=3600, early_failure=True):
     """Return None while polling should continue."""
     rows = [*workflow_runs, *checks]
-    bad = any(c.get("conclusion") in _BAD for c in rows)
-    complete = bool(workflow_runs) and all(c["status"] == "completed" for c in rows)
-    if bad and (early_failure or complete):
+    runs_done = bool(workflow_runs) and all(r["status"] == "completed" for r in workflow_runs)
+    check_failed = any(c.get("conclusion") == "failure" for c in checks)
+    if check_failed and (early_failure or runs_done):
         return "failed"
-    if complete:
-        return "passed" if any(c.get("conclusion") == "success" for c in checks) else "no_signal"
+    if runs_done:
+        if _infra_reason(rows):
+            return "infra"
+        if any(r.get("conclusion") == "failure" for r in workflow_runs):
+            return "failed"
+        if checks and all(c["status"] == "completed" for c in checks):
+            return "passed" if any(c.get("conclusion") == "success" for c in checks) else "no_signal"
+    if early_failure and any(r.get("conclusion") == "failure" for r in workflow_runs):
+        return "failed"
+    if any(r["status"] in _ACTIVE for r in workflow_runs):
+        return None
     if not rows and elapsed >= first_wait:
         return "no_signal"
     return "timeout" if elapsed >= timeout else None
+
+
+def _infra_reason(rows):
+    conclusions = {r.get("conclusion") for r in rows}
+    return next(("github_" + value for value in _INFRA if value in conclusions), None)
+
+
+def validate_polling(interval, timeout, first_wait, detach_after):
+    if not all(map(math.isfinite, (interval, timeout, first_wait, detach_after))) or (
+        interval <= 0 or timeout <= 0 or min(first_wait, detach_after) < 0
+    ):
+        raise ValueError("Invalid polling limits")
 
 
 def _pages(api, endpoint, key, deadline):
@@ -453,71 +475,169 @@ def _stamp(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _observe(api, target, sha, clock, sleep, interval, timeout, first_wait, early_failure):
+def timestamp_seconds(value):
+    """Return epoch seconds for a timestamp with an explicit timezone."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _read_run(api, target, run_id, deadline):
+    if not re.fullmatch(r"[0-9]+", run_id):
+        raise ValueError("Invalid workflow run ID")
+    run = api.request("GET", f"/repos/{target}/actions/runs/{run_id}", deadline=deadline)
+    if not isinstance(run, dict) or str(run.get("id")) != run_id or not isinstance(run.get("status"), str):
+        raise ValueError("Invalid workflow run response")
+    return run
+
+
+def _observe(
+    api,
+    target,
+    sha,
+    clock,
+    sleep,
+    interval,
+    timeout,
+    first_wait,
+    early_failure,
+    *,
+    detach_after=0,
+    previous_runs=(),
+    reattach=False,
+):
     started = clock()
-    deadline = started + timeout
-    runs, checks = [], []
+    runs, checks = list(previous_runs), []
+    idle_since = None if any(r.get("status") in _ACTIVE for r in runs) else started
+    seen = {str(r["id"]) for r in runs if r.get("id") is not None}
     first = reason = None
     polls = errors = 0
+    outage = None
     observed_empty = False
-    verdict = "timeout"
-    while clock() < deadline:
+    empty_once = False
+
+    def request_deadline():
+        if idle_since is not None:
+            return idle_since + timeout
+        if detach_after:
+            cutoff = started + detach_after
+            # At the boundary, allow one final status read before detaching.
+            return cutoff if clock() < cutoff else clock() + min(30, interval)
+        return None
+
+    while True:
+        now = clock()
+        if idle_since is not None and now >= idle_since + timeout:
+            verdict = "no_signal" if observed_empty and now - started >= first_wait else "timeout"
+            break
+        if outage is not None and now >= outage + timeout:
+            verdict, reason = "api_error", "observation_unavailable"
+            break
         polls += 1
-        pause = interval
+        elapsed = now - started
+        pause = interval * (1 if elapsed < 600 else 2 if elapsed < 1800 else 4)
+        limit = None
+        confirming = False
         try:
-            # Read the workflow barrier first, then the checks belonging to this SHA.
-            current_runs = _pages(
-                api, f"/repos/{target}/actions/runs?head_sha={sha}", "workflow_runs", deadline
-            )
-            if current_runs:
-                runs = current_runs
-            current_checks = _pages(api, f"/repos/{target}/commits/{sha}/check-runs", "check_runs", deadline)
-            observed_empty = not (current_runs or current_checks or runs or checks)
-            if current_checks:
-                checks = current_checks
-                if first is None:
-                    first = _stamp(clock())
-            verdict = None
-            if current_checks or current_runs or not (checks or runs):
-                verdict = check_verdict(
-                    current_checks,
-                    clock() - started,
-                    workflow_runs=current_runs,
-                    first_wait=first_wait,
-                    timeout=timeout,
-                    early_failure=early_failure,
+            try:
+                current = _pages(
+                    api, f"/repos/{target}/actions/runs?head_sha={sha}", "workflow_runs", request_deadline()
                 )
-            if verdict is not None:
-                runs, checks = current_runs, current_checks
+            except APIError as exc:
+                if exc.status != 404 or not seen:
+                    raise
+                current = []
+            ids = {str(r["id"]) for r in current if r.get("id") is not None}
+            missing = seen - ids
+            seen.update(ids)
+            for run_id in sorted(missing):
+                confirming = True
+                current.append(_read_run(api, target, run_id, request_deadline()))
+            confirming = False
+            if reattach and not current and not seen:
+                if empty_once:
+                    verdict, reason = "infra", "run_missing"
+                    break
+                empty_once = True
+                sleep(interval)
+                idle_since = clock()
+                continue
+            runs = current
+            active = any(r["status"] in _ACTIVE for r in runs)
+            if active:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = clock()
+            checks = _pages(
+                api,
+                f"/repos/{target}/commits/{sha}/check-runs",
+                "check_runs",
+                request_deadline(),
+            )
+            outage = None
+            observed_empty = not (seen or first or runs or checks)
+            if checks and first is None:
+                first = _stamp(clock())
+            verdict = check_verdict(
+                checks,
+                clock() - started,
+                workflow_runs=runs,
+                first_wait=first_wait if first is None else math.inf,
+                timeout=math.inf,
+                early_failure=early_failure,
+            )
+            if verdict:
+                if verdict == "infra":
+                    reason = _infra_reason([*runs, *checks])
                 break
-            limit = deadline if runs or checks else min(deadline, started + first_wait)
+            if not (runs or checks) and first is None:
+                limit = started + first_wait
+            if active and detach_after:
+                limit = started + detach_after
+                if clock() >= limit:
+                    verdict = "pending"
+                    break
         except (APIError, OSError, HTTPException) as exc:
             errors += 1
             observed_empty = False
-            if early_failure and any(r.get("conclusion") in _BAD for r in runs):
-                verdict = "failed"
+            if isinstance(exc, APIError) and exc.status == 404 and confirming:
+                verdict, reason = "infra", "run_missing"
                 break
             if (
                 isinstance(exc, APIError)
+                and not confirming
                 and exc.status not in (0, 408, 429)
                 and exc.status < 500
                 and not isinstance(exc, RateLimitError)
             ):
                 verdict, reason = "api_error", f"http_{exc.status}"
                 break
+            if idle_since is None and not isinstance(exc, RateLimitError):
+                if outage is None:
+                    outage = clock()
+                limit = outage + timeout
             if isinstance(exc, RateLimitError) and exc.retry_at is not None:
                 pause = max(pause, exc.retry_at - clock())
-            limit = deadline
+            if idle_since is None and detach_after:
+                detach_at = started + detach_after
+                if clock() >= detach_at or (
+                    isinstance(exc, RateLimitError) and exc.retry_at is not None and exc.retry_at >= detach_at
+                ):
+                    sleep(max(0, detach_at - clock()))
+                    verdict = "pending"
+                    break
+                limit = min(detach_at, limit if limit is not None else math.inf)
         except Exception:
-            # A push has already happened. Keep its identity even if a response cannot be interpreted.
             errors += 1
             verdict, reason = "api_error", "invalid_response"
             break
-        verdict = "timeout"
-        sleep(min(pause, max(0, limit - clock())))
-    else:
-        if observed_empty and clock() - started >= first_wait:
-            verdict = "no_signal"
+        if idle_since is not None:
+            limit = min(limit if limit is not None else math.inf, idle_since + timeout)
+        sleep(pause if limit is None else min(pause, max(0, limit - clock())))
     return verdict, reason, runs, checks, first, polls, errors
 
 
@@ -543,6 +663,7 @@ def run_outer_loop(
     timeout=3600,
     first_wait=300,
     early_failure=True,
+    detach_after=0,
     deepen_on_rejection=True,
     push_lock=None,
     runner_map=None,
@@ -558,13 +679,7 @@ def run_outer_loop(
     if repository(eval_repo).split("/")[0].casefold() != component(org).casefold():
         raise ValueError("Target is outside the evaluation organisation")
     branch = f"noema-eval/{component(task.id)}/{component(run_id)}"
-    if (
-        not all(map(math.isfinite, (interval, timeout, first_wait)))
-        or interval <= 0
-        or timeout <= 0
-        or first_wait < 0
-    ):
-        raise ValueError("Invalid polling limits")
+    validate_polling(interval, timeout, first_wait, detach_after)
     token = role_token(token_env, forbidden=ADMIN_ENV) if token is None else token
     if not token:
         raise ValueError("Evaluation token required")
@@ -598,11 +713,83 @@ def run_outer_loop(
         else:
             shutil.rmtree(scratch)
     if reason:
-        verdict, runs, checks, first, polls, errors = "push_rejected", [], [], None, 0, 0
+        snapshot = ("push_rejected", reason, [], [], None, 0, 0)
+        observed = _observation_record(api, eval_repo, token, clock, start, snapshot)
     else:
-        verdict, reason, runs, checks, first, polls, errors = _observe(
-            api, eval_repo, sha, clock, sleep, interval, timeout, first_wait, early_failure
+        observed = observe_commit(
+            eval_repo,
+            sha,
+            token=token,
+            api=api,
+            clock=clock,
+            sleep=sleep,
+            interval=interval,
+            timeout=timeout,
+            first_wait=first_wait,
+            early_failure=early_failure,
+            detach_after=detach_after,
+            start=start,
         )
+    return dict(
+        observed,
+        task_id=task.id,
+        eval_repo=eval_repo,
+        branch=branch,
+        sha=sha,
+        runner_map=mapping,
+        runner_replacements=runner_stats["replacements"],
+        runner_unresolved=runner_stats["unresolved"],
+        push_started=_stamp(start),
+        deepened=deepened,
+        deepen_seconds=deepen_seconds,
+    )
+
+
+def observe_commit(
+    eval_repo,
+    sha,
+    *,
+    token,
+    api=None,
+    interval=30,
+    timeout=3600,
+    first_wait=300,
+    early_failure=False,
+    detach_after=0,
+    previous_runs=(),
+    reattach=False,
+    clock=time.time,
+    sleep=time.sleep,
+    start=None,
+):
+    """Observe an existing commit using only GET requests, without a checkout or push."""
+    eval_repo = repository(eval_repo)
+    validate_polling(interval, timeout, first_wait, detach_after)
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", sha):
+        raise ValueError("Invalid observation commit SHA")
+    if api is None:
+        api = GitHubAPI(token, clock=clock, sleep=sleep)
+    if start is None and not reattach:
+        start = clock()
+    snapshot = _observe(
+        api,
+        eval_repo,
+        sha,
+        clock,
+        sleep,
+        interval,
+        timeout,
+        first_wait,
+        early_failure,
+        detach_after=detach_after,
+        previous_runs=previous_runs,
+        reattach=reattach,
+    )
+    return _observation_record(api, eval_repo, token, clock, start, snapshot, reattach=reattach)
+
+
+def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reattach=False):
+    verdict, reason, runs, checks, first, polls, errors = snapshot
     end = clock()
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
 
@@ -617,9 +804,12 @@ def run_outer_loop(
     workflows = [
         dict(
             id=r.get("id") if isinstance(r.get("id"), int) else safe(r.get("id")),
-            status=safe(r["status"]),
+            status=safe(r.get("status")),
             conclusion=safe(r.get("conclusion")),
             html_url=safe(_run_url(eval_repo, r.get("html_url"))),
+            created_at=safe(r.get("created_at")),
+            run_started_at=safe(r.get("run_started_at")),
+            updated_at=safe(r.get("updated_at")),
         )
         for r in runs
     ]
@@ -650,15 +840,43 @@ def run_outer_loop(
                             failed_step=safe(step.get("name")),
                             failed_step_number=step.get("number"),
                             labels=[safe(label) for label in j.get("labels", [])],
+                            created_at=safe(j.get("created_at")),
+                            started_at=safe(j.get("started_at")),
+                            completed_at=safe(j.get("completed_at")),
                         )
                     )
+        except APIError as exc:
+            jobs, job_errors = None, 1
+            if exc.status == 404:
+                try:
+                    _read_run(api, eval_repo, str(run_number), job_deadline)
+                except APIError as confirmation:
+                    if confirmation.status == 404:
+                        verdict, reason = "infra", "run_missing"
+                except (ValueError, TypeError, OSError, HTTPException):
+                    pass
         except Exception:
             jobs, job_errors = None, 1
+    completed = bool(runs) and all(r.get("status") == "completed" for r in runs)
+    if (
+        verdict in {"failed", "infra", "passed", "no_signal"} or (verdict == "timeout" and completed)
+    ) and reason != "run_missing":
+        if any(r.get("conclusion") == "failure" for r in [*checks, *(jobs or [])]):
+            verdict, reason = "failed", None
+        elif completed:
+            reason = _infra_reason([*runs, *checks, *(jobs or [])])
+            if reason:
+                verdict = "infra"
+    if reattach:
+        ended = elapsed = None
+        if completed and start is not None and reason != "run_missing":
+            updates = [(timestamp_seconds(r["updated_at"]), r["updated_at"]) for r in workflows]
+            if all(seconds is not None for seconds, _ in updates):
+                last, ended = max(updates)
+                elapsed = last - start
+    else:
+        ended, elapsed = _stamp(end), end - start
     return dict(
-        task_id=task.id,
-        eval_repo=eval_repo,
-        branch=branch,
-        sha=sha,
         verdict=verdict,
         reason=reason,
         conclusions=dict(Counter(c["conclusion"] or "pending" for c in public)),
@@ -666,17 +884,11 @@ def run_outer_loop(
         workflow_runs=workflows,
         jobs=jobs,
         job_errors=job_errors,
-        runner_map=mapping,
-        runner_replacements=runner_stats["replacements"],
-        runner_unresolved=runner_stats["unresolved"],
         runner_labels=sorted({label for j in jobs or [] for label in j["labels"]}),
-        push_started=_stamp(start),
         first_check=first,
-        ended=_stamp(end),
-        elapsed_seconds=end - start,
+        ended=ended,
+        elapsed_seconds=elapsed,
         polls=polls,
         poll_errors=errors,
         actions_url=next((url for url in urls if url), None),
-        deepened=deepened,
-        deepen_seconds=deepen_seconds,
     )
