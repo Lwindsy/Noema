@@ -72,9 +72,11 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
     api = Mock()
     calls = []
     saved = Mock()
+    cleaned = Mock()
     now = [0]
 
     def request(method, path, **_):
+        cleaned.assert_called_once()
         calls.append((method, path))
         assert method == "GET"
         if "/jobs" in path:
@@ -93,7 +95,7 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
     api.request.side_effect = request
     result = outer_loop.run_outer_loop(
         task, workspace, "unused", "noema-ci-eval/project", "run-1", token="mock-token", api=api,
-        validity=dict(save_push=Mock(), checkpoint=saved, set_queued=Mock()),
+        validity=dict(save_push=Mock(), checkpoint=saved, set_queued=Mock(), after_push=cleaned),
         clock=lambda: now[0], sleep=sleep,
     )
     assert result["verdict"] == expected

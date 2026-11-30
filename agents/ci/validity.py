@@ -173,22 +173,34 @@ def _run_arm(task, target, root, work, path, label, lock, queue, token, api, org
 def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
                  polling, checkout_timeout, workflow, options):
     attempt = uuid4().hex
-    large = target.split("/")[1].casefold() in LARGE_REPOSITORIES
+    large = target.split("/")[1].casefold() in LARGE_REPOSITORIES or len(task.failed_jobs) >= 10
     owned = None
+
+    def remove_workspace():
+        nonlocal owned
+        if owned is not None:
+            if os.name == "nt":
+                shutil.rmtree(owned, onerror=pilot._remove_readonly)
+            else:
+                shutil.rmtree(owned)
+            owned = None
+
     try:
-        checkout = None
-        if not options["resume_sha"]:
-            owned = work / attempt
-            owned.mkdir()
-            checkout = owned / "checkout"
-            failure = _checkout(task, checkout, label, checkout_timeout)
-            if failure:
-                return failure
         with queue.observe(attempt, large=large) as set_queued:
+            checkout = None
+            if not options["resume_sha"]:
+                workspace = work / attempt
+                workspace.mkdir()
+                owned = workspace
+                checkout = owned / "checkout"
+                failure = _checkout(task, checkout, label, checkout_timeout)
+                if failure:
+                    return failure
             try:
                 return run_outer_loop(
                     task, checkout, workflow, target, f"{attempt}-{label}", org=org, token=token,
-                    api=api, push_lock=lock, validity=dict(options, set_queued=set_queued), **polling,
+                    api=api, push_lock=lock,
+                    validity=dict(options, set_queued=set_queued, after_push=remove_workspace), **polling,
                 )
             except (TimeoutError, WorkspaceTimeoutError):
                 return dict(verdict="timeout", reason="publish_timeout")
@@ -197,11 +209,7 @@ def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
             except (OSError, RuntimeError, ValueError):
                 return dict(verdict="push_rejected", reason="prepare_candidate")
     finally:
-        if owned is not None:
-            if os.name == "nt":
-                shutil.rmtree(owned, onerror=pilot._remove_readonly)
-            else:
-                shutil.rmtree(owned)
+        remove_workspace()
 
 
 def _checkout(task, checkout, label, timeout):
@@ -252,7 +260,11 @@ def _tasks(root, split, task_file=None):
 
 def _atomic_json(path, data):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     tmp.replace(path)
 
 
@@ -394,6 +406,7 @@ def report(args) -> None:
     eta = f"{pending * wall / throughput / 3600:.1f} h" if throughput and wall else "pending measurement"
     arms = [row[key] for row in data for key in ("baseline", "fix") if row.get(key)]
     issues = Counter(arm.get("reason") or arm["verdict"] for arm in arms if arm["verdict"] in RETRYABLE)
+    issues.update(row["reason"] for row in data if row["category"] == "infra" and "reason" in row)
     lines = ["# CRB validity check", "", f"Updated {_utc_now()}", "",
              "| Split | Completed | Usable | Baseline passed | Different baseline failure | Fix failed | Fix unavailable | Not runnable | Infrastructure | Pending |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]

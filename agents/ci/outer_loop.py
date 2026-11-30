@@ -266,6 +266,12 @@ def _ensure_standard_runners(text, runner_map=None):
         if reference:
             prefix = (*path[:2], "strategy", "matrix")
             key = tuple(reference[1].split("."))
+            variants = ((*prefix, *key), (*prefix, "include", *key))
+            opaque = any(field[:len(prefix)] == prefix and any(
+                candidate[:len(field)] == field and candidate != field for candidate in variants
+            ) for field, _, _ in fields)
+            if opaque:
+                raise NonstandardRunnerError("Workflow has an opaque runner matrix")
             entries = [(offset, label) for field, offset, label in fields if field in (
                 (*prefix, *key), (*prefix, "include", *key)
             )]
@@ -282,7 +288,7 @@ def _ensure_standard_runners(text, runner_map=None):
                     if pos > 0 and text[pos - 1] == "'":
                         rewritten = rewritten.replace("'", "''")
                     edits[pos] = len(value), rewritten
-            if fallback and labels:
+            if fallback:
                 labels.append(fallback[2])
                 new_fallback = mapping.get(fallback[2].casefold(), fallback[2])
                 if new_fallback != fallback[2]:
@@ -654,10 +660,10 @@ def _observe_validity(api, target, sha, clock, sleep, interval, first_wait, opti
                 runs = current
                 first = first or _stamp(clock())
                 finished = all(r["status"] == "completed" for r in runs)
+                jobs = _jobs(api, target, runs, None)
                 if finished and any(r["conclusion"] in {"cancelled", "timed_out", "stale"} for r in runs):
                     verdict, reason = "api_error", "github_ended_run"
                     break
-                jobs = _jobs(api, target, runs, None)
                 active = [j for j in jobs if j["status"] != "completed"]
                 waiting = not finished and (
                     all(r["status"] not in {"in_progress", "completed"} for r in runs)
@@ -789,6 +795,8 @@ def run_outer_loop(
             task, workspace, workflow_text, eval_repo, run_id, branch, token, mapping, runner_stats,
             push_lock, deepen_on_rejection, clock, validity,
         )
+        if validity is not None and validity.get("after_push") is not None:
+            validity["after_push"]()
     arm_jobs, queued_seconds = None, 0
     if reason:
         verdict, runs, checks, first, polls, errors = "push_rejected", [], [], None, 0, 0
