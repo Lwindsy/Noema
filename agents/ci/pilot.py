@@ -4,7 +4,6 @@ import argparse
 import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
@@ -19,6 +18,7 @@ import time
 from uuid import uuid4
 
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, component, repository, role_token
+from .locks import pilot_batch_lock as _batch_lock
 from .outer_loop import (
     DEFAULT_RUNNER_MAP,
     _history_url,
@@ -462,28 +462,6 @@ def _evaluate(
     if "baseline" in arms:
         result["baseline"] = arms["baseline"]
     return result
-
-
-@contextmanager
-def _batch_lock(path):
-    """Serialize batch processes; the OS releases the advisory lock even on process exit."""
-    with path.open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-
-            stream.seek(0)
-            try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise ValueError("Another pilot is writing this result directory") from exc
-        else:
-            import fcntl
-
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ValueError("Another pilot is writing this result directory") from exc
-        yield
 
 
 def _append_row(path, row):
