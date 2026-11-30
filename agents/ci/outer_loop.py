@@ -475,6 +475,26 @@ def _stamp(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def timestamp_seconds(value):
+    """Return epoch seconds for a timestamp with an explicit timezone."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _read_run(api, target, run_id, deadline):
+    if not re.fullmatch(r"[0-9]+", run_id):
+        raise ValueError("Invalid workflow run ID")
+    run = api.request("GET", f"/repos/{target}/actions/runs/{run_id}", deadline=deadline)
+    if not isinstance(run, dict) or str(run.get("id")) != run_id or not isinstance(run.get("status"), str):
+        raise ValueError("Invalid workflow run response")
+    return run
+
+
 def _observe(
     api,
     target,
@@ -492,12 +512,13 @@ def _observe(
 ):
     started = clock()
     runs, checks = list(previous_runs), []
-    idle_since = None if any(r["status"] in _ACTIVE for r in runs) else started
+    idle_since = None if any(r.get("status") in _ACTIVE for r in runs) else started
     seen = {str(r["id"]) for r in runs if r.get("id") is not None}
     first = reason = None
     polls = errors = 0
     outage = None
     observed_empty = False
+    empty_once = False
 
     def request_deadline():
         if idle_since is not None:
@@ -520,23 +541,37 @@ def _observe(
         elapsed = now - started
         pause = interval * (1 if elapsed < 600 else 2 if elapsed < 1800 else 4)
         limit = None
-        run_query = True
+        confirming = False
         try:
-            current = _pages(
-                api, f"/repos/{target}/actions/runs?head_sha={sha}", "workflow_runs", request_deadline()
-            )
+            try:
+                current = _pages(
+                    api, f"/repos/{target}/actions/runs?head_sha={sha}", "workflow_runs", request_deadline()
+                )
+            except APIError as exc:
+                if exc.status != 404 or not seen:
+                    raise
+                current = []
             ids = {str(r["id"]) for r in current if r.get("id") is not None}
-            if seen - ids or (reattach and not current):
-                verdict, reason = "infra", "run_missing"
-                break
-            runs = current
+            missing = seen - ids
             seen.update(ids)
+            for run_id in sorted(missing):
+                confirming = True
+                current.append(_read_run(api, target, run_id, request_deadline()))
+            confirming = False
+            if reattach and not current and not seen:
+                if empty_once:
+                    verdict, reason = "infra", "run_missing"
+                    break
+                empty_once = True
+                sleep(interval)
+                idle_since = clock()
+                continue
+            runs = current
             active = any(r["status"] in _ACTIVE for r in runs)
             if active:
                 idle_since = None
             elif idle_since is None:
                 idle_since = clock()
-            run_query = False
             checks = _pages(
                 api,
                 f"/repos/{target}/commits/{sha}/check-runs",
@@ -569,11 +604,12 @@ def _observe(
         except (APIError, OSError, HTTPException) as exc:
             errors += 1
             observed_empty = False
-            if isinstance(exc, APIError) and exc.status == 404 and run_query and (seen or reattach):
+            if isinstance(exc, APIError) and exc.status == 404 and confirming:
                 verdict, reason = "infra", "run_missing"
                 break
             if (
                 isinstance(exc, APIError)
+                and not confirming
                 and exc.status not in (0, 408, 429)
                 and exc.status < 500
                 and not isinstance(exc, RateLimitError)
@@ -733,7 +769,8 @@ def observe_commit(
         raise ValueError("Invalid observation commit SHA")
     if api is None:
         api = GitHubAPI(token, clock=clock, sleep=sleep)
-    start = clock() if start is None else start
+    if start is None and not reattach:
+        start = clock()
     snapshot = _observe(
         api,
         eval_repo,
@@ -748,10 +785,10 @@ def observe_commit(
         previous_runs=previous_runs,
         reattach=reattach,
     )
-    return _observation_record(api, eval_repo, token, clock, start, snapshot)
+    return _observation_record(api, eval_repo, token, clock, start, snapshot, reattach=reattach)
 
 
-def _observation_record(api, eval_repo, token, clock, start, snapshot):
+def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reattach=False):
     verdict, reason, runs, checks, first, polls, errors = snapshot
     end = clock()
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
@@ -767,9 +804,12 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot):
     workflows = [
         dict(
             id=r.get("id") if isinstance(r.get("id"), int) else safe(r.get("id")),
-            status=safe(r["status"]),
+            status=safe(r.get("status")),
             conclusion=safe(r.get("conclusion")),
             html_url=safe(_run_url(eval_repo, r.get("html_url"))),
+            created_at=safe(r.get("created_at")),
+            run_started_at=safe(r.get("run_started_at")),
+            updated_at=safe(r.get("updated_at")),
         )
         for r in runs
     ]
@@ -800,15 +840,24 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot):
                             failed_step=safe(step.get("name")),
                             failed_step_number=step.get("number"),
                             labels=[safe(label) for label in j.get("labels", [])],
+                            created_at=safe(j.get("created_at")),
+                            started_at=safe(j.get("started_at")),
+                            completed_at=safe(j.get("completed_at")),
                         )
                     )
         except APIError as exc:
             jobs, job_errors = None, 1
             if exc.status == 404:
-                verdict, reason = "infra", "run_missing"
+                try:
+                    _read_run(api, eval_repo, str(run_number), job_deadline)
+                except APIError as confirmation:
+                    if confirmation.status == 404:
+                        verdict, reason = "infra", "run_missing"
+                except (ValueError, TypeError, OSError, HTTPException):
+                    pass
         except Exception:
             jobs, job_errors = None, 1
-    completed = bool(runs) and all(r["status"] == "completed" for r in runs)
+    completed = bool(runs) and all(r.get("status") == "completed" for r in runs)
     if (
         verdict in {"failed", "infra", "passed", "no_signal"} or (verdict == "timeout" and completed)
     ) and reason != "run_missing":
@@ -818,6 +867,15 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot):
             reason = _infra_reason([*runs, *checks, *(jobs or [])])
             if reason:
                 verdict = "infra"
+    if reattach:
+        ended = elapsed = None
+        if completed and start is not None and reason != "run_missing":
+            updates = [(timestamp_seconds(r["updated_at"]), r["updated_at"]) for r in workflows]
+            if all(seconds is not None for seconds, _ in updates):
+                last, ended = max(updates)
+                elapsed = last - start
+    else:
+        ended, elapsed = _stamp(end), end - start
     return dict(
         verdict=verdict,
         reason=reason,
@@ -828,8 +886,8 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot):
         job_errors=job_errors,
         runner_labels=sorted({label for j in jobs or [] for label in j["labels"]}),
         first_check=first,
-        ended=_stamp(end),
-        elapsed_seconds=end - start,
+        ended=ended,
+        elapsed_seconds=elapsed,
         polls=polls,
         poll_errors=errors,
         actions_url=next((url for url in urls if url), None),

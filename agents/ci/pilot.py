@@ -1,5 +1,6 @@
 """Development-only pilot for replaying reference repairs in disposable evaluation checkouts."""
 
+import argparse
 import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,6 +26,7 @@ from .outer_loop import (
     observe_commit,
     rewrite_trigger,
     run_outer_loop,
+    timestamp_seconds,
     validate_polling,
 )
 from .redact import redact_text
@@ -396,8 +398,24 @@ def _evaluate(
             result = {k: outer[k] for k in _OUTER_FIELDS if k in outer}
             for key, fields in (
                 ("checks", ("name", "status", "conclusion")),
-                ("workflow_runs", ("id", "status", "conclusion", "html_url")),
-                ("jobs", ("name", "status", "conclusion", "failed_step", "failed_step_number", "labels")),
+                (
+                    "workflow_runs",
+                    ("id", "status", "conclusion", "html_url", "created_at", "run_started_at", "updated_at"),
+                ),
+                (
+                    "jobs",
+                    (
+                        "name",
+                        "status",
+                        "conclusion",
+                        "failed_step",
+                        "failed_step_number",
+                        "labels",
+                        "created_at",
+                        "started_at",
+                        "completed_at",
+                    ),
+                ),
             ):
                 items = outer.get(key)
                 result[key] = None if items is None else [{f: item.get(f) for f in fields} for item in items]
@@ -711,6 +729,15 @@ def preflight(
     return path
 
 
+_PENDING_RETRY_HINT = "Use pilot reattach to observe a pending arm without a new push"
+
+
+def _retry_choice(value):
+    if value == "pending":
+        raise argparse.ArgumentTypeError(_PENDING_RETRY_HINT)
+    return value
+
+
 def run_pilot(
     task_ids,
     import_dir,
@@ -733,13 +760,15 @@ def run_pilot(
     runner_map=None,
 ):
     """Append one durable row per attempt. A retry filter selects only matching latest results."""
+    if "pending" in retry:
+        raise ValueError(_PENDING_RETRY_HINT)
+    if set(retry) - set(VERDICTS):
+        raise ValueError("Invalid retry filter")
     root = Path(import_dir).resolve()
     selected = _select_batch(task_ids, root, workers, checkout_timeout)
     _references(reference)
     polling = dict(interval=interval, timeout=timeout, first_wait=first_wait, detach_after=detach_after)
     validate_polling(**polling)
-    if set(retry) - set(VERDICTS):
-        raise ValueError("Invalid retry filter")
     mapping_rules = normalize_runner_map(DEFAULT_RUNNER_MAP if runner_map is None else runner_map)
     polling.update(early_failure=early_failure, runner_map=mapping_rules)
     if component(org).casefold() != plan["org"].casefold():
@@ -922,7 +951,7 @@ def reattach(results_dir, *, verdicts=None, workers=4, interval=30, token_env=EV
                 old = arms[name]
                 if not old.get("sha") or not old.get("eval_repo"):
                     raise ValueError(f"No recorded commit identity for {row['task_id']} ({name})")
-                start = _timestamp(old["push_started"]).timestamp() if old.get("push_started") else None
+                start = timestamp_seconds(old.get("push_started"))
                 update = observe_commit(
                     old["eval_repo"],
                     old["sha"],
@@ -1009,6 +1038,15 @@ def _all_jobs(states, expected):
     return None if "unknown" in states.values() else True
 
 
+def _timing_stats(values):
+    ordered = sorted(values)
+    return dict(
+        median=median(ordered) if ordered else None,
+        p90=ordered[math.ceil(0.9 * len(ordered)) - 1] if ordered else None,
+        maximum=ordered[-1] if ordered else None,
+    )
+
+
 def summarize(path, tasks=None):
     rows = _latest(path)
     original = _dev_index(read_tasks(tasks)) if tasks is not None else {}
@@ -1026,6 +1064,7 @@ def summarize(path, tasks=None):
     counts = {key: 0 for key in VERDICTS}
     by_workflow = {group: dict.fromkeys(VERDICTS, 0) for group in ("yes", "no", "unknown")}
     times, first, details, pairs = [], [], [], Counter()
+    longest_job_times = []
     deepened = 0
     reproduction, runner_counts, cross = Counter(), Counter(), Counter()
     step_counts = defaultdict(Counter)
@@ -1060,15 +1099,24 @@ def summarize(path, tasks=None):
             if arm["verdict"] == "pending":
                 pending_arms[label] += 1
             labels.update(arm.get("runner_labels", []))
+            durations = []
             for job in arm.get("jobs") or []:
+                start = timestamp_seconds(job.get("started_at"))
+                end = timestamp_seconds(job.get("completed_at"))
+                if start is not None and end is not None and end >= start:
+                    durations.append(end - start)
                 labels.update(job.get("labels", []))
                 if job.get("failed_step"):
                     step_counts[label][job["failed_step"]] += 1
+            longest = max(durations, default=None)
+            if longest is not None:
+                longest_job_times.append(longest)
             states = _job_comparison(failed_jobs, arm, mapping)
             repaired = None if arm["verdict"] == "pending" else _all_jobs(states, "passes")
             passed = None if arm["verdict"] == "pending" else arm["verdict"] == "passed"
             arm_details[label] = dict(
                 verdict=arm["verdict"],
+                longest_job_seconds=longest,
                 target_jobs_fixed=repaired,
                 strict_pass=passed,
                 jobs=states,
@@ -1128,7 +1176,6 @@ def summarize(path, tasks=None):
                 actions_url=_report_url(row.get("actions_url")),
             )
         )
-    times.sort()
     return dict(
         sample_size=n,
         recorded=len(rows),
@@ -1159,12 +1206,8 @@ def summarize(path, tasks=None):
         adjusted=_proportion(
             counts["passed"], n - counts["pending"] - sum(counts[v] for v in ENVIRONMENT_ERRORS)
         ),
-        latency=dict(
-            median=median(times) if times else None,
-            p90=times[math.ceil(0.9 * len(times)) - 1] if times else None,
-            maximum=max(times, default=None),
-            first_check_median=median(first) if first else None,
-        ),
+        latency=dict(_timing_stats(times), first_check_median=median(first) if first else None),
+        longest_job_seconds=_timing_stats(longest_job_times),
         baseline_pairs=[dict(baseline=b, repair=r, count=c) for (b, r), c in sorted(pairs.items())],
         effective=pairs["failed", "passed"],
         tasks=details,
@@ -1243,6 +1286,10 @@ def write_report(path, out, tasks=None):
         ("first_check_median", "Median time to first check"),
     ):
         value = summary["latency"][key]
+        lines.append(f"| {label} | {value if value is not None else '—'} |")
+    lines.extend(["", "| Longest job execution per arm | Seconds |", "|---|---:|"])
+    for key, label in (("median", "Median"), ("p90", "90th percentile"), ("maximum", "Maximum")):
+        value = summary["longest_job_seconds"][key]
         lines.append(f"| {label} | {value if value is not None else '—'} |")
     if summary["baseline_pairs"]:
         lines.extend(["", "| Baseline | Repair | Tasks |", "|---|---|---:|"])
@@ -1339,7 +1386,14 @@ def register_cli(commands):
     runner = run.add_mutually_exclusive_group()
     runner.add_argument("--runner-map", action="append", metavar="OLD=NEW")
     runner.add_argument("--no-runner-map", action="store_true")
-    run.add_argument("--retry", choices=VERDICTS, action="append", default=[])
+    run.add_argument(
+        "--retry",
+        choices=tuple(v for v in VERDICTS if v != "pending"),
+        type=_retry_choice,
+        action="append",
+        default=[],
+        help="Republish matching tasks. For timeouts from older results, use pilot reattach first.",
+    )
     run.add_argument("--poll-interval", type=float, default=30, help="Seconds between Actions polls")
     run.add_argument(
         "--poll-timeout",

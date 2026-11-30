@@ -165,6 +165,9 @@ def integration(tmp_path, monkeypatch):
                     "workflow_runs": [
                         dict(
                             id=88,
+                            created_at="1970-01-01T00:15:00Z",
+                            run_started_at="1970-01-01T00:15:20Z",
+                            updated_at="1970-01-01T00:16:00Z",
                             status="completed",
                             conclusion="success",
                             html_url="https://github.com/eval/project/actions/runs/88",
@@ -183,6 +186,9 @@ def integration(tmp_path, monkeypatch):
                             status="completed",
                             conclusion="success",
                             labels=["ubuntu-24.04"],
+                            created_at="1970-01-01T00:15:10Z",
+                            started_at="1970-01-01T00:15:20Z",
+                            completed_at="1970-01-01T00:15:59Z",
                             steps=[],
                         )
                     ]
@@ -256,6 +262,9 @@ def test_real_local_repair_baseline_and_cli_report(integration, tmp_path, capsys
     (result,) = rows(path)
     assert (result["verdict"], result["baseline"]["verdict"]) == ("passed", "failed")
     for arm, want in ((result, FIXED), (result["baseline"], "before")):
+        assert arm["ended"] == "1970-01-01T00:16:40Z" and arm["elapsed_seconds"] == 0
+        assert arm["workflow_runs"][0]["updated_at"] == "1970-01-01T00:16:00Z"
+        assert arm["jobs"][0]["completed_at"] == "1970-01-01T00:15:59Z"
         assert git(bare, "show", arm["branch"] + ":item") == want
         assert git(bare, "rev-parse", arm["branch"] + "^") == task.failed_sha
         assert git(bare, "show", arm["branch"] + ":" + task.workflow_path).startswith("on: push")
@@ -969,6 +978,65 @@ def test_detached_repair_continues_to_baseline(integration, monkeypatch):
     assert row["sha"] and row["eval_repo"] and row["branch"] and row["workflow_runs"]
 
 
+def test_retry_pending_directs_to_reattach_before_accessing_inputs(tmp_path, capsys):
+    with pytest.raises(ValueError, match="pilot reattach"):
+        pilot.run_pilot([], tmp_path, {}, None, tmp_path, retry=["timeout", "pending"])
+    args = [
+        "pilot",
+        "run",
+        "--retry",
+        "pending",
+        "--task-file",
+        "absent",
+        "--plan",
+        "absent",
+        "--import-dir",
+        str(tmp_path),
+        "--results-dir",
+        str(tmp_path),
+    ]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code != 0 and "pilot reattach" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(SystemExit):
+        cli.main(["pilot", "run", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "reattach" in help_text and "older results" in help_text
+
+
+def test_longest_job_seconds_samples_once_per_arm(tmp_path):
+    def job(seconds):
+        return dict(
+            name="job",
+            status="completed",
+            conclusion="success",
+            created_at="2023-12-30T00:00:00Z",
+            started_at="2024-01-01T00:00:00Z",
+            completed_at=f"2024-01-01T00:00:{seconds:02d}Z",
+        )
+
+    def arm(*durations):
+        return dict(verdict="passed", jobs=[job(t) for t in durations])
+
+    rows = [
+        dict(
+            task_id="a",
+            repo="up/r",
+            verdict="passed",
+            arms=dict(commit=arm(1, 10), baseline=arm(20, 2)),
+            baseline=arm(20, 2),
+        ),
+        dict(task_id="b", repo="up/r", verdict="passed", jobs=[job(40)], baseline=dict(verdict="failed")),
+        dict(task_id="c", repo="up/r", verdict="timeout"),
+    ]
+    path = tmp_path / "results.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    summary = pilot.write_report(path, tmp_path / "report")
+    assert summary["longest_job_seconds"] == dict(median=20, p90=40, maximum=40)
+    assert "Longest job execution per arm" in (tmp_path / "report/report.md").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
     monkeypatch.setenv("FIXTURE_EVAL", SECRET)
@@ -984,7 +1052,17 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
         assert method == "GET" and "/cancel" not in path
         calls.append(path)
         if "/actions/runs?" in path:
-            return 200, {}, {"workflow_runs": [dict(id=1, status="completed", conclusion="success")]}
+            return (
+                200,
+                {},
+                {
+                    "workflow_runs": [
+                        dict(
+                            id=1, status="completed", conclusion="success", updated_at="2024-01-01T00:05:00Z"
+                        )
+                    ]
+                },
+            )
         if "/jobs?" in path:
             return (
                 200,
@@ -1018,6 +1096,7 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
         eval_repo="eval/demo",
         sha="a" * 40,
         branch="repair",
+        push_started="2024-01-01T00:00:00Z",
         checks=[dict(name="[REDACTED]")],
     )
     base = dict(primary, sha="b" * 40, branch="baseline", verdict="timeout" if legacy else "pending")
@@ -1043,6 +1122,8 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
     update = records[-1]
     label = "patch" if legacy else "commit"
     assert update["attempt"] == "original" and update["verdict"] == "passed"
+    assert update["ended"] == "2024-01-01T00:05:00Z" and update["elapsed_seconds"] == 300
+    assert update["baseline"]["elapsed_seconds"] == 300
     assert update["reattached"] == [label, "baseline"] and update["reattached_from"] == "timeout"
     assert update["baseline"] == update["arms"]["baseline"] and update["baseline"]["verdict"] == "failed"
     assert update["runner_labels"] == ["ubuntu-24.04"] and update["arms"][label]["jobs"]

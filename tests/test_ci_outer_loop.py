@@ -306,6 +306,9 @@ def test_job_pages_and_redacted_metadata(repos):
         labels=["ubuntu-24.04"],
         failed_step="[REDACTED]",
         failed_step_number=2,
+        created_at=None,
+        started_at=None,
+        completed_at=None,
     )
     assert result["runner_labels"] == ["ubuntu-24.04"] and result["jobs"][0]["failed_step"] is None
 
@@ -593,8 +596,9 @@ def test_missing_reusable_workflow_preserves_workspace(repos):
     assert before == snapshot(work) and not list(work.parent.glob(".noema-eval-*"))
 
 
-def observe_timeline(workflows, checks, jobs=lambda t: [], **kwargs):
+def observe_timeline(workflows, checks, jobs=lambda t: [], *, lookup=None, now=1000, **kwargs):
     clock = Clock()
+    clock.now = now
     start = clock()
     requests = []
 
@@ -606,6 +610,8 @@ def observe_timeline(workflows, checks, jobs=lambda t: [], **kwargs):
         if "/actions/runs?" in path:
             rows = workflows(clock() - start)
             return (404, {}, {}) if rows is None else (200, {}, {"workflow_runs": rows})
+        if "/actions/runs/" in path:
+            return lookup(clock() - start, int(path.rsplit("/", 1)[1])) if lookup else (404, {}, {})
         return 200, {}, {"check_runs": checks(clock() - start)}
 
     result = outer.observe_commit(
@@ -664,14 +670,82 @@ def test_github_infrastructure_reason_and_failure_priority(conclusion):
 
 @pytest.mark.parametrize("gone", [[], None])
 def test_observed_run_disappears(gone):
-    result, _ = observe_timeline(lambda t: [check("requested", None, id=5)] if t == 0 else gone, lambda t: [])
+    result, requests = observe_timeline(
+        lambda t: [check("requested", None, id=5)] if t == 0 else gone, lambda t: []
+    )
     assert (result["verdict"], result["reason"]) == ("infra", "run_missing")
+    assert any(path.endswith("/actions/runs/5") for _, path in requests)
 
 
-def test_reattached_sha_with_no_run_is_missing_on_first_read():
+def test_reattached_sha_with_no_run_requires_two_empty_reads():
     result, requests = observe_timeline(lambda t: [], lambda t: [], reattach=True)
-    assert (result["verdict"], result["reason"], result["polls"]) == ("infra", "run_missing", 1)
-    assert len(requests) == 1 and "head_sha=" in requests[0][1]
+    assert (result["verdict"], result["reason"], result["polls"]) == ("infra", "run_missing", 2)
+    assert [t for t, _ in requests] == [0, 30] and all("head_sha=" in path for _, path in requests)
+
+
+@pytest.mark.parametrize("confirm_status", [200, 502])
+def test_transient_list_omission_is_confirmed_by_id(confirm_status):
+    def listed(t):
+        if t == 2:
+            return [check(id=9)]
+        return [check("queued", None, id=5) if t == 0 else check(id=5), check(id=9)]
+
+    def lookup(t, number):
+        assert t == 2 and number == 5
+        return confirm_status, {}, check("in_progress", None, id=5)
+
+    result, requests = observe_timeline(listed, lambda t: [check()], interval=2, lookup=lookup)
+    assert result["verdict"] == "passed" and result["polls"] == 3
+    assert [p for _, p in requests if p.endswith("/actions/runs/5")] == ["/repos/eval/demo/actions/runs/5"]
+
+
+def test_reattach_confirms_each_previously_recorded_run():
+    previous = [check("queued", None, id=number) for number in (2, 7)]
+    result, requests = observe_timeline(
+        lambda t: [],
+        lambda t: [check()],
+        previous_runs=previous,
+        reattach=True,
+        lookup=lambda t, n: (200, {}, check(id=n)),
+    )
+    assert result["verdict"] == "passed" and {r["id"] for r in result["workflow_runs"]} == {2, 7}
+    assert all(any(p.endswith("/actions/runs/" + str(n)) for _, p in requests) for n in (2, 7))
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_reattached_timing_uses_last_github_completion(missing):
+    pushed = 1704067200  # 2024-01-01 00:00 UTC
+    early, late = "2024-01-01T00:02:00Z", "2024-01-01T00:05:00Z"
+    runs = [
+        check(
+            id=8,
+            created_at="2024-01-01T00:00:15Z",
+            run_started_at="2024-01-01T00:01:00Z",
+            updated_at=None if missing else late,
+        ),
+        check(id=3, updated_at=early),
+    ]
+    job = check(created_at="2024-01-01T00:00:16Z", started_at=early, completed_at=late)
+    result, _ = observe_timeline(
+        lambda t: runs,
+        lambda t: [check()],
+        lambda t: [job],
+        reattach=True,
+        start=pushed,
+        now=pushed + 300 + 7200,
+    )
+    assert (result["ended"], result["elapsed_seconds"]) == ((None, None) if missing else (late, 300))
+    for key in ("created_at", "run_started_at", "updated_at"):
+        assert result["workflow_runs"][0][key] == runs[0][key]
+    for key in ("created_at", "started_at", "completed_at"):
+        assert result["jobs"][0][key] == job[key]
+
+
+def test_reattach_accepts_a_run_on_second_lookup():
+    result, _ = observe_timeline(
+        lambda t: [] if t == 0 else [check(id=5)], lambda t: [check()], reattach=True, interval=20, timeout=10
+    )
+    assert result["verdict"] == "passed" and result["polls"] == 2
 
 
 def test_completed_run_uses_jobs_when_checks_lag_and_ranks_infra_reasons():
