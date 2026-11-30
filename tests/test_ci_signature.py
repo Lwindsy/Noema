@@ -13,6 +13,13 @@ def test_names_are_separate_from_signature_and_in_source_order():
     assert failure_signature("pytest", "ImportError", "unexpected import 'alpha'", rules)[0] != a
 
 
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\u2028"])
+def test_only_first_line_contributes_to_key_and_variables(separator):
+    assert failure_signature("tool", "failure", "failed at 3" + separator + "additional detail 9") == (
+        "tool::failure::failed at <N>", ["3"]
+    )
+
+
 def test_paths_numbers_versions_addresses_in_order():
     message = r"at C:\src\demo.py line 31: 4 failures under /tmp/aa on 3.12.1 near 0xA32F"
     sig, values = failure_signature("tool", "failure", message)

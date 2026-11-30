@@ -7,6 +7,12 @@ from agents.ci.adapters.python import find_cheat_patterns
 adapter = get_adapter("Python")
 
 
+def assert_single_line_signatures(*errors):
+    for error in errors:
+        signature = error["signature"]
+        assert signature.splitlines() == [signature]
+
+
 @pytest.mark.parametrize("marker", ["pyproject.toml", "requirements.txt", "requirements-dev.txt"])
 def test_adapter_selection(tmp_path, marker):
     assert get_adapter(repo=tmp_path) is None
@@ -169,6 +175,7 @@ def test_formatter_file_identity_and_signatures(tool, pattern, summary):
     )
     assert [e["file"] for e in errors] == [a, b]
     assert all(e["tool"] == tool and e["variables"] == [e["file"]] for e in errors)
+    assert_single_line_signatures(*errors)
     assert errors[0]["signature"] == errors[1]["signature"] and errors[0]["signature"].startswith(tool + "::")
 
 
@@ -179,6 +186,7 @@ def test_precommit_details_precede_their_own_hook():
         "- files were modified by this hook\nthird scan.....Passed"
     )
     lint, first, second = adapter.extract_errors(log)
+    assert_single_line_signatures(lint, first, second)
     assert (lint["tool"], lint["error_type"]) == ("flake8", "F401")
     assert (first["tool"], first["error_type"]) == ("pre-commit", "flake8") and "code 4" in first["message"]
     assert second["error_type"] == "cleanup" and "modified" in second["message"]
@@ -253,6 +261,8 @@ def test_pyright_severity_and_multiline_rule():
         "reportAttributeAccessIssue",
     )
     assert b["error_type"] == "reportArgumentType" and "reportArgumentType" not in b["message"]
+    assert b["message"] == "incompatible argument\nexpected another type"
+    assert b["signature"] == "pyright::reportArgumentType::incompatible argument"
     assert a["signature"].startswith("pyright::")
 
 
@@ -346,6 +356,7 @@ def test_diagnostic_signatures_are_independent_of_source_file(tool, log):
     (a,) = adapter.extract_errors(log.format(file="first.py"))
     (b,) = adapter.extract_errors(log.format(file="second.py"))
     assert a["file"] != b["file"] and a["signature"] == b["signature"]
+    assert_single_line_signatures(a, b)
     assert a["signature"].startswith(tool + "::")
 
 

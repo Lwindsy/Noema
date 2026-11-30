@@ -547,10 +547,10 @@ class PythonAdapter(LanguageAdapter):
             if key in seen:
                 continue
             seen.add(key)
+            signature, variables = failure_signature(hit.tool, hit.kind or "error",
+                                                     hit.path_template or hit.message, self.signature_rules())
             if hit.path_template:
-                signature, variables = f"{hit.tool}::{hit.kind}::{hit.path_template}", [hit.file]
-            else:
-                signature, variables = failure_signature(hit.tool, hit.kind or "error", hit.message, self.signature_rules())
+                variables = [hit.file]
             result.append(dict(tool=hit.tool, error_type=hit.kind, file=hit.file, line=hit.line,
                                message=hit.message, context=hit.context or "\n".join(lines[max(0, hit.index - 2):hit.index + 3]),
                                signature=signature, variables=variables))
