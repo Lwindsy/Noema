@@ -35,7 +35,8 @@ def failure_signature(tool: str, error_type: str, message: str,
     for match in _QUOTED.finditer(message):
         start = match.start("single") if match["single"] is not None else match.start()
         value = message[start + 1:match.end() - 1]
-        if re.match(_PATH + r"(?=[\w.~@+-])", value) or re.fullmatch(_FILENAME, value):
+        if (re.match(r"[A-Za-z]:[\\/]", value) or re.match(_PATH + r"(?=[\w.~@+-])", value)
+                or re.fullmatch(_FILENAME, value)):
             placeholder = "<PATH>"
         elif _NAME.fullmatch(value):
             placeholder = "<NAME>"

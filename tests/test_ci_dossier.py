@@ -200,7 +200,7 @@ def test_generic_traceback_ends_at_the_exception(task):
     final = "sample.InvalidLine: unrecognized row 12"
     log = run("probe", "Traceback (most recent call last):\n" + "\n".join(frames) + "\n" + final
               + "\n    error detail from this same exception")
-    d = build_dossier(task, [("lint", log)])
+    d = build_dossier(replace(task, language="unknown"), [("lint", log)])
     error, = d["errors"]
     assert error["message"] == final and error["error_type"] == "sample.InvalidLine"
     assert error["signature"].startswith("generic::sample.InvalidLine::")
@@ -212,7 +212,7 @@ def test_generic_traceback_ends_at_the_exception(task):
 def test_notebook_trace_and_incomplete_trace_never_emit_headers(task):
     log = run("probe", "NameError    Traceback (most recent call last)\nCell In[2], line 4\n----> 4 sample()\n"
               "NameError: missing symbol\nTraceback (most recent call last):\n  File \"unfinished.py\", line 4")
-    error, = build_dossier(task, [("lint", log)])["errors"]
+    error, = build_dossier(replace(task, language="unknown"), [("lint", log)])["errors"]
     assert error["error_type"] == "NameError" and error["message"] == "NameError: missing symbol"
 
 
