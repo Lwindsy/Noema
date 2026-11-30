@@ -1,10 +1,34 @@
 """Command-line interface for Noema CI."""
 
 import argparse
+import json
 from pathlib import Path
 import sys
 
-from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha256
+from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha256, read_log_snapshot
+from .dossier import build_dossier, render_dossier
+from .dossier_render import DEFAULT_MAX_TOKENS
+from .task import read_tasks
+
+
+def _show_dossier(args):
+    root = args.import_dir.resolve()
+    for split in ("dev", "test"):
+        manifest = root / "tasks" / f"{split}.jsonl"
+        if not manifest.exists():
+            continue
+        for task in read_tasks(manifest):
+            if task.id == args.task:
+                path = (root / task.log_snapshot).resolve()
+                if path.parent != root / "logs":
+                    raise ValueError("Expected a snapshot in the import's logs directory")
+                data = build_dossier(task, read_log_snapshot(path), args.workspace, max_tokens=args.max_tokens)
+                if args.json:
+                    print(json.dumps(data, ensure_ascii=False, indent=2))
+                else:
+                    sys.stdout.write(render_dossier(data, args.max_tokens))
+                return 0
+    raise ValueError(f"Task not found: {args.task}")
 
 
 def main(argv: list[str]) -> int:
@@ -15,8 +39,16 @@ def main(argv: list[str]) -> int:
     importer.add_argument("--parquet", type=Path, help="Use a local parquet file")
     importer.add_argument("--cache", type=Path, default=Path("local-data/crb"))
     importer.add_argument("--allow-count-mismatch", action="store_true")
+    dossier = commands.add_parser("dossier", help="Build an offline failure dossier")
+    dossier.add_argument("--import-dir", type=Path, required=True)
+    dossier.add_argument("--task", required=True)
+    dossier.add_argument("--workspace", type=Path)
+    dossier.add_argument("--json", action="store_true")
+    dossier.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     args = parser.parse_args(argv)
     try:
+        if args.command == "dossier":
+            return _show_dossier(args)
         path = args.parquet or cached_parquet(args.cache)
         stats = import_rows(parquet_rows(path), args.out, parquet_sha256(path))
     except (OSError, ValueError, RuntimeError) as exc:

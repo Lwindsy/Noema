@@ -13,6 +13,13 @@ _PROGRESS = re.compile(
 )
 
 
+def runner_line(line: str) -> str:
+    """Remove transport decoration while retaining the raw GitHub Actions markers."""
+    if "\x1b" in line:
+        line = _ANSI.sub("", line)
+    return _TIMESTAMP.sub("", line.rstrip("\r").removeprefix("\ufeff").removeprefix("ï»¿"), count=1)
+
+
 def clean_log(raw: str) -> str:
     """Keep group titles and commands as plain text, and prefix annotations with their severity.
 
