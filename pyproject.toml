@@ -26,7 +26,7 @@ eval = ["openpyxl", "pandas", "pypdf"]
 noema = "agents.main:main"
 
 [tool.setuptools]
-packages = ["agents", "agents.ci", "agents.ci.adapters"]
+packages = ["agents", "agents.ci", "agents.ci.adapters", "agents.ci.repro"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
