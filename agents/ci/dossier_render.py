@@ -6,6 +6,7 @@ import re
 
 DEFAULT_MAX_TOKENS = 8000
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+_TAIL_HEADING = "\n\nLog tail\n"
 
 
 def estimate_tokens(text: str) -> int:
@@ -20,6 +21,10 @@ def _display(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def primary_error(errors):
+    return next((e for e in errors if e["tool"] != "generic"), errors[0] if errors else None)
+
+
 def _blocks(data):
     failing = data["failing"]
     yield None, "", "\n".join([
@@ -28,21 +33,22 @@ def _blocks(data):
         f"Located by: {failing['located_by']}", f"Task: {data['task_id']}",
     ])
     errors = data["errors"]
-    if errors:
-        first = errors[0]
+    first = primary_error(errors)
+    others = [(i, e) for i, e in enumerate(errors) if e is not first]
+    if first is not None:
         details = [f"{key}: {_display(first[key])}" for key in
                    ("tool", "error_type", "file", "line", "signature", "variables", "count", "jobs", "context")]
-        yield 0, "\n\nPrimary error\n", _display(first["message"]) + "\n" + "\n".join(details)
-    for number, error in enumerate(errors[1:], 1):
+        yield errors.index(first), "\n\nPrimary error\n", _display(first["message"]) + "\n" + "\n".join(details)
+    for number, error in others:
         yield number, f"\n\nError {number + 1}\n", _display(error["message"])
     for title, key in (("Environment", "env"), ("Affected matrix", "matrix_affected"), ("Changes", "changes")):
         if data[key]:
             yield None, f"\n\n{title}\n", _display(data[key])
     if data["log_tail"]:
-        yield None, "\n\nLog tail\n", data["log_tail"]
-    for number, error in enumerate(errors[1:], 2):
+        yield None, _TAIL_HEADING, data["log_tail"]
+    for number, error in others:
         if error["context"]:
-            yield None, f"\n\nContext for error {number}\n", error["context"]
+            yield None, f"\n\nContext for error {number + 1}\n", error["context"]
 
 
 def render_with_stats(data: dict, max_tokens: int | None, estimate=estimate_tokens) -> tuple[str, int, dict]:
@@ -57,14 +63,23 @@ def render_with_stats(data: dict, max_tokens: int | None, estimate=estimate_toke
         if max_tokens is not None:
             prefix = "".join(parts)
             if estimate(prefix + block) > max_tokens:
-                low, high = 0, len(block)
+                tail = heading == _TAIL_HEADING
+                if tail and estimate(prefix + heading + body[-1:]) > max_tokens:
+                    heading = ""
+
+                def fragment(n):
+                    if tail:
+                        return heading + (body[-n:] if n else "")
+                    return block[:n]
+
+                low, high = 0, len(body) if tail else len(block)
                 while low < high:
                     mid = (low + high + 1) // 2
-                    if estimate(prefix + block[:mid]) <= max_tokens:
+                    if estimate(prefix + fragment(mid)) <= max_tokens:
                         low = mid
                     else:
                         high = mid - 1
-                parts.append(block[:low])
+                parts.append(fragment(low))
                 shown += int(error_index is not None and low > len(heading))
                 truncated = True
                 break

@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 
@@ -185,3 +186,95 @@ def test_cli_text_and_json(tmp_path, task, capsys):
     assert cli.main(args) == 0
     text = capsys.readouterr().out
     assert d["task_id"] == task.id and text == render_dossier(d) and estimate_tokens(text) <= 50
+
+
+def test_exit_status_is_only_metadata(task):
+    d = build_dossier(task, [("lint", run("probe", "no diagnostic", 14))])
+    assert d["failing"]["exit_code"] == 14
+    assert (d["errors"], d["signature"], d["variables"]) == ([], None, [])
+    assert "exit code 14" in d["log_tail"]
+
+
+def test_generic_traceback_ends_at_the_exception(task):
+    frames = [f'  File "level{i}.py", line {i}, in task\n    raise PendingError()' for i in range(1, 9)]
+    final = "sample.InvalidLine: unrecognized row 12"
+    log = run("probe", "Traceback (most recent call last):\n" + "\n".join(frames) + "\n" + final
+              + "\n    error detail from this same exception")
+    d = build_dossier(task, [("lint", log)])
+    error, = d["errors"]
+    assert error["message"] == final and error["error_type"] == "sample.InvalidLine"
+    assert error["signature"].startswith("generic::sample.InvalidLine::")
+    assert error["count"] == 1 and error["context"].endswith(final)
+    assert "level8.py" in error["context"] and "level7.py" in error["context"]
+    assert "level1.py" not in error["context"]
+
+
+def test_notebook_trace_and_incomplete_trace_never_emit_headers(task):
+    log = run("probe", "NameError    Traceback (most recent call last)\nCell In[2], line 4\n----> 4 sample()\n"
+              "NameError: missing symbol\nTraceback (most recent call last):\n  File \"unfinished.py\", line 4")
+    error, = build_dossier(task, [("lint", log)])["errors"]
+    assert error["error_type"] == "NameError" and error["message"] == "NameError: missing symbol"
+
+
+def test_hook_signature_is_independent_of_padding(task):
+    d = build_dossier(task, [("lint", run("hooks", "format-1.....Failed\nformat-1................Failed\nformat-2....Failed"))])
+    first, second = d["errors"]
+    assert (first["signature"], first["count"]) == ("generic::error::format-1 failed", 2)
+    assert second["signature"] == "generic::error::format-2 failed"
+
+
+def test_generic_skips_diff_but_keeps_subsequent_error(task):
+    patch_text = ("--- a/source.py\n+++ b/source.py\n@@ -101,2 +101,2 @@ def retry(exception):\n"
+                  "     raise ValueError(\n-        'an error'\n+        'failed'\nfatal: outside patch")
+    d = build_dossier(task, [("lint", run("check", patch_text))])
+    assert [e["message"] for e in d["errors"]] == ["fatal: outside patch"]
+
+
+@pytest.mark.parametrize("line", ["test_baseexception passed -- running suite", "continue_on_error: false",
+                                  "continue-on-error: true", "@@ -1 +1 @@ def f(exception):"])
+def test_generic_ignores_non_diagnostics(task, line):
+    assert build_dossier(task, [("lint", run("check", line))])["errors"] == []
+
+
+def test_primary_prefers_adapter_and_preserves_evidence_order(task):
+    d = build_dossier(replace(task, failed_jobs=[]),
+                      [("job A", run("probe", "fatal: an early issue")), ("job B", run("ruff check", "x.py:1:1: F821 missing 'name'"))])
+    generic, adapter = d["errors"]
+    assert [generic["tool"], adapter["tool"]] == ["generic", "ruff"]
+    assert (d["signature"], d["variables"]) == (adapter["signature"], adapter["variables"])
+    text = render_dossier(d)
+    assert "Primary error\nmissing 'name'" in text and text.index("Primary error") < text.index(generic["message"])
+
+
+@pytest.mark.parametrize("room", [3, 20])
+def test_clipped_tail_keeps_the_end(task, room):
+    raw = "prefix" + ("x" * 200) + "END"
+    full = build_dossier(task, [("lint", raw)], estimate=len)
+    text = render_dossier(full, estimate=len)
+    budget = text.index("\n\nLog tail\n") + room
+    clipped = build_dossier(task, [("lint", raw)], max_tokens=budget, estimate=len)
+    text = render_dossier(clipped, estimate=len)
+    assert text.endswith("END") and "prefix" not in text
+    assert clipped["omitted"] == {"errors": 0, "truncated": True}
+    assert len(text) == clipped["token_estimate"] <= budget
+
+
+@pytest.mark.parametrize(("kind", "secret", "benign"), [
+    ("authorization", "Authorization: Basic ZmFrZTpmYWtl", "Authorization: Basic"),
+    ("pypi", "pypi-" + "A_b-" * 12, "pypi-package"),
+    ("npm", "npm_" + "a1" * 18, "npm_" + "b" * 37),
+    ("gitlab", "glpat-" + "Ab12" * 5, "glpat-short"),
+    ("api_key", "sk-" + "1" * 20, "task-sk-1234567890abcdefghij"),
+])
+def test_additional_redactions(kind, secret, benign):
+    assert redact_text(secret) == (f"[REDACTED:{kind}]", {kind: 1})
+    assert redact_text(benign) == (benign, {})
+
+
+def test_offline_git_uses_environment_instead_of_new_git_option(tmp_path, task):
+    (tmp_path / ".git").mkdir()
+    with patch("agents.ci.workspace.subprocess.run", return_value=subprocess.CompletedProcess([], 0, task.failed_sha, "")) as cmd:
+        assert build_dossier(task, [], tmp_path)["changes"] is None
+    assert "--no-lazy-fetch" not in cmd.call_args.args[0]
+    assert cmd.call_args.kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+    assert cmd.call_args.kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""

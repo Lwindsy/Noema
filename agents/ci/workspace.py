@@ -24,7 +24,7 @@ class WorkspaceError(RuntimeError):
     """A Git operation failed or the workspace contains unexpected history."""
 
 
-def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,), offline: bool = False) -> subprocess.CompletedProcess:
     # Ignore ambient repository selectors, URL rewrites, credential helpers, and netrc.
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
@@ -35,6 +35,8 @@ def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.
         "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
         "GIT_ALLOW_PROTOCOL": "file:https", "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C",
     })
+    if offline:
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     command = ["git", "-c", f"safe.directory={directory.resolve().as_posix()}", *args]
     try:
         result = subprocess.run(command, cwd=directory, env=env, stdin=subprocess.DEVNULL,

@@ -8,10 +8,13 @@ _PEM = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
                   r"(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\Z)")
 _CREDENTIAL = re.compile(
     r"\b(?:"
-    r"(?P<authorization>[Aa](?i:uthorization:[ \t]*(?:Bearer|token)[ \t]+)[A-Za-z0-9._~+/=-]+)"
+    r"(?P<authorization>[Aa](?i:uthorization:[ \t]*(?:Basic|Bearer|token)[ \t]+)[A-Za-z0-9._~+/=-]+)"
     r"|(?P<url>https?://(?!\[REDACTED:url\]@)[^/@:\s]+:[^/@\s]+@)"
     r"|(?P<github>(?:gh[pousr]_|github_pat_)[a-zA-Z0-9_]{16,})"
-    r"|(?P<api_key>sk-(?:ant-)?[A-Za-z0-9_-]{20,})"
+    r"|(?P<api_key>(?<!-)sk-(?:ant-)?[A-Za-z0-9_-]{20,})"
+    r"|(?P<pypi>pypi-[A-Za-z0-9_-]{32,})"
+    r"|(?P<npm>npm_[A-Za-z0-9]{36}(?!\w))"
+    r"|(?P<gitlab>glpat-[A-Za-z0-9_-]{20,})"
     r"|(?P<aws>AKIA[A-Z0-9]{16}\b)"
     r"|(?P<slack>xox[a-z]-[a-zA-Z0-9-]{8,}))"
 )

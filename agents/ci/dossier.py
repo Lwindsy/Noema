@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .adapters import get_adapter
-from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, render_dossier, render_with_stats
+from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, primary_error, render_dossier, render_with_stats
 from .logclean import clean_log, runner_line
 from .redact import redact_pem_blocks, redact_text
 from .signature import failure_signature
@@ -24,10 +24,15 @@ MAX_CHANGED_FILES = 100
 _RUN = "##[group]Run "
 _EXIT = re.compile(r"^##\[error\]Process completed with exit code (-?\d+)\b", re.I)
 _SETUP = re.compile(r"actions/setup-([\w-]+)@\S+", re.I)
-_KEYWORD = re.compile(r"\b(?:errors?|fail(?:ed|ure|ures)?|exceptions?|traceback|fatal|would reformat|"
-                      r"incorrectly sorted|\w+(?:Error|Exception))\b", re.I)
+_KEYWORD = re.compile(r"\b(?:(?i:errors?|fail(?:ed|ure|ures)?|exceptions?|traceback|fatal|would (?:be reformatted|reformat)|"
+                      r"incorrectly sorted)|[A-Z]\w*(?:Error|Exception))\b")
 _BENIGN = re.compile(r"\b(?:0|no)\s+(?:errors?|failures?|failed|exceptions?)\b|--[\w-]+|"
-                     r"\bcontinue-on-error\s*:\s*(?:true|false)|\berrors\s*=\s*['\"]ignore['\"]", re.I)
+                     r"\bcontinue[-_]on[-_]error\s*:\s*(?:true|false)|\berrors\s*=\s*['\"]ignore['\"]", re.I)
+_STATUS = re.compile(r"(?:error:\s*)?Process completed with exit code -?\d+\.?", re.I)
+_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_HOOK = re.compile(r"^(.+?)\.{3,}\s*Failed$", re.I)
+_TRACE = re.compile(r"^(?:error:\s*)?(?:(?P<notebook>[\w.]+)\s+)?Traceback \(most recent call last\):?$", re.I)
+_EXCEPTION_LINE = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Z]\w*)(?::.*)?$")
 
 
 def _group(lines, start):
@@ -98,25 +103,82 @@ def _locate(raw):
     return clean_log("\n".join(lines[start:end + 1])), command, code, method, env
 
 
+def _trace_terminal(lines, start, notebook_type):
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    for pos in range(start + 1, len(lines)):
+        body = lines[pos]
+        text = body.strip()
+        if _TRACE.fullmatch(text) or _STATUS.fullmatch(text) or _HUNK.match(body):
+            break
+        if not text or len(body) - len(body.lstrip()) > indent:
+            continue
+        exception = _EXCEPTION_LINE.fullmatch(text.removeprefix("error: "))
+        if exception and (not notebook_type or exception[1] == notebook_type):
+            return pos, exception[1]
+        # Notebook tracebacks also contain unindented frame headings and source.
+        if not notebook_type:
+            break
+    return None
+
+
+def _generic_candidates(lines):
+    old = new = index = 0
+    while index < len(lines):
+        pos = index
+        line = lines[pos]
+        index += 1
+        hunk = _HUNK.match(line) if line.startswith("@@") else None
+        if hunk:
+            old, new = (int(size or 1) for size in hunk.groups())
+            continue
+        if old or new:
+            if line.startswith("\\ No newline"):
+                continue
+            if line.startswith(("+", "-", " ")):
+                old = max(0, old - int(line[0] != "+"))
+                new = max(0, new - int(line[0] != "-"))
+                continue
+            old = new = 0
+        message = line.strip()
+        if line.startswith(("--- ", "+++ ", "@@ ")) or _STATUS.fullmatch(message):
+            continue
+        trace = _TRACE.fullmatch(message)
+        if trace:
+            terminal = _trace_terminal(lines, pos, trace["notebook"])
+            if terminal:
+                end, kind = terminal
+                yield max(pos, end - 6), end + 1, lines[end].strip().removeprefix("error: "), kind, False
+                index = end + 1
+                indent = len(lines[end]) - len(lines[end].lstrip())
+                while index < len(lines) and lines[index].strip() and len(lines[index]) - len(lines[index].lstrip()) > indent:
+                    index += 1
+            continue
+        start = max(0, pos - CONTEXT_RADIUS)
+        end = min(len(lines), pos + CONTEXT_RADIUS + 1)
+        hook = _HOOK.fullmatch(message) if "..." in message else None
+        if hook:
+            yield start, end, hook[1].rstrip() + " failed", None, False
+        elif message.lower().startswith("error:") or _KEYWORD.search(_BENIGN.sub("", line)):
+            yield start, end, message, None, True
+
+
 def _generic_errors(log):
     lines = log.split("\n")
     windows = []
-    for index, line in enumerate(lines):
-        if not (line.lstrip().lower().startswith("error:") or _KEYWORD.search(_BENIGN.sub("", line))):
-            continue
-        start = max(0, index - CONTEXT_RADIUS)
-        end = min(len(lines), index + CONTEXT_RADIUS + 1)
-        if windows and start <= windows[-1][1]:
-            windows[-1][1] = end
+    for start, end, message, kind, mergeable in _generic_candidates(lines):
+        if mergeable and windows and windows[-1][-1] and start <= windows[-1][1]:
+            windows[-1][1] = max(end, windows[-1][1])
         elif len(windows) < MAX_GENERIC_ERRORS:
-            windows.append([start, end, index])
+            windows.append([start, end, message, kind, mergeable])
         else:
             break
     errors = []
-    for start, end, index in windows:
-        message = lines[index].strip()
-        sig, variables = failure_signature("generic", "error", message)
-        errors.append(dict(tool="generic", error_type=None, file=None, line=None, message=message,
+    for start, end, message, kind, mergeable in windows:
+        if not mergeable and kind is None:
+            sig, variables = "generic::error::" + message, []
+        else:
+            sig, variables = failure_signature("generic", kind or "error", message)
+        errors.append(dict(tool="generic", error_type=kind, file=None, line=None, message=message,
                            context="\n".join(lines[start:end]), signature=sig, variables=variables))
     return errors
 
@@ -158,19 +220,19 @@ def _changes(workspace: Path | None, sha: str):
         return None
     if not (workspace / ".git").is_dir():
         raise ValueError("Expected a Git workspace directory")
-    args = ("--no-lazy-fetch",)
-    history = _git(workspace, *args, "rev-list", "--parents", "-n", "1", sha, "--").stdout.split()
+    history = _git(workspace, "rev-list", "--parents", "-n", "1", sha, "--", offline=True).stdout.split()
     if len(history) < 2:
         return None
-    diff = (*args, "diff", "--no-ext-diff", "--no-textconv")
+    diff = ("diff", "--no-ext-diff", "--no-textconv")
     pair = (history[1], sha, "--")
-    stat = _git(workspace, *diff, "--stat", *pair).stdout.rstrip().splitlines()
-    names = _git(workspace, *diff, "--name-only", "-z", *pair).stdout.split("\0")
+    stat = _git(workspace, *diff, "--stat", *pair, offline=True).stdout.rstrip().splitlines()
+    names = _git(workspace, *diff, "--name-only", "-z", *pair, offline=True).stdout.split("\0")
     return {"parent_diffstat": stat[-1].strip() if stat else "", "changed_files": [n for n in names if n][:MAX_CHANGED_FILES]}
 
 
 def primary_signature(errors):
-    return (errors[0]["signature"], errors[0]["variables"]) if errors else (None, [])
+    first = primary_error(errors)
+    return (first["signature"], first["variables"]) if first else (None, [])
 
 
 def _sanitize(value, counts):
