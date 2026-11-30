@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from agents.ci import cli, outer_loop, pilot, validity
-from agents.ci.github_api import APIError
+from agents.ci.github_api import GitHubAPI
 from agents.ci.task import Task, write_tasks
 
 
@@ -56,16 +56,14 @@ def test_validity_categories(baseline, fix, reproduced, expected):
     assert validity.classify({"verdict": baseline}, {"verdict": fix}, reproduced) == expected
 
 
-@pytest.mark.parametrize(("status", "conclusion", "job_conclusion", "cancel_code", "expected"), [
-    ("in_progress", None, "failure", None, "failed"),
-    ("in_progress", None, "failure", 403, "failed"),
-    ("completed", "success", "skipped", None, "passed"),
-    ("completed", "success", "neutral", None, "failed"),
-    ("completed", "neutral", "success", None, "failed"),
+@pytest.mark.parametrize(("conclusion", "job_conclusion", "expected"), [
+    ("failure", "failure", "failed"),
+    ("success", "skipped", "passed"),
+    ("success", "neutral", "failed"),
+    ("neutral", "success", "failed"),
+    ("cancelled", "cancelled", "api_error"),
 ])
-def test_observe_validity_preserves_jobs_before_cancelling(
-    task, tmp_path, monkeypatch, status, conclusion, job_conclusion, cancel_code, expected
-):
+def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatch, conclusion, job_conclusion, expected):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     monkeypatch.setattr(outer_loop, "_git", Mock())
@@ -73,41 +71,39 @@ def test_observe_validity_preserves_jobs_before_cancelling(
     monkeypatch.setattr(outer_loop, "_push", lambda *a: None)
     api = Mock()
     calls = []
+    saved = Mock()
+    now = [0]
 
     def request(method, path, **_):
         calls.append((method, path))
-        if method == "POST":
-            if cancel_code:
-                raise APIError(cancel_code, path)
-            return None
+        assert method == "GET"
         if "/jobs" in path:
             return {"jobs": [dict(
                 name="Test (ubuntu-24.04)", status="completed", conclusion=job_conclusion,
                 steps=[dict(name="Tests", number=2, conclusion="failure")], labels=["ubuntu-24.04"],
             )]}
-        return {"workflow_runs": [dict(id=100, status=status, conclusion=conclusion,
-                                       html_url="https://github.com/noema-ci-eval/project/actions/runs/100")]}
+        run = dict(id=100, status="completed" if now[0] else "in_progress",
+                   conclusion=conclusion if now[0] else None,
+                   html_url="https://github.com/noema-ci-eval/project/actions/runs/100")
+        return {"workflow_runs": [run]} if "?" in path else run
+
+    def sleep(seconds):
+        now[0] += seconds
 
     api.request.side_effect = request
     result = outer_loop.run_outer_loop(
         task, workspace, "unused", "noema-ci-eval/project", "run-1", token="mock-token", api=api,
-        validity=dict(queue_timeout=1000, set_queued=Mock(), reproduces=(
-            (lambda jobs: "reproduced" in validity._baseline_jobs(task, jobs, complete=False).values())
-            if status != "completed" else None
-        )),
+        validity=dict(save_push=Mock(), checkpoint=saved, set_queued=Mock()),
+        clock=lambda: now[0], sleep=sleep,
     )
     assert result["verdict"] == expected
     assert result["jobs"][0]["failed_step"] == "Tests"
-    assert result["cancelled_runs"] == int(status != "completed" and not cancel_code)
-    assert result["cancel_errors"] == int(bool(cancel_code))
-    if status != "completed":
-        assert calls[-2][0] == "GET" and "/jobs" in calls[-2][1]
-        assert calls[-1] == ("POST", "/repos/noema-ci-eval/project/actions/runs/100/cancel")
-    else:
-        assert all(method == "GET" for method, _ in calls)
+    saved.assert_called_once_with([100])
+    assert ("GET", "/repos/noema-ci-eval/project/actions/runs/100") in calls
+    assert all(method == "GET" for method, _ in calls)
 
 
-def test_queued_time_does_not_consume_running_budget(monkeypatch):
+def test_queued_and_running_workflows_have_no_local_deadline(monkeypatch):
     now = [0]
     api = Mock()
 
@@ -116,18 +112,76 @@ def test_queued_time_does_not_consume_running_budget(monkeypatch):
 
     def pages(_api, endpoint, key, deadline):
         if key == "jobs":
-            return [dict(name="Test", status=state(), conclusion="success" if now[0] >= 100 else None)]
-        return [dict(id=100, status=state(), conclusion="success" if now[0] >= 100 else None)]
+            return [dict(name="Test", status=state(), conclusion="success" if now[0] >= 20000 else None)]
+        return [run()]
+
+    def run():
+        return dict(id=100, status=state(), conclusion="success" if now[0] >= 20000 else None)
 
     def state():
-        return "queued" if now[0] < 90 else "in_progress" if now[0] < 100 else "completed"
+        return "queued" if now[0] < 12000 else "in_progress" if now[0] < 20000 else "completed"
 
     monkeypatch.setattr(outer_loop, "_pages", pages)
+    api.request.side_effect = lambda *a, **k: run()
     result = outer_loop._observe_validity(
-        api, "noema-ci-eval/project", "sha", lambda: now[0], sleep, 10, 20, 30,
-        dict(queue_timeout=150, set_queued=Mock(), reproduces=None),
+        api, "noema-ci-eval/project", "sha", lambda: now[0], sleep, 30, 600,
+        dict(checkpoint=Mock(), set_queued=Mock()),
     )
-    assert result[0] == "passed" and result[-1] == 90
+    assert result[0] == "passed" and result[-1] >= 12000
+    assert result[-3] < 200
+
+
+def test_observe_saved_run_does_not_push(task, monkeypatch):
+    api = Mock()
+    publish = Mock(side_effect=AssertionError("unexpected push"))
+    monkeypatch.setattr(outer_loop, "_publish", publish)
+    api.request.side_effect = [
+        dict(id=100, status="completed", conclusion="success", head_sha="c" * 40),
+        {"jobs": [dict(name="Test", status="completed", conclusion="success")]},
+    ]
+    result = outer_loop.run_outer_loop(
+        task, None, None, "noema-ci-eval/project", "saved", token="mock-token", api=api,
+        validity=dict(resume_sha="c" * 40, push_started=0, run_ids=[100], set_queued=Mock()),
+    )
+    publish.assert_not_called()
+    assert result["verdict"] == "passed"
+    assert api.request.call_args_list[0].args == ("GET", "/repos/noema-ci-eval/project/actions/runs/100")
+
+
+def test_quota_reads_headers_from_real_client_and_preserves_reserve():
+    now = [0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    exchange = Mock(return_value=(200, {"X-RateLimit-Remaining": "500", "X-RateLimit-Reset": "100"}, {}))
+    api = GitHubAPI(exchange=exchange, clock=lambda: now[0], sleep=sleep, quota=validity._SharedQuota(500))
+    api.request("GET", "/first")
+    api.request("GET", "/second")
+    assert now[0] == 101
+
+
+@pytest.mark.parametrize("label", ["ubuntu-24.04-16core", "[self-hosted, linux]", "{group: gpu}"])
+def test_workflow_requires_provably_standard_runners(label):
+    with pytest.raises(outer_loop.NonstandardRunnerError):
+        outer_loop._ensure_standard_runners(f"jobs:\n  test:\n    runs-on: {label}\n")
+    outer_loop._ensure_standard_runners(
+        "jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n"
+        "        os: [ubuntu-24.04, macos-15]\n"
+    )
+
+
+def test_routes_known_matrix_expressions_and_pins_ubuntu():
+    text = (
+        "jobs:\n  suffixed:\n    runs-on: ${{ matrix.os }}-latest\n    strategy:\n      matrix:\n"
+        "        os: [ubuntu, windows]\n"
+        "  fallback:\n    runs-on: ${{ matrix.config.os || 'ubuntu-latest' }}\n"
+        "    strategy:\n      matrix:\n        include:\n          - config: {os: macos-15}\n"
+    )
+    pinned, count = outer_loop._ensure_standard_runners(text, outer_loop.DEFAULT_RUNNER_MAP)
+    assert count == 2
+    assert "matrix.os == 'ubuntu' && 'ubuntu-24.04'" in pinned
+    assert "matrix.config.os || 'ubuntu-24.04'" in pinned
 
 
 def test_queue_blocks_push_until_unobserved_and_queued_work_clears():

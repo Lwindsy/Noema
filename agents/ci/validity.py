@@ -14,8 +14,8 @@ import time
 from uuid import uuid4
 
 from . import pilot
-from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, component, repository, role_token
-from .outer_loop import DEFAULT_RUNNER_MAP, run_outer_loop
+from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, GitHubAPI, component, repository, role_token
+from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, run_outer_loop
 from .task import read_tasks
 from .workspace import CHECKOUT_TIMEOUT, WorkspaceTimeoutError, checkout_workspace
 
@@ -25,6 +25,33 @@ CATEGORIES = (
     "fix_unavailable", "not_runnable", "infra",
 )
 RETRYABLE = {"api_error", "timeout", "no_signal", "error"}
+LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
+
+
+class _SharedQuota:
+    def __init__(self, reserve=500):
+        self.lock = Lock()
+        self.reserve = reserve
+        self.available_at = 0
+        self.spacing = 1.5
+
+    def wait(self, clock, sleep):
+        with self.lock:
+            delay = self.available_at - clock()
+            if delay > 0:
+                sleep(delay)
+            self.available_at = clock() + self.spacing
+
+    def update(self, headers, now):
+        try:
+            remaining = int(headers["x-ratelimit-remaining"])
+            reset = int(headers["x-ratelimit-reset"])
+        except (KeyError, ValueError):
+            return
+        with self.lock:
+            if remaining <= self.reserve:
+                self.available_at = max(self.available_at, reset + 1)
+            self.spacing = max(1.5, (reset - now) / max(1, remaining - self.reserve)) if reset > now else 1.5
 
 
 class _QueueAdmission:
@@ -32,9 +59,10 @@ class _QueueAdmission:
         self.maximum = maximum
         self.changed = Condition()
         self.queued = {}
+        self.large = set()
 
     @contextmanager
-    def observe(self, key):
+    def observe(self, key, *, large=False):
         def update(count):
             with self.changed:
                 self.queued[key] = count
@@ -42,14 +70,18 @@ class _QueueAdmission:
 
         with self.changed:
             self.changed.wait_for(lambda: (
-                None not in self.queued.values() and sum(self.queued.values()) <= self.maximum
+                (not large or not self.large)
+                and None not in self.queued.values() and sum(self.queued.values()) <= self.maximum
             ))
             self.queued[key] = None  # Hold the next push until this one becomes visible.
+            if large:
+                self.large.add(key)
         try:
             yield update
         finally:
             with self.changed:
                 del self.queued[key]
+                self.large.discard(key)
                 self.changed.notify_all()
 
 
@@ -83,8 +115,10 @@ def classify(baseline: dict, fix: dict, reproduced: bool) -> str:
 
 def _arm_record(result, attempts, elapsed):
     record = {key: result[key] for key in (
-        "verdict", "reason", "actions_url", "queued_seconds", "cancelled_runs", "cancel_errors", "runner_labels"
+        "verdict", "reason", "actions_url", "queued_seconds", "runner_labels"
     ) if key in result}
+    record["runs"] = [dict(id=r["id"], conclusion=r["conclusion"], url=r["html_url"])
+                      for r in result.get("workflow_runs", [])]
     record.update(attempts=attempts, elapsed_seconds=round(elapsed, 2))
     record["jobs"] = None if result.get("jobs") is None else [
         {key: job.get(key) for key in ("name", "status", "conclusion", "failed_step")}
@@ -93,69 +127,96 @@ def _arm_record(result, attempts, elapsed):
     return record
 
 
-def _run_arm(task, target, root, work, label, lock, queue, token, org, polling, checkout_timeout, retries):
+def _run_arm(task, target, root, work, path, label, lock, queue, token, api, org, polling, checkout_timeout, retries):
     started = time.monotonic()
+    state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"target": target}
+    if state["target"] != target:
+        raise ValueError("Saved workflow run belongs to a different fork")
+    saved = state.get("result")
+    if saved and saved["verdict"] not in RETRYABLE:
+        return saved
+    workflow = None
     try:
-        workflow = pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+        if not state.get("sha"):
+            workflow = pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
     except (OSError, ValueError):
         return _arm_record(dict(verdict="checkout_failed", reason="workflow_snapshot"), 0, 0)
-    def reproduces(jobs):
-        return "reproduced" in _baseline_jobs(task, jobs, complete=False).values()
+
+    def save_push(sha, start):
+        state.update(sha=sha, push_started=start, run_ids=[])
+        _atomic_json(path, state)
+
+    def checkpoint(run_ids):
+        state["run_ids"] = run_ids
+        _atomic_json(path, state)
 
     earlier = []
     for attempt in range(1, retries + 2):
-        result = _attempt_arm(task, target, work, label, lock, queue, token, org,
-                              polling, checkout_timeout, workflow, reproduces if label == "baseline" else None)
+        options = dict(resume_sha=state.get("sha"), push_started=state.get("push_started"),
+                       run_ids=state.get("run_ids", ()), save_push=save_push, checkpoint=checkpoint)
+        result = _attempt_arm(task, target, work, label, lock, queue, token, api, org,
+                              polling, checkout_timeout, workflow, options)
         if result["verdict"] not in RETRYABLE or attempt > retries:
             break
         earlier.append({key: result[key] for key in (
-            "verdict", "reason", "actions_url", "cancelled_runs", "cancel_errors"
+            "verdict", "reason", "actions_url"
         ) if key in result})
         time.sleep(polling["interval"])
     record = _arm_record(result, attempt, time.monotonic() - started)
     if earlier:
         record["retried_runs"] = earlier
-    return record
+    state["result"] = pilot._safe(record, token)
+    _atomic_json(path, state)
+    return state["result"]
 
 
-def _attempt_arm(task, target, work, label, lock, queue, token, org,
-                 polling, checkout_timeout, workflow, reproduces):
+def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
+                 polling, checkout_timeout, workflow, options):
     attempt = uuid4().hex
-    owned = work / attempt
-    owned.mkdir()
-    checkout = owned / "checkout"
+    large = target.split("/")[1].casefold() in LARGE_REPOSITORIES
+    owned = None
     try:
-        try:
-            checkout_workspace(task, checkout, timeout=checkout_timeout)
-        except WorkspaceTimeoutError:
-            return dict(verdict="timeout", reason="checkout_timeout")
-        except (ValueError, OSError, RuntimeError) as exc:
-            return dict(verdict="checkout_failed", reason=pilot._checkout_error(exc)["reason"])
-        if label == "fix":
-            try:
-                failure = pilot._materialize_validity_fix(task, checkout, checkout_timeout)
-                if failure:
-                    return failure
-            except (OSError, RuntimeError, ValueError):
-                return dict(verdict="checkout_failed", reason="materialize_fix")
-        options = dict(polling)
-        with queue.observe(attempt) as set_queued:
-            validity = dict(reproduces=reproduces, set_queued=set_queued,
-                            queue_timeout=options.pop("queue_timeout"))
+        checkout = None
+        if not options["resume_sha"]:
+            owned = work / attempt
+            owned.mkdir()
+            checkout = owned / "checkout"
+            failure = _checkout(task, checkout, label, checkout_timeout)
+            if failure:
+                return failure
+        with queue.observe(attempt, large=large) as set_queued:
             try:
                 return run_outer_loop(
                     task, checkout, workflow, target, f"{attempt}-{label}", org=org, token=token,
-                    push_lock=lock, validity=validity, **options,
+                    api=api, push_lock=lock, validity=dict(options, set_queued=set_queued), **polling,
                 )
             except (TimeoutError, WorkspaceTimeoutError):
                 return dict(verdict="timeout", reason="publish_timeout")
+            except NonstandardRunnerError:
+                return dict(verdict="push_rejected", reason="unverified_runner")
             except (OSError, RuntimeError, ValueError):
                 return dict(verdict="push_rejected", reason="prepare_candidate")
     finally:
-        if os.name == "nt":
-            shutil.rmtree(owned, onerror=pilot._remove_readonly)
-        else:
-            shutil.rmtree(owned)
+        if owned is not None:
+            if os.name == "nt":
+                shutil.rmtree(owned, onerror=pilot._remove_readonly)
+            else:
+                shutil.rmtree(owned)
+
+
+def _checkout(task, checkout, label, timeout):
+    try:
+        checkout_workspace(task, checkout, timeout=timeout)
+    except WorkspaceTimeoutError:
+        return dict(verdict="timeout", reason="checkout_timeout")
+    except (ValueError, OSError, RuntimeError) as exc:
+        return dict(verdict="checkout_failed", reason=pilot._checkout_error(exc)["reason"])
+    if label == "fix":
+        try:
+            return pilot._materialize_validity_fix(task, checkout, timeout)
+        except (OSError, RuntimeError, ValueError):
+            return dict(verdict="checkout_failed", reason="materialize_fix")
+    return None
 
 
 def _targets(plan, org):
@@ -202,8 +263,7 @@ def run(args) -> None:
     if (args.workers < 1 or args.max_queued < 0 or args.retries < 1
             or args.limit is not None and args.limit < 1):
         raise ValueError("Expected positive workers, retries and limit, and a nonnegative queue threshold")
-    polling = dict(interval=args.poll_interval, timeout=args.poll_timeout,
-                   first_wait=args.first_wait, queue_timeout=args.queue_timeout)
+    polling = dict(interval=args.poll_interval, first_wait=args.first_wait)
     if not all(math.isfinite(n) and n > 0 for n in (args.checkout_timeout, *polling.values())):
         raise ValueError("Timeouts and intervals must be finite and positive")
     root = args.import_dir.resolve()
@@ -225,6 +285,7 @@ def run(args) -> None:
         raise ValueError("Evaluation token required")
     if any(token in value for task in tasks for value in (task.id, task.repo)):
         raise ValueError("Credential in public task metadata")
+    api = GitHubAPI(token, quota=_SharedQuota())
     write_lock = Lock()
     active = set()
     began = time.monotonic()
@@ -232,6 +293,8 @@ def run(args) -> None:
     with pilot._batch_lock(results / ".validity.lock"):
         prior = pilot._latest(path, recover=True, field="category", choices=CATEGORIES)
         pilot._cohort(path, tasks)
+        checkpoints = results / ".checkpoints"
+        checkpoints.mkdir(exist_ok=True)
         pending = [t for t in tasks if t.id not in prior or (
             args.retry_infra and prior[t.id]["category"] == "infra"
         )][:args.limit]
@@ -250,8 +313,8 @@ def run(args) -> None:
                 progress()
             started = time.monotonic()
             try:
-                row = _evaluate(task, targets, unavailable, locks, queue, work, root,
-                                token, args, polling)
+                row = _evaluate(task, targets, unavailable, locks, queue, work, root, checkpoints,
+                                token, api, args, polling)
                 row.update(task_id=task.id, split=task.split,
                            elapsed_seconds=round(time.monotonic() - started, 2))
                 payload = json.dumps(pilot._safe(row, token), ensure_ascii=False) + "\n"
@@ -275,7 +338,7 @@ def run(args) -> None:
             pool.shutdown(cancel_futures=True)
 
 
-def _evaluate(task, targets, unavailable, locks, queue, work, root, token, args, polling):
+def _evaluate(task, targets, unavailable, locks, queue, work, root, checkpoints, token, api, args, polling):
     mapping = targets.get(task.id)
     if not mapping or mapping[0].casefold() != task.repo.casefold() or mapping[2] != "ready":
         reason = unavailable.get(task.id, "")
@@ -288,13 +351,11 @@ def _evaluate(task, targets, unavailable, locks, queue, work, root, token, args,
         return dict(category="not_runnable", reason="fork_mapping", baseline=None, fix=None)
     target = mapping[1]
     baseline, fix = (
-        _run_arm(task, target, root, work, label, locks[target.casefold()], queue, token,
-                 args.org, polling, args.checkout_timeout, args.retries)
+        _run_arm(task, target, root, work, checkpoints / f"{task.id}-{label}.json", label,
+                 locks[target.casefold()], queue, token, api, args.org, polling, args.checkout_timeout, args.retries)
         for label in ("baseline", "fix")
     )
-    states = _baseline_jobs(task, baseline["jobs"], complete=(
-        baseline["verdict"] in {"passed", "failed"} and baseline.get("reason") != "baseline_reproduced"
-    ))
+    states = _baseline_jobs(task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"})
     reproduced = "reproduced" in states.values()
     return dict(category=classify(baseline, fix, reproduced), baseline_reproduced=reproduced,
                 baseline_jobs=[dict(name=name, outcome=outcome) for name, outcome in states.items()],
@@ -332,9 +393,7 @@ def report(args) -> None:
     pending = sum(counts["pending"] for counts in statuses.values())
     eta = f"{pending * wall / throughput / 3600:.1f} h" if throughput and wall else "pending measurement"
     arms = [row[key] for row in data for key in ("baseline", "fix") if row.get(key)]
-    attempts = [attempt for arm in arms for attempt in (*arm.get("retried_runs", []), arm)]
-    cancelled = sum(arm.get("cancelled_runs", 0) for arm in attempts)
-    cancel_errors = sum(arm.get("cancel_errors", 0) for arm in attempts)
+    issues = Counter(arm.get("reason") or arm["verdict"] for arm in arms if arm["verdict"] in RETRYABLE)
     lines = ["# CRB validity check", "", f"Updated {_utc_now()}", "",
              "| Split | Completed | Usable | Baseline passed | Different baseline failure | Fix failed | Fix unavailable | Not runnable | Infrastructure | Pending |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -343,7 +402,7 @@ def report(args) -> None:
         values = [str(counts.get(c, 0)) for c in (*CATEGORIES, "pending")]
         lines.append(f"| {split} | {total - counts.get('pending', 0)}/{total} | " + " | ".join(values) + " |")
     lines.extend(["", f"Running tasks {sum(row['running'] for row in progress)}. Estimated remaining time {eta}.",
-                  f"Cancellation requests accepted {cancelled}. Cancellation errors {cancel_errors}.",
+                  "Infrastructure observations: " + (", ".join(f"{reason} ({n})" for reason, n in issues.items()) or "none") + ".",
                   "A task is usable when at least one original failed job reproduces at its recorded step "
                   "(or fails when no step was recorded) and the repair workflow succeeds with every job successful or skipped."])
     tmp = output / "STATUS.tmp"
@@ -372,9 +431,7 @@ def register_cli(commands) -> None:
     runner.add_argument("--retry-infra", action="store_true")
     runner.add_argument("--checkout-timeout", type=float, default=CHECKOUT_TIMEOUT)
     runner.add_argument("--poll-interval", type=float, default=30)
-    runner.add_argument("--poll-timeout", type=float, default=3600)
-    runner.add_argument("--first-wait", type=float, default=300)
-    runner.add_argument("--queue-timeout", type=float, default=10800)
+    runner.add_argument("--first-wait", type=float, default=600, help="Seconds to allow a pushed run to appear")
     summary = actions.add_parser("report")
     summary.add_argument("--import-dir", type=Path, required=True)
     summary.add_argument("--results-dir", type=Path, action="append", required=True)
