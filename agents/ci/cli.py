@@ -9,6 +9,7 @@ from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha25
 from .dossier import build_dossier, render_dossier
 from .dossier_render import DEFAULT_MAX_TOKENS
 from .task import read_tasks
+from . import eval_forks
 
 
 def _show_dossier(args):
@@ -34,6 +35,7 @@ def _show_dossier(args):
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="noema ci")
     commands = parser.add_subparsers(dest="command", required=True)
+    eval_forks.register_cli(commands)
     importer = commands.add_parser("import-crb", help="Import CI-Repair-Bench into offline task files")
     importer.add_argument("--out", type=Path, required=True)
     importer.add_argument("--parquet", type=Path, help="Use a local parquet file")
@@ -47,6 +49,8 @@ def main(argv: list[str]) -> int:
     dossier.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     args = parser.parse_args(argv)
     try:
+        if args.command == "forks":
+            return eval_forks.run_cli(args)
         if args.command == "dossier":
             return _show_dossier(args)
         path = args.parquet or cached_parquet(args.cache)
