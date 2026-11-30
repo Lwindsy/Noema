@@ -353,6 +353,11 @@ async def run_one_shot(agent: Agent, prompt: str) -> None:
 
 def main() -> None:
     """CLI entry point: prepare configuration, create the agent, and select one-shot or interactive execution."""
+    if sys.argv[1:2] == ["ci"]:
+        from .ci.cli import main as ci_main
+
+        sys.exit(ci_main(sys.argv[2:]))
+
     # Parse CLI arguments such as --plan, --resume, --model, and an optional one-shot prompt.
     args = parse_args()
     _load_env_file()
