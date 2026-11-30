@@ -33,6 +33,151 @@ _USES = re.compile(
 )
 _BLOCK = re.compile(r"""^(\s*)(?:-\s+)?[^#:\n]+:\s*[|>][0-9+-]*\s*(?:#.*)?$""")
 _BAD = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
+DEFAULT_RUNNER_MAP = {"ubuntu-latest": "ubuntu-24.04"}
+_KEY = re.compile(r"""(?P<q>['"]?)(?P<key>[\w.-]+)(?P=q)\s*:\s*""")
+_MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}")
+
+
+def _flow_parts(value):
+    """Split a flow sequence/mapping without splitting nested or quoted values."""
+    start = depth = 0
+    quote = None
+    for i, char in enumerate(value):
+        if quote:
+            if char == quote and (i == 0 or value[i - 1] != "\\"):
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == "," and not depth:
+            yield start, value[start:i]
+            start = i + 1
+    yield start, value[start:]
+
+
+def _runner_fields(text):
+    """Yield scalar spans and mapping paths from block and single-line flow YAML."""
+
+    def values(path, s, offset):
+        offset += len(s) - len(s.lstrip())
+        s = s.strip()
+        if s.startswith("[") and s.endswith("]"):
+            for i, part in _flow_parts(s[1:-1]):
+                yield from values(path, part, offset + 1 + i)
+        elif s.startswith("{") and s.endswith("}"):
+            for i, part in _flow_parts(s[1:-1]):
+                key = _KEY.match(part.lstrip())
+                if key:
+                    start = len(part) - len(part.lstrip()) + key.end()
+                    yield from values((*path, key["key"]), part[start:], offset + 1 + i + start)
+        elif s:
+            if s[:1] == s[-1:] and s[0] in "'\"" and len(s) >= 2:
+                s, offset = s[1:-1], offset + 1
+            yield path, offset, s
+
+    stack = []
+    block = None
+    offset = 0
+    for raw in text.splitlines(keepends=True):
+        base = offset
+        offset += len(raw)
+        line = raw.rstrip("\r\n")
+        if base == 0 and line.startswith("\ufeff"):
+            line, base = line[1:], 1
+        indent = len(line) - len(line.lstrip())
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if block is not None and indent > block:
+            continue
+        block = None
+        pos = indent
+        item = line[pos:].startswith("- ")
+        while stack and (indent < stack[-1][0] or (indent == stack[-1][0] and not item)):
+            stack.pop()
+        path = stack[-1][1] if stack else ()
+        if item:
+            pos += 2
+        key = _KEY.match(line, pos)
+        if key:
+            path = (*path, key["key"])
+            key_indent, pos = pos, key.end()
+        elif not item:
+            continue
+        value = line[pos:]
+        quote = None
+        for i, char in enumerate(value):
+            if quote:
+                if char == quote and (i == 0 or value[i - 1] != "\\"):
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == "#" and (i == 0 or value[i - 1].isspace()):
+                value = value[:i]
+                break
+        if key and not value.strip():
+            stack.append((key_indent, path))
+        elif key and re.fullmatch(r"[|>][+-]?\d*[+-]?", value.strip()):
+            block = key_indent
+            yield path, base + pos, value.strip()
+        else:
+            yield from values(path, value, base + pos)
+
+
+def normalize_runner_map(mapping):
+    result = {}
+    for old, new in mapping.items():
+        if not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", s) for s in (old, new)):
+            raise ValueError("Expected literal runner labels")
+        result[old.casefold()] = new
+    return result
+
+
+def rewrite_runners(text, runner_map):
+    mapping = normalize_runner_map(runner_map)
+    if not mapping:
+        return text, 0, 0
+    fields = list(_runner_fields(text))
+    edits, refs, unresolved = {}, {}, 0
+    for path, pos, value in fields:
+        if len(path) < 3 or path[0] != "jobs" or path[2] != "runs-on":
+            continue
+        if len(path) > 3:
+            unresolved += 1
+            continue
+        ref = _MATRIX_REF.fullmatch(value)
+        if ref:
+            key = path[1], ref[1]
+            refs[key] = refs.get(key, 0) + 1
+        elif value.casefold() in mapping:
+            if value != mapping[value.casefold()]:
+                edits[pos] = (len(value), mapping[value.casefold()])
+        elif not re.fullmatch(r"[\w.-]+", value):
+            unresolved += 1
+    found = set()
+    for path, pos, value in fields:
+        if (
+            len(path) not in (5, 6)
+            or path[0] != "jobs"
+            or path[2:4] != ("strategy", "matrix")
+            or (len(path) == 6 and path[4] not in ("include", "exclude"))
+        ):
+            continue
+        ref = (path[1], path[-1])
+        if ref in refs:
+            if len(path) == 5 or path[4] == "include":
+                found.add(ref)
+            if value.casefold() in mapping:
+                if value != mapping[value.casefold()]:
+                    edits[pos] = len(value), mapping[value.casefold()]
+            elif not re.fullmatch(r"[\w.-]+", value):
+                unresolved += 1
+    unresolved += sum(n for ref, n in refs.items() if ref not in found)
+    for pos, (length, label) in sorted(edits.items(), reverse=True):
+        text = text[:pos] + label + text[pos + length :]
+    return text, len(edits), unresolved
 
 
 def rewrite_trigger(text: str) -> str:
@@ -87,18 +232,37 @@ def _references(text):
                 yield _workflow_path(value[2:])
 
 
-def _candidate(scratch, workspace, task, workflow_text, run_id):
+def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runner_stats):
     source = workspace / ".git"
     if not source.is_dir() or source.is_symlink():
         raise ValueError("Expected a standalone workspace")
     workflow = _workflow_path(task.workflow_path)
-    rewritten = rewrite_trigger(workflow_text)
+
+    def pin(content):
+        content, n, unknown = rewrite_runners(content, runner_map)
+        runner_stats.update(replacements=n, unresolved=unknown)
+        return content
+
+    rewritten = pin(rewrite_trigger(workflow_text))
     _git(scratch, "init", "--template=", offline=True)
     private = scratch / ".git"
     # Borrow objects read-only. New objects, the index, refs and hooks all live in scratch.
     alternates = private / "objects/info/alternates"
     alternates.write_text(_quoted_git_path(source / "objects") + "\n", encoding="utf-8", newline="\n")
-    for p in (source / "shallow", source / "index", *source.glob("sharedindex.*")):
+    if (source / "shallow").exists():
+        # A pilot checkout may also have an unrelated shallow tip. Only the
+        # failed commit's history is relevant to pushing and deepening this branch.
+        tips = (source / "shallow").read_text(encoding="ascii").splitlines()
+        reachable = [
+            tip
+            for tip in tips
+            if not _git(
+                workspace, "merge-base", "--is-ancestor", tip, task.failed_sha, ok=(0, 1), offline=True
+            ).returncode
+        ]
+        if reachable:
+            (private / "shallow").write_text("\n".join(reachable) + "\n", encoding="ascii", newline="\n")
+    for p in (source / "index", *source.glob("sharedindex.*")):
         if p.is_file():
             shutil.copyfile(p, private / p.name)
     for key in ("core.filemode", "core.symlinks"):
@@ -141,6 +305,13 @@ def _candidate(scratch, workspace, task, workflow_text, run_id):
             raise ValueError(f"Missing reusable workflow at failed commit: {path}")
         mode, _, oid = entry.partition(b"\t")[0].decode().split()
         content = git("cat-file", "blob", oid, binary=True).stdout.decode("utf-8")
+        pinned = pin(content)
+        if pinned != content:
+            oid = (
+                git("hash-object", "-w", "--stdin", binary=True, input_data=pinned.encode())
+                .stdout.strip()
+                .decode()
+            )
         git("update-index", "--add", "--cacheinfo", mode, oid, path)
         todo.extend(_references(content))
     tree = git("write-tree").stdout.strip()
@@ -374,6 +545,7 @@ def run_outer_loop(
     early_failure=True,
     deepen_on_rejection=True,
     push_lock=None,
+    runner_map=None,
     clock=time.time,
     sleep=time.sleep,
 ):
@@ -401,11 +573,13 @@ def run_outer_loop(
     if api is None:
         api = GitHubAPI(token, clock=clock, sleep=sleep)
     workspace = Path(workspace).resolve()
+    mapping = normalize_runner_map(DEFAULT_RUNNER_MAP if runner_map is None else runner_map)
+    runner_stats = Counter()
     scratch = workspace.parent / f".noema-eval-{uuid4().hex}"
     scratch.mkdir()
     try:
         _git(scratch, "check-ref-format", "refs/heads/" + branch, offline=True)
-        sha = _candidate(scratch, workspace, task, workflow_text, run_id)
+        sha = _candidate(scratch, workspace, task, workflow_text, run_id, mapping, runner_stats)
         with push_lock if push_lock is not None else nullcontext():
             start = clock()
             reason = _push(scratch, eval_repo, sha, branch, token)
@@ -452,6 +626,34 @@ def run_outer_loop(
     urls = [r["html_url"] for r in workflows] + [
         safe(_run_url(eval_repo, c.get("details_url"))) for c in checks
     ]
+    jobs = None
+    job_errors = 0
+    if runs:
+        try:
+            jobs = []
+            job_deadline = clock() + 60
+            for run in runs:
+                run_number = int(run["id"])
+                for j in _pages(
+                    api, f"/repos/{eval_repo}/actions/runs/{run_number}/jobs", "jobs", job_deadline
+                ):
+                    step = min(
+                        (s for s in j.get("steps", []) if s.get("conclusion") in {"failure", "timed_out"}),
+                        key=lambda s: s.get("number", math.inf),
+                        default={},
+                    )
+                    jobs.append(
+                        dict(
+                            name=safe(j["name"]),
+                            status=safe(j["status"]),
+                            conclusion=safe(j.get("conclusion")),
+                            failed_step=safe(step.get("name")),
+                            failed_step_number=step.get("number"),
+                            labels=[safe(label) for label in j.get("labels", [])],
+                        )
+                    )
+        except Exception:
+            jobs, job_errors = None, 1
     return dict(
         task_id=task.id,
         eval_repo=eval_repo,
@@ -462,6 +664,12 @@ def run_outer_loop(
         conclusions=dict(Counter(c["conclusion"] or "pending" for c in public)),
         checks=public,
         workflow_runs=workflows,
+        jobs=jobs,
+        job_errors=job_errors,
+        runner_map=mapping,
+        runner_replacements=runner_stats["replacements"],
+        runner_unresolved=runner_stats["unresolved"],
+        runner_labels=sorted({label for j in jobs or [] for label in j["labels"]}),
         push_started=_stamp(start),
         first_check=first,
         ended=_stamp(end),

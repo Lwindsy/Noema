@@ -18,7 +18,13 @@ import time
 from uuid import uuid4
 
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, component, repository, role_token
-from .outer_loop import rewrite_trigger, run_outer_loop
+from .outer_loop import (
+    DEFAULT_RUNNER_MAP,
+    _history_url,
+    normalize_runner_map,
+    rewrite_trigger,
+    run_outer_loop,
+)
 from .redact import redact_text
 from .task import read_tasks
 from .workspace import (
@@ -43,10 +49,11 @@ VERDICTS = (
     *OUTER_VERDICTS,
     "apply_failed",
     "checkout_failed",
+    "reference_unavailable",
     "error",
 )
-ENVIRONMENT_ERRORS = {"checkout_failed", "push_rejected", "api_error", "error"}
-PREFLIGHT_STATUSES = ("ok", "apply_failed", "checkout_failed", "error")
+ENVIRONMENT_ERRORS = {"checkout_failed", "push_rejected", "api_error", "reference_unavailable", "error"}
+PREFLIGHT_STATUSES = ("ok", "apply_failed", "checkout_failed", "reference_unavailable", "error")
 _OUTER_FIELDS = (
     "verdict",
     "reason",
@@ -62,6 +69,12 @@ _OUTER_FIELDS = (
     "deepened",
     "deepen_seconds",
     "actions_url",
+    "runner_map",
+    "runner_replacements",
+    "runner_unresolved",
+    "runner_labels",
+    "conclusions",
+    "job_errors",
 )
 
 
@@ -223,7 +236,13 @@ def _checkout_error(exc):
     return result
 
 
-def _prepare(task, root, owned, row, checkout_timeout):
+def _references(reference):
+    if reference not in ("patch", "commit", "both"):
+        raise ValueError("Invalid reference selection")
+    return ("patch", "commit") if reference == "both" else (reference,)
+
+
+def _prepare(task, root, owned, row, checkout_timeout, reference):
     failure = None
     start = time.monotonic()
     try:
@@ -232,23 +251,121 @@ def _prepare(task, root, owned, row, checkout_timeout):
         failure = _checkout_error(exc)
     if "checkout_seconds" in row:
         row["checkout_seconds"] = time.monotonic() - start
-    try:
-        patch = _reference(task, root, owned, row)
-    except Exception:
-        if failure is None:
-            raise
-        patch = None
-    return patch, failure
+    patch = patch_error = None
+    if "patch" in _references(reference):
+        try:
+            patch = _reference(task, root, owned, row)
+        except Exception as exc:
+            patch_error = dict(
+                verdict="error", error_type=type(exc).__name__, message="Reference patch unavailable"
+            )
+    return patch, patch_error, failure
 
 
-def _evaluate(task, target, work, root, attempt, baseline, lock, token, org, patch, polling):
+def _fetch_fix(task, work, row, timeout):
+    if task.split != "dev":
+        raise ValueError("Reference commits require a development task")
+    fix = task.reference_fix_sha
+    row.update(commit_available=False, commit_file_count=None, commit_touches_workflows=None)
     try:
-        failure = _apply_reference(patch, work)
-    except Exception as exc:
-        return _error(exc, patch)
-    if failure is not None:
-        return dict(verdict="apply_failed", message=failure)
+        fetch = _git(
+            work,
+            "fetch",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--",
+            _history_url(task),
+            fix,
+            timeout=timeout,
+            ok=None,
+        )
+        if fetch.returncode:
+            return dict(verdict="reference_unavailable", message="Reference commit fetch failed")
+    except (OSError, RuntimeError) as exc:
+        return dict(
+            verdict="reference_unavailable",
+            error_type=type(exc).__name__,
+            message="Reference commit fetch failed",
+        )
+    row["commit_available"] = True
+    paths = _git(
+        work,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        task.failed_sha,
+        fix,
+        "--",
+        offline=True,
+        binary=True,
+    ).stdout.split(b"\0")[:-1]
+    row.update(
+        commit_file_count=len(paths),
+        commit_touches_workflows=any(p.startswith(b".github/workflows/") for p in paths),
+    )
+    return None
+
+
+def _restore(work, sha):
+    _git(work, "restore", "--source=" + sha, "--staged", "--worktree", "--", ".", offline=True)
+
+
+def _compare_patch(task, work, patch):
+    # Construct only a private index tree; the checked-out files and HEAD stay at failure.
+    env = {"GIT_INDEX_FILE": str(work.parent / "comparison.index")}
+
+    def git(*args, **kw):
+        return _git(work, *args, extra_env=env, offline=True, **kw)
+
+    git("read-tree", task.failed_sha)
+    git("apply", "--cached", "--whitespace=nowarn", "-", input_data=patch.encode(), binary=True)
+    tree = git("write-tree").stdout.strip()
+    paths = git(
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        tree,
+        task.reference_fix_sha,
+        "--",
+        ".",
+        ":(exclude).github/workflows/**",
+        binary=True,
+    ).stdout
+    return paths.count(b"\0")
+
+
+def _evaluate(
+    task,
+    target,
+    work,
+    root,
+    attempt,
+    baseline,
+    lock,
+    token,
+    org,
+    patch,
+    polling,
+    reference,
+    patch_error,
+    row,
+    checkout_timeout,
+):
     workflow = _artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+
+    sensitive = {
+        line[1:].strip()
+        for line in (patch or "").splitlines()
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---")) and line[1:].strip()
+    }
 
     def arm(label):
         try:
@@ -265,27 +382,56 @@ def _evaluate(task, target, work, root, attempt, baseline, lock, token, org, pat
             )
             if outer["verdict"] not in OUTER_VERDICTS:
                 raise ValueError("Unexpected outer-loop verdict")
-            return {k: outer[k] for k in _OUTER_FIELDS if k in outer}
+            result = {k: outer[k] for k in _OUTER_FIELDS if k in outer}
+            for key, fields in (
+                ("checks", ("name", "status", "conclusion")),
+                ("workflow_runs", ("id", "status", "conclusion", "html_url")),
+                ("jobs", ("name", "status", "conclusion", "failed_step", "failed_step_number", "labels")),
+            ):
+                items = outer.get(key)
+                result[key] = None if items is None else [{f: item.get(f) for f in fields} for item in items]
+                if sensitive:
+                    for item in result[key] or []:
+                        for f in ("name", "failed_step"):
+                            value = item.get(f)
+                            if value and any(s == value or (len(s) >= 8 and s in value) for s in sensitive):
+                                item[f] = "[REDACTED]"
+            return result
         except Exception as exc:
-            return _error(exc, patch)
+            return _error(exc, patch or "")
 
-    result = arm("repair")
-    if baseline:
+    arms = {}
+    applied = False
+    if "patch" in _references(reference):
         try:
-            # Applying with --index also tracks new files, so restore removes them for the baseline.
-            _git(
-                work,
-                "restore",
-                "--source=" + task.failed_sha,
-                "--staged",
-                "--worktree",
-                "--",
-                ".",
-                offline=True,
+            failure = None if patch_error else _apply_reference(patch, work)
+            applied = not patch_error and not failure
+            arms["patch"] = patch_error or (
+                dict(verdict="apply_failed", message=failure) if failure else arm("repair")
             )
-            result["baseline"] = arm("baseline")
         except Exception as exc:
-            result["baseline"] = _error(exc, patch)
+            arms["patch"] = _error(exc, patch or "")
+        arms["patch"]["patch_applied"] = applied
+    if "commit" in _references(reference):
+        try:
+            failure = _fetch_fix(task, work, row, checkout_timeout)
+            if not failure:
+                _restore(work, task.reference_fix_sha)
+            arms["commit"] = failure or arm("commit")
+        except Exception as exc:
+            arms["commit"] = dict(
+                verdict="error", error_type=type(exc).__name__, message="Cannot materialize reference commit"
+            )
+    main = arms.get("commit", arms.get("patch"))
+    if baseline and (reference != "patch" or applied):
+        try:
+            _restore(work, task.failed_sha)
+            arms["baseline"] = arm("baseline")
+        except Exception as exc:
+            arms["baseline"] = _error(exc, patch or "")
+    result = dict(main, arms=arms)
+    if "baseline" in arms:
+        result["baseline"] = arms["baseline"]
     return result
 
 
@@ -369,7 +515,19 @@ def _work_root(root, workspace_root):
 
 
 def _dispatch(
-    pending, prior, size, workspace_root, path, workers, operation, *, field, token=None, baseline=False
+    pending,
+    prior,
+    size,
+    workspace_root,
+    path,
+    workers,
+    operation,
+    *,
+    field,
+    token=None,
+    baseline=False,
+    reference="both",
+    runner_map=None,
 ):
     """Write each completed row durably before removing its private workspace."""
     counts = Counter(row[field] for row in prior.values())
@@ -386,12 +544,24 @@ def _dispatch(
         owned = workspace_root / attempt
         created = False
         row = dict(
-            task_id=task.id, repo=task.repo, reference_file_count=None, reference_touches_workflows=None
+            task_id=task.id,
+            repo=task.repo,
+            reference=reference,
+            reference_file_count=None,
+            reference_touches_workflows=None,
         )
         if field == "status":
-            row.update(checkout_seconds=None, workflow_rewritable=None)
+            row.update(
+                checkout_seconds=None,
+                workflow_rewritable=None,
+                commit_available=None,
+                commit_file_count=None,
+                commit_touches_workflows=None,
+                outside_workflows_equal=None,
+                outside_workflows_file_count=None,
+            )
         else:
-            row.update(attempt=attempt, sample_size=size, with_baseline=baseline)
+            row.update(attempt=attempt, sample_size=size, with_baseline=baseline, runner_map=runner_map)
         try:
             try:
                 owned.mkdir()
@@ -405,8 +575,20 @@ def _dispatch(
                         verdict="error", error_type=type(exc).__name__, message="Preflight inspection failed"
                     )
                 )
+            if field == "verdict" and "arms" not in result:
+                result["arms"] = {name: dict(result) for name in _references(reference)}
             row[field] = result.pop("verdict")
             row.update(result)
+            if "patch" in _references(reference):
+                row["patch_file_count"] = row["reference_file_count"]
+                row["patch_touches_workflows"] = row["reference_touches_workflows"]
+            if "commit" in _references(reference):
+                row["reference_file_count"] = row.get("commit_file_count")
+                row["reference_touches_workflows"] = row.get("commit_touches_workflows")
+            if field == "verdict":
+                row["runner_labels"] = sorted(
+                    {label for arm in row["arms"].values() for label in arm.get("runner_labels", [])}
+                )
             row = _safe(row, token)
             line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
             with write_lock:
@@ -437,9 +619,19 @@ def _dispatch(
     return counts, touched
 
 
-def preflight(task_ids, import_dir, workspace_root, out, *, workers=4, checkout_timeout=CHECKOUT_TIMEOUT):
+def preflight(
+    task_ids,
+    import_dir,
+    workspace_root,
+    out,
+    *,
+    workers=4,
+    checkout_timeout=CHECKOUT_TIMEOUT,
+    reference="both",
+):
     """Check development references without applying them, loading credentials or publishing commits."""
     root, path = Path(import_dir).resolve(), Path(out)
+    modes = _references(reference)
     selected = _select_batch(task_ids, root, workers, checkout_timeout)
     workspace_root = _work_root(root, workspace_root)
 
@@ -456,7 +648,7 @@ def preflight(task_ids, import_dir, workspace_root, out, *, workers=4, checkout_
                 error_type=type(exc).__name__,
                 message="Workflow snapshot cannot be rewritten",
             )
-        patch, failure = _prepare(task, root, owned, row, checkout_timeout)
+        patch, patch_error, failure = _prepare(task, root, owned, row, checkout_timeout, reference)
         work = owned / "checkout"
         if failure is not None:
             failure["message"] = "Could not check out the failed commit"
@@ -465,18 +657,37 @@ def preflight(task_ids, import_dir, workspace_root, out, *, workers=4, checkout_
                     dict(kind=r["kind"], example_count=len(r["paths"])) for r in failure["reasons"]
                 ]
             return failure
-        failure = _apply_reference(patch, work, check_only=True)
-        if failure is not None:
-            return dict(verdict="apply_failed", message=failure)
-        return workflow_error or dict(verdict="ok")
+        arms = {}
+        if "patch" in modes:
+            msg = None if patch_error else _apply_reference(patch, work, check_only=True)
+            arms["patch"] = patch_error or (
+                dict(verdict="apply_failed", message=msg) if msg else dict(verdict="ok")
+            )
+        if "commit" in modes:
+            arms["commit"] = _fetch_fix(task, work, row, checkout_timeout) or dict(verdict="ok")
+        if reference == "both" and all(arm["verdict"] == "ok" for arm in arms.values()):
+            n = _compare_patch(task, work, patch)
+            row.update(outside_workflows_equal=n == 0, outside_workflows_file_count=n)
+        main = arms.get("commit", arms.get("patch"))
+        return dict((workflow_error if main["verdict"] == "ok" and workflow_error else main), arms=arms)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with _batch_lock(path.with_name(path.name + ".lock")):
         recorded = _latest(path, recover=True, field="status")
         prior = {t.id: recorded[t.id] for t in selected if t.id in recorded}
-        pending = [t for t in selected if t.id not in prior]
+        pending = [
+            t for t in selected if t.id not in prior or prior[t.id].get("reference", "patch") != reference
+        ]
         counts, touched = _dispatch(
-            pending, prior, len(selected), workspace_root, path, workers, inspect, field="status"
+            pending,
+            prior,
+            len(selected),
+            workspace_root,
+            path,
+            workers,
+            inspect,
+            field="status",
+            reference=reference,
         )
         print(
             "Preflight "
@@ -502,15 +713,21 @@ def run_pilot(
     interval=30,
     timeout=3600,
     first_wait=300,
+    early_failure=False,
+    reference="both",
+    runner_map=None,
 ):
     """Append one durable row per attempt. A retry filter selects only matching latest results."""
     root = Path(import_dir).resolve()
     selected = _select_batch(task_ids, root, workers, checkout_timeout)
+    _references(reference)
     polling = dict(interval=interval, timeout=timeout, first_wait=first_wait)
     if not all(map(math.isfinite, polling.values())) or interval <= 0 or timeout <= 0 or first_wait < 0:
         raise ValueError("Invalid outer-loop polling limits")
     if set(retry) - set(VERDICTS):
         raise ValueError("Invalid retry filter")
+    mapping_rules = normalize_runner_map(DEFAULT_RUNNER_MAP if runner_map is None else runner_map)
+    polling.update(early_failure=early_failure, runner_map=mapping_rules)
     if component(org).casefold() != plan["org"].casefold():
         raise ValueError("Fork plan organisation mismatch")
     targets = {}
@@ -538,7 +755,11 @@ def run_pilot(
         pending = [
             t
             for t in selected
-            if (prior.get(t.id, {}).get("verdict") in retry if retry else t.id not in prior)
+            if (
+                prior.get(t.id, {}).get("verdict") in retry
+                if retry
+                else t.id not in prior or prior[t.id].get("reference", "patch") != reference
+            )
         ]
         if not pending:
             return path
@@ -553,9 +774,10 @@ def run_pilot(
                 or mapping[0].casefold() != task.repo.casefold()
                 or mapping[2] not in ("ready", "missing")
             ):
-                _reference(task, root, owned, row)
+                if reference != "commit":
+                    _reference(task, root, owned, row)
                 raise ValueError("No usable fork mapping for this task")
-            patch, failure = _prepare(task, root, owned, row, checkout_timeout)
+            patch, patch_error, failure = _prepare(task, root, owned, row, checkout_timeout, reference)
             if failure is not None:
                 return failure
             target = mapping[1]
@@ -571,6 +793,10 @@ def run_pilot(
                 org,
                 patch,
                 polling,
+                reference,
+                patch_error,
+                row,
+                checkout_timeout,
             )
 
         _dispatch(
@@ -584,6 +810,8 @@ def run_pilot(
             field="verdict",
             token=token,
             baseline=with_baseline,
+            reference=reference,
+            runner_map=mapping_rules,
         )
     return path
 
@@ -620,8 +848,59 @@ def _report_url(value):
     return match[1] if match else None
 
 
-def summarize(path):
+def _job_comparison(originals, arm, mapping):
+    states = {}
+    jobs = arm.get("jobs") if arm else None
+    named_jobs = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
+    unmatched = "unknown" if jobs is None or len(named_jobs) != len(jobs) else "missing"
+    for original in originals:
+        name = original["job_name"]
+        expected = name
+        if mapping:
+            pattern = "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
+            expected = re.sub(
+                r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])",
+                lambda m: mapping[m[0].casefold()],
+                name,
+                flags=re.I,
+            )
+        matches = [j for j in named_jobs if j["name"] == expected]
+        if not matches and expected != name:
+            matches = [j for j in named_jobs if j["name"] == name]
+        if not matches:
+            states[name] = unmatched
+            continue
+        outcomes = set()
+        for job in matches:
+            conclusion = job.get("conclusion")
+            if job.get("status") != "completed":
+                outcomes.add("unknown")
+            elif conclusion == "success":
+                outcomes.add("passes")
+            elif conclusion in {"failure", "timed_out"}:
+                step = job.get("failed_step")
+                outcomes.add(
+                    ("reproduced" if step in original["steps"] else "fails_elsewhere")
+                    if step and step != "[REDACTED]" and original["steps"]
+                    else "unknown"
+                )
+            else:
+                outcomes.add("unknown")
+        states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"
+    return states
+
+
+def _all_jobs(states, expected):
+    if not states:
+        return None
+    if any(v not in (expected, "unknown") for v in states.values()):
+        return False
+    return None if "unknown" in states.values() else True
+
+
+def summarize(path, tasks=None):
     rows = _latest(path)
+    original = _dev_index(read_tasks(tasks)) if tasks is not None else {}
     companion = path.with_suffix(".sample.json")
     cohort = (
         json.loads(companion.read_text(encoding="utf-8"))
@@ -629,12 +908,18 @@ def summarize(path):
         else {k: r["repo"] for k, r in rows.items()}
     )
     n = max([len(cohort), *(r.get("sample_size", 0) for r in rows.values())])
+    if tasks is not None and cohort.keys() - original.keys():
+        raise ValueError("Sample contains a task outside the development manifest")
     if rows.keys() - cohort.keys():
         raise ValueError("Result file contains tasks outside the recorded sample")
     counts = {key: 0 for key in VERDICTS}
     by_workflow = {group: dict.fromkeys(VERDICTS, 0) for group in ("yes", "no", "unknown")}
     times, first, details, pairs = [], [], [], Counter()
     deepened = 0
+    reproduction, runner_counts, cross = Counter(), Counter(), Counter()
+    step_counts = defaultdict(Counter)
+    effectiveness = defaultdict(Counter)
+    maps = []
     for key, repo in cohort.items():
         row = rows.get(key, {})
         verdict = row.get("verdict")
@@ -643,10 +928,61 @@ def summarize(path):
             touches = row.get("reference_touches_workflows")
             group = "yes" if touches is True else "no" if touches is False else "unknown"
             by_workflow[group][verdict] += 1
+        arms = row.get("arms")
+        if arms is None:
+            arms = {"patch": row} if verdict else {}
+            if row.get("baseline"):
+                arms["baseline"] = row["baseline"]
+        mapping = normalize_runner_map(row.get("runner_map", {}))
+        if "runner_map" in row and mapping not in maps:
+            maps.append(mapping)
+        failed_jobs = original[key].failed_jobs if key in original else []
+        statuses = _job_comparison(failed_jobs, arms.get("baseline"), mapping)
+        base_reproduced = _all_jobs(statuses, "reproduced")
+        labels = set(row.get("runner_labels", []))
+        arm_details = {}
+        if row.get("with_baseline") or "baseline" in arms:
+            reproduction.update(statuses.values())
+        for label, arm in arms.items():
+            labels.update(arm.get("runner_labels", []))
+            for job in arm.get("jobs") or []:
+                labels.update(job.get("labels", []))
+                if job.get("failed_step"):
+                    step_counts[label][job["failed_step"]] += 1
+            states = _job_comparison(failed_jobs, arm, mapping)
+            repaired = _all_jobs(states, "passes")
+            passed = arm["verdict"] == "passed"
+            arm_details[label] = dict(
+                verdict=arm["verdict"],
+                target_jobs_fixed=repaired,
+                strict_pass=passed,
+                jobs=states,
+                actions_url=_report_url(arm.get("actions_url")),
+            )
+            if label != "baseline":
+                strict = base_reproduced and passed
+                loose = base_reproduced and repaired
+                arm_details[label].update(strict_effective=strict, loose_effective=loose)
+                groups = [label]
+                if label == ("commit" if "commit" in arms else "patch"):
+                    groups.append("primary")
+                if label == "patch":
+                    effectiveness.setdefault("patch_applied", Counter())
+                    if arm.get("patch_applied", arm["verdict"] in OUTER_VERDICTS):
+                        groups.append("patch_applied")
+                for group in groups:
+                    counter = effectiveness[group]
+                    counter["total"] += 1
+                    counter["strict"] += int(strict is True)
+                    counter["loose"] += int(loose is True)
+                    counter["unknown_baseline"] += int(base_reproduced is None)
+        runner_counts.update(labels)
+        if "patch" in arms and "commit" in arms:
+            cross[arms["patch"]["verdict"], arms["commit"]["verdict"]] += 1
         if any(
             arm.get("deepened")
             and arm.get("verdict") in ("passed", "failed", "no_signal", "timeout", "api_error")
-            for arm in (row, row.get("baseline", {}))
+            for arm in arms.values()
         ):
             deepened += 1
         if verdict in ("passed", "failed"):
@@ -656,7 +992,7 @@ def summarize(path):
                 first.append(
                     (_timestamp(row["first_check"]) - _timestamp(row["push_started"])).total_seconds()
                 )
-        baseline = row.get("baseline", {}).get("verdict")
+        baseline = arms.get("baseline", {}).get("verdict")
         if row.get("with_baseline") or baseline:
             pairs[baseline or "not_run", verdict] += 1
         details.append(
@@ -665,6 +1001,10 @@ def summarize(path):
                 repo=repo,
                 verdict=verdict,
                 baseline=baseline,
+                baseline_jobs=statuses,
+                baseline_reproduced=base_reproduced,
+                arms=arm_details,
+                runner_labels=sorted(labels),
                 reference_file_count=row.get("reference_file_count"),
                 reference_touches_workflows=row.get("reference_touches_workflows"),
                 elapsed_seconds=row.get("elapsed_seconds"),
@@ -678,6 +1018,19 @@ def summarize(path):
         pending=n - len(rows),
         verdicts=counts,
         verdicts_by_workflow=by_workflow,
+        runner_maps=maps,
+        runner_label_tasks=dict(runner_counts),
+        baseline_job_counts=dict(reproduction),
+        effective_rates={
+            k: dict(
+                strict=_proportion(v["strict"], n if k == "primary" else v["total"]),
+                loose=_proportion(v["loose"], n if k == "primary" else v["total"]),
+                unknown_baseline=v["unknown_baseline"],
+            )
+            for k, v in effectiveness.items()
+        },
+        top_failed_steps={k: v.most_common(15) for k, v in step_counts.items()},
+        patch_commit_pairs=[dict(patch=p, commit=c, count=num) for (p, c), num in sorted(cross.items())],
         deepened=deepened,
         overall=_proportion(counts["passed"], n),
         adjusted=_proportion(counts["passed"], n - sum(counts[v] for v in ENVIRONMENT_ERRORS)),
@@ -693,14 +1046,21 @@ def summarize(path):
     )
 
 
-def write_report(path, out):
-    summary = summarize(path)
+def write_report(path, out, tasks=None):
+    summary = summarize(path, tasks)
     out.mkdir(parents=True, exist_ok=True)
     (out / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
     lines = [
         "# Reference repair pilot",
+        "",
+        "Offline runner pinning defaults to ubuntu-latest → ubuntu-24.04. "
+        + (
+            "This sample recorded " + json.dumps(summary["runner_maps"], ensure_ascii=False) + "."
+            if summary["runner_maps"]
+            else "These results contain no recorded mapping."
+        ),
         "",
         f"Recorded {summary['recorded']} of {summary['sample_size']} sampled tasks.",
         "",
@@ -738,7 +1098,7 @@ def write_report(path, out):
     lines.extend(
         [
             "",
-            "The adjusted population excludes checkout_failed, push_rejected, api_error and error.",
+            "The adjusted population excludes checkout_failed, push_rejected, api_error, reference_unavailable and error.",
             "",
             "| Timing (passed / failed repairs) | Seconds |",
             "|---|---:|",
@@ -756,12 +1116,65 @@ def write_report(path, out):
         lines.extend(["", "| Baseline | Repair | Tasks |", "|---|---|---:|"])
         lines.extend(f"| {p['baseline']} | {p['repair']} | {p['count']} |" for p in summary["baseline_pairs"])
         lines.extend(["", f"The baseline failed and the repair passed for {summary['effective']} tasks."])
+    lines.extend(["", "| Runner label | Tasks |", "|---|---:|"])
+    lines.extend(f"| {k} | {v} |" for k, v in sorted(summary["runner_label_tasks"].items()))
+    lines.extend(["", "| Original baseline job classification | Jobs |", "|---|---:|"])
+    lines.extend(
+        f"| {k} | {summary['baseline_job_counts'].get(k, 0)} |"
+        for k in ("reproduced", "fails_elsewhere", "passes", "missing", "unknown")
+    )
+    lines.extend(
+        [
+            "",
+            "Both effective criteria require every original failure to reproduce on the baseline. "
+            "Strict also requires the whole repair workflow to pass. Loose requires all target jobs to pass.",
+            "",
+            "The primary rate uses the whole sample. The patch_applied comparison includes only "
+            "tasks where the original patch applied.",
+            "",
+            "| Reference | Effective criterion | Tasks / total | Rate | 95% Wilson interval |",
+            "|---|---|---:|---:|---|",
+        ]
+    )
+    for label, metrics in summary["effective_rates"].items():
+        for criterion in ("strict", "loose"):
+            p = metrics[criterion]
+            ci = " – ".join(f"{v:.2%}" for v in p["wilson95"]) if p["wilson95"] else "—"
+            rate = f"{p['rate']:.2%}" if p["rate"] is not None else "—"
+            lines.append(f"| {label} | {criterion} | {p['passed']} / {p['total']} | {rate} | {ci} |")
+    lines.extend(["", "| Arm | First failed step | Jobs |", "|---|---|---:|"])
+    for label, freqs in summary["top_failed_steps"].items():
+        for step, num in freqs:
+            clean = step.replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {label} | {clean} | {num} |")
+    if summary["patch_commit_pairs"]:
+        lines.extend(["", "| Patch | Commit | Tasks |", "|---|---|---:|"])
+        lines.extend(
+            f"| {v['patch']} | {v['commit']} | {v['count']} |" for v in summary["patch_commit_pairs"]
+        )
     lines.extend(["", "| Task | Repository | Verdict | Seconds | Actions |", "|---|---|---|---:|---|"])
     for r in summary["tasks"]:
         lines.append(
             f"| {r['task_id']} | {r['repo']} | {r['verdict'] or 'pending'} | "
             f"{r['elapsed_seconds'] if r['elapsed_seconds'] is not None else '—'} | {r['actions_url'] or '—'} |"
         )
+    lines.extend(
+        [
+            "",
+            "| Task | Arm | Baseline reproduced | Target jobs fixed | Strict pass |",
+            "|---|---|---|---|---|",
+        ]
+    )
+
+    def flag(value):
+        return "unknown" if value is None else "yes" if value else "no"
+
+    for r in summary["tasks"]:
+        for label, arm in r["arms"].items():
+            lines.append(
+                f"| {r['task_id']} | {label} | {flag(r['baseline_reproduced'])} | "
+                f"{flag(arm['target_jobs_fixed'])} | {flag(arm['strict_pass'])} |"
+            )
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return summary
 
@@ -778,6 +1191,7 @@ def register_cli(commands):
     pre = actions.add_parser("preflight", help="Check reference applicability without pushing")
     run = actions.add_parser("run")
     for cmd in (pre, run):
+        cmd.add_argument("--reference", choices=("both", "commit", "patch"), default="both")
         cmd.add_argument("--task-file", "--sample", type=Path, required=True)
         cmd.add_argument("--import-dir", type=Path, required=True)
         cmd.add_argument(
@@ -789,6 +1203,10 @@ def register_cli(commands):
     run.add_argument("--plan", type=Path, required=True)
     run.add_argument("--results-dir", type=Path, required=True)
     run.add_argument("--with-baseline", action="store_true")
+    run.add_argument("--early-failure", action="store_true")
+    runner = run.add_mutually_exclusive_group()
+    runner.add_argument("--runner-map", action="append", metavar="OLD=NEW")
+    runner.add_argument("--no-runner-map", action="store_true")
     run.add_argument("--retry", choices=VERDICTS, action="append", default=[])
     run.add_argument("--poll-interval", type=float, default=30, help="Seconds between Actions polls")
     run.add_argument("--poll-timeout", type=float, default=3600, help="Total Actions wait in seconds")
@@ -797,6 +1215,7 @@ def register_cli(commands):
     run.add_argument("--org", default=DEFAULT_ORG)
     report = actions.add_parser("report")
     report.add_argument("--results", type=Path, required=True)
+    report.add_argument("--tasks", type=Path, help="Development manifest with original failed jobs")
     report.add_argument("--out", type=Path, required=True)
 
 
@@ -806,7 +1225,7 @@ def run_cli(args):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text("".join(key + "\n" for key in ids), encoding="utf-8", newline="\n")
     elif args.action == "report":
-        write_report(args.results, args.out)
+        write_report(args.results, args.out, args.tasks)
     else:
         keys = [s.strip() for s in args.task_file.read_text(encoding="utf-8-sig").splitlines() if s.strip()]
         if args.action == "preflight":
@@ -817,8 +1236,17 @@ def run_cli(args):
                 args.out,
                 workers=args.workers,
                 checkout_timeout=args.checkout_timeout,
+                reference=args.reference,
             )
             return 0
+        runner_map = {} if args.no_runner_map else None
+        if args.runner_map:
+            runner_map = {}
+            for item in args.runner_map:
+                old, sep, new = item.partition("=")
+                if not sep or not old or not new:
+                    raise ValueError("Expected --runner-map OLD=NEW")
+                runner_map[old] = new
         run_pilot(
             keys,
             args.import_dir,
@@ -834,5 +1262,8 @@ def run_cli(args):
             interval=args.poll_interval,
             timeout=args.poll_timeout,
             first_wait=args.first_wait,
+            early_failure=args.early_failure,
+            reference=args.reference,
+            runner_map=runner_map,
         )
     return 0

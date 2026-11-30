@@ -95,7 +95,7 @@ def repos(tmp_path, monkeypatch):
         "ci.yml": "on: pull_request\n",
         "extra.yml": "on: push\n",
         "shared.yml": "on: workflow_call\njobs:\n  sub:\n    uses: './.github/workflows/sub.yml'\n",
-        "sub.yml": "on: workflow_call\n",
+        "sub.yml": "on: workflow_call\njobs:\n  nested:\n    runs-on: Ubuntu-latest\n",
     }.items():
         (wf / name).write_bytes(body.encode())
     for name in ("edit", "remove", ".gitignore"):
@@ -165,11 +165,15 @@ class Clock:
         self.now += delay
 
 
-def run(repos, exchange, run_id="one", token="synthetic-evaluator-value", workflows=None, **kwargs):
+def run(
+    repos, exchange, run_id="one", token="synthetic-evaluator-value", workflows=None, jobs=None, **kwargs
+):
     t, work, _, workflow = repos
     clock = Clock()
 
     def dispatch(method, path, *args):
+        if "/jobs?" in path:
+            return jobs(method, path, *args) if jobs else (200, {}, {"jobs": []})
         if "/actions/runs?" in path:
             if workflows is not None:
                 return workflows(method, path, *args)
@@ -255,12 +259,119 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
     assert (
         git(remote, "show", f"{sha}:{t.workflow_path}", raw=True) == outer.rewrite_trigger(workflow).encode()
     )
+    assert "runs-on: ubuntu-24.04" in git(remote, "show", f"{sha}:.github/workflows/sub.yml")
+    assert result["runner_replacements"] == 1 and result["runner_map"] == outer.DEFAULT_RUNNER_MAP
     assert encoded in pushes[0]["GIT_CONFIG_VALUE_0"]
     public = json.dumps(result) + capsys.readouterr().out
     assert token not in public and encoded not in public
     assert before == snapshot(work)
     verify_workspace(work, t)
     assert not list(work.parent.glob(".noema-eval-*"))
+
+
+def test_job_pages_and_redacted_metadata(repos):
+    seen = []
+    token = "synthetic-evaluator-value"
+
+    def jobs(method, path, *args):
+        assert method == "GET" and "/actions/runs/17/jobs?" in path
+        seen.append(path)
+        if path.endswith("page=1"):
+            batch = [check(name="early")] * 100
+        else:
+            batch = [
+                check(
+                    name=token,
+                    conclusion="failure",
+                    labels=["ubuntu-24.04"],
+                    steps=[
+                        dict(number=1, name="interrupted", conclusion="cancelled"),
+                        dict(number=4, name="later", conclusion="failure"),
+                        dict(number=2, name=token, conclusion="failure"),
+                    ],
+                    log="private output",
+                )
+            ]
+        return 200, {}, dict(jobs=batch, total_count=101)
+
+    result = run(repos, lambda *a: (200, {}, dict(check_runs=[check()])), jobs=jobs)
+    assert len(seen) == 2 and len(result["jobs"]) == 101 and result["job_errors"] == 0
+    assert result["jobs"][-1] == dict(
+        name="[REDACTED]",
+        status="completed",
+        conclusion="failure",
+        labels=["ubuntu-24.04"],
+        failed_step="[REDACTED]",
+        failed_step_number=2,
+    )
+    assert result["runner_labels"] == ["ubuntu-24.04"] and result["jobs"][0]["failed_step"] is None
+
+
+def test_jobs_error_preserves_verdict(repos):
+    result = run(repos, lambda *a: (200, {}, dict(check_runs=[check()])), jobs=lambda *a: (403, {}, {}))
+    assert result["verdict"] == "passed" and result["jobs"] is None and result["job_errors"] == 1
+
+
+@pytest.mark.parametrize(
+    "exclude",
+    [
+        "exclude:\n          - os: PLATFORM\n            py: '3.8'",
+        "exclude: [{os: PLATFORM, py: '3.8'}]",
+    ],
+)
+def test_exclude_matches_the_pinned_matrix_axis(exclude):
+    template = (
+        "jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n"
+        "        os: [PLATFORM, windows-latest]\n        py: ['3.8', '3.12']\n        " + exclude + "\n"
+    )
+    workflow = template.replace("PLATFORM", "ubuntu-latest")
+    assert outer.rewrite_runners(workflow, outer.DEFAULT_RUNNER_MAP) == (
+        template.replace("PLATFORM", "ubuntu-24.04"),
+        2,
+        0,
+    )
+
+
+def test_runner_replacements_preserve_every_other_byte():
+    template = """name: ubuntu-latest
+jobs:
+  direct:
+    runs-on: 'PIN' # ubuntu-latest
+    name: ubuntu-latest
+    if: runner.os == 'ubuntu-latest'
+    steps:
+      - run: |
+          runs-on: ubuntu-latest
+  list:
+    runs-on:
+      - PIN
+      - windows-latest
+  inline:
+    runs-on: [self-hosted, "PIN", ubuntu-22.04, macos-latest]
+  matrix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [PIN, windows-latest]
+        unrelated: [ubuntu-latest]
+        include:
+          - language: ubuntu-latest
+            os: PIN
+          - {os: PIN, note: ubuntu-latest}
+  another:
+    strategy:
+      matrix: {os: [ubuntu-latest]}
+    runs-on: ${{ inputs.machine }}
+  fallback:
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+""".replace("\n", "\r\n")
+    text = template.replace("PIN", "Ubuntu-Latest")
+    assert outer.rewrite_runners(text, outer.DEFAULT_RUNNER_MAP) == (
+        template.replace("PIN", "ubuntu-24.04"),
+        6,
+        2,
+    )
+    assert outer.rewrite_runners(text, {}) == (text, 0, 0)
 
 
 def test_references_skip_script_content_and_support_quoted_paths():
@@ -389,7 +500,7 @@ def test_late_first_signal_and_wait_for_other_jobs(repos):
     def exchange(*args):
         return 200, {}, dict(check_runs=next(observations))
 
-    work = iter([[], [], [], [check("in_progress", None)], [check("in_progress", None)], [check()]])
+    work = iter([[], [], [], [check("in_progress", None)], [check("in_progress", None)], [check(id=7)]])
     result = run(
         repos,
         exchange,
@@ -397,8 +508,10 @@ def test_late_first_signal_and_wait_for_other_jobs(repos):
         timeout=20,
         early_failure=False,
         workflows=lambda *a: (200, {}, dict(workflow_runs=next(work))),
+        jobs=lambda *a: (200, {}, dict(jobs=[check(name="early", conclusion="failure"), check(name="late")])),
     )
     assert result["polls"] == 6 and result["verdict"] == "failed" and result["elapsed_seconds"] == 9
+    assert [j["conclusion"] for j in result["jobs"]] == ["failure", "success"]
 
 
 def test_rate_limit_reaching_deadline_is_not_an_empty_check_list(repos):

@@ -1,3 +1,4 @@
+import ast
 import base64
 from collections import Counter
 from dataclasses import replace
@@ -54,6 +55,7 @@ def git(path, *args):
 
 
 def setup_batch(tmp, tasks, monkeypatch):
+    monkeypatch.setattr(pilot, "_history_url", lambda task: (tmp / "source").as_uri())
     root, work, out = (tmp / k for k in ("import", "pilot-work", "results"))
     for sub in ("tasks", "oracle", "workflows"):
         (root / sub).mkdir(parents=True)
@@ -74,6 +76,7 @@ def setup_batch(tmp, tasks, monkeypatch):
         results_dir=out,
         token_env="TEST_PILOT_TOKEN",
         org="eval",
+        reference="patch",
     )
 
 
@@ -124,7 +127,16 @@ def integration(tmp_path, monkeypatch):
     git(src, "commit", "-m", "failed")
     task = replace(record("demo"), failed_sha=git(src, "rev-parse", "HEAD"))
     bare = tmp_path / "receiver"
-    git(tmp_path, "clone", "--bare", src.as_uri(), str(bare))
+    git(tmp_path, "init", "--bare", "--template=", "-b", "main", str(bare))
+    (src / "item").write_bytes(b"commit replacement\n")
+    (src / "obsolete").unlink()
+    (src / "only-in-commit").write_bytes(b"added\n")
+    wf = src / task.workflow_path
+    wf.parent.mkdir(parents=True)
+    wf.write_bytes(b"on: pull_request\n# reference version\n")
+    git(src, "add", "-A")
+    git(src, "commit", "-m", "repair")
+    task = replace(task, reference_fix_sha=git(src, "rev-parse", "HEAD"))
     args = setup_batch(tmp_path, [task], monkeypatch)
     extra = (
         "diff --git a/new-file b/new-file\nnew file mode 100644\n--- /dev/null\n+++ b/new-file\n"
@@ -156,6 +168,22 @@ def integration(tmp_path, monkeypatch):
                             status="completed",
                             conclusion="success",
                             html_url="https://github.com/eval/project/actions/runs/88",
+                        )
+                    ]
+                },
+            )
+        if "/jobs?" in path:
+            return (
+                200,
+                {},
+                {
+                    "jobs": [
+                        dict(
+                            name="checks",
+                            status="completed",
+                            conclusion="success",
+                            labels=["ubuntu-24.04"],
+                            steps=[],
                         )
                     ]
                 },
@@ -205,6 +233,8 @@ def test_real_local_repair_baseline_and_cli_report(integration, tmp_path, capsys
             [
                 "pilot",
                 "run",
+                "--reference",
+                "patch",
                 "--task-file",
                 str(ids),
                 "--import-dir",
@@ -245,6 +275,100 @@ def test_real_local_repair_baseline_and_cli_report(integration, tmp_path, capsys
         base64.b64encode(("x-access-token:" + SECRET).encode()).decode(),
     ):
         assert private not in public
+
+
+@pytest.mark.parametrize("reference,bad_patch", [("both", False), ("both", True), ("commit", False)])
+def test_reference_commit_arms_and_isolation(integration, tmp_path, monkeypatch, reference, bad_patch):
+    args, bare, task = integration
+    src = tmp_path / "source"
+    other = tmp_path / "agent"
+    checkout_workspace(task, other, url=src.as_uri())
+    before = git(src, "show-ref")
+    if reference == "commit":
+        monkeypatch.setattr(pilot, "_read_patch", lambda *a: pytest.fail("unexpected patch read"))
+    if bad_patch:
+        (args["import_dir"] / "oracle/demo.json").write_text(
+            json.dumps({"diff": PATCH.replace("-before", "-absent")})
+        )
+    args.update(reference=reference, with_baseline=True)
+    outer = pilot.run_outer_loop
+    calls = []
+
+    def observe(task, work, *a, **kw):
+        assert git(work, "rev-parse", "HEAD") == task.failed_sha
+        assert kw["early_failure"] is False
+        calls.append(a[-1])
+        return outer(task, work, *a, **kw)
+
+    monkeypatch.setattr(pilot, "run_outer_loop", observe)
+    (result,) = rows(pilot.run_pilot(**args))
+    arms = result["arms"]
+    sha = arms["commit"]["sha"]
+    assert result["sha"] == sha and result["verdict"] == arms["commit"]["verdict"]
+    if reference == "commit":
+        assert result["deepened"]
+    assert git(bare, "rev-parse", sha + "^") == task.failed_sha
+    assert git(bare, "show", sha + ":" + task.workflow_path) == "on: push\njobs: {}"
+    assert git(bare, "ls-tree", "-r", sha, "--", "item", "only-in-commit", "obsolete", "new-file") == git(
+        src, "ls-tree", "-r", task.reference_fix_sha, "--", "item", "only-in-commit", "obsolete", "new-file"
+    )
+    assert git(bare, "show", arms["baseline"]["sha"] + ":item") == "before"
+    live = [a for a in arms.values() if a.get("sha")]
+    assert len({a["branch"] for a in live}) == len(set(calls)) == len(live)
+    assert sum(c.endswith("-baseline") for c in calls) == 1
+    for arm in live:
+        assert arm["checks"] and arm["workflow_runs"] and arm["conclusions"]
+        assert arm["jobs"][0]["labels"] == result["runner_labels"] == ["ubuntu-24.04"]
+    if reference == "both":
+        assert arms["patch"]["verdict"] == ("apply_failed" if bad_patch else "passed")
+    else:
+        assert "patch" not in arms
+    assert not list(args["workspace_root"].iterdir()) and before == git(src, "show-ref")
+    for repo in [other, bare]:
+        assert task.reference_fix_sha not in git(repo, "cat-file", "--batch-all-objects", "--batch-check")
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_preflight_both_compares_only_outside_workflows(integration, tmp_path, same):
+    args, _, task = integration
+    if same:
+        diff = (
+            git(
+                tmp_path / "source",
+                "diff",
+                task.failed_sha,
+                task.reference_fix_sha,
+                "--",
+                ".",
+                ":(exclude).github/workflows/**",
+            )
+            + "\n"
+        )
+        (args["import_dir"] / "oracle/demo.json").write_text(json.dumps({"diff": diff}), encoding="utf-8")
+    out = pilot.preflight(["demo"], args["import_dir"], args["workspace_root"], tmp_path / "preflight.jsonl")
+    (row,) = rows(out)
+    assert row["commit_available"] and row["commit_touches_workflows"] and row["commit_file_count"] == 4
+    assert row["arms"] == {"patch": {"verdict": "ok"}, "commit": {"verdict": "ok"}}
+    assert row["outside_workflows_equal"] is same and row["outside_workflows_file_count"] == (
+        0 if same else 3
+    )
+    assert "only-in-commit" not in out.read_text() and not list(args["workspace_root"].iterdir())
+
+
+def test_reference_unavailable_is_environmental(integration, tmp_path, monkeypatch):
+    args, _, _ = integration
+    monkeypatch.setattr(pilot, "_history_url", lambda t: (tmp_path / "absent").as_uri())
+    args["reference"] = "commit"
+    out = pilot.run_pilot(**args)
+    (row,) = rows(out)
+    assert row["verdict"] == "reference_unavailable" and row["commit_available"] is False
+    assert pilot.summarize(out)["adjusted"]["total"] == 0
+    (pre,) = rows(
+        pilot.preflight(
+            ["demo"], args["import_dir"], args["workspace_root"], tmp_path / "pre", reference="commit"
+        )
+    )
+    assert pre["status"] == row["verdict"] and pre["commit_file_count"] is None
 
 
 def test_apply_failed_never_pushes_even_with_baseline(integration, monkeypatch):
@@ -416,6 +540,23 @@ def test_evaluation_answer_directory_isolated_in_source():
     assert sorted(
         p.name for p in modules if re.search(r"\boracle\b", p.read_text(encoding="utf-8"), re.I)
     ) == ["crb_import.py", "pilot.py"]
+    directory = Path(pilot.__file__).parent
+    for path in directory.rglob("*.py"):
+        relative = path.relative_to(directory).as_posix()
+        if relative in {"crb_import.py", "task.py", "pilot.py"}:
+            continue
+        source = path.read_text(encoding="utf-8")
+        if relative != "workspace.py":
+            assert "reference_fix_sha" not in source, path
+            continue
+        assert source.count("reference_fix_sha") == 1
+        verify = next(n for n in ast.parse(source).body if getattr(n, "name", "") == "verify_workspace")
+        probe = ast.parse(
+            '_git(directory, "cat-file", "-e", task.reference_fix_sha, ok=(0, 1)).returncode == 0',
+            mode="eval",
+        ).body
+        (guard,) = [n for n in verify.body if isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(probe)]
+        assert isinstance(guard.body[0], ast.Raise)
 
 
 def test_partial_sample_denominators_and_report_projection(tmp_path):
@@ -522,6 +663,8 @@ def test_preflight_check_only_and_run_agree_on_patch_scope(
         command = [
             "pilot",
             "preflight",
+            "--reference",
+            "patch",
             "--task-file",
             str(task_file),
             "--import-dir",
@@ -584,7 +727,13 @@ def test_preflight_failure_privacy_and_resume(tmp_path, monkeypatch, capsys):
 
     def go(ids):
         return pilot.preflight(
-            ids, args["import_dir"], args["workspace_root"], out, workers=3, checkout_timeout=11
+            ids,
+            args["import_dir"],
+            args["workspace_root"],
+            out,
+            workers=3,
+            checkout_timeout=11,
+            reference="patch",
         )
 
     go(["apply"])
@@ -648,6 +797,8 @@ def test_run_passes_polling_limits_to_both_arms(integration, tmp_path, monkeypat
 
     def observe(*args, **kw):
         calls.append((kw["interval"], kw["timeout"], kw["first_wait"]))
+        assert kw["early_failure"] == bool(flags)
+        assert kw["runner_map"] == ({"custom": "self-hosted", "other": "ubuntu-22.04"} if flags else {})
         return {"verdict": "passed"}
 
     monkeypatch.setattr(pilot, "run_outer_loop", observe)
@@ -670,11 +821,141 @@ def test_run_passes_polling_limits_to_both_arms(integration, tmp_path, monkeypat
                 "TEST_PILOT_TOKEN",
                 "--with-baseline",
                 *flags,
+                *(
+                    [
+                        "--early-failure",
+                        "--runner-map",
+                        "custom=self-hosted",
+                        "--runner-map",
+                        "other=ubuntu-22.04",
+                    ]
+                    if flags
+                    else ["--no-runner-map"]
+                ),
+                "--reference",
+                "patch",
             ]
         )
         == 0
     )
     assert calls == [expected, expected]
+
+
+def test_job_report_effective_rates_and_mapping(tmp_path):
+    task_ids = list("abcd")
+    old, new = "test (ubuntu-latest, 3.9)", "test (ubuntu-24.04, 3.9)"
+    tasks = tmp_path / "dev.jsonl"
+    write_tasks(
+        tasks,
+        [
+            replace(record(k), failed_jobs=[dict(job_name=n, steps=["lint"]) for n in (old, "build")])
+            for k in task_ids
+        ],
+    )
+
+    def job(name, step=None):
+        return dict(
+            name=name,
+            status="completed",
+            conclusion="failure" if step else "success",
+            failed_step=step,
+            labels=["ubuntu-24.04"],
+        )
+
+    result = tmp_path / "results.jsonl"
+    with result.open("w", encoding="utf-8") as stream:
+        for i, k in enumerate(task_ids):
+            base_jobs = (
+                [job(new, "lint"), job("build", "lint")]
+                if i < 2
+                else ([job(new, "setup"), job("build")] if i == 2 else [job(new, "lint")])
+            )
+            arms = dict(
+                baseline=dict(verdict="failed", jobs=base_jobs),
+                patch=dict(verdict="failed", jobs=[job(new, "test"), job("build")]),
+                commit=dict(verdict="passed" if i == 0 else "failed", jobs=[job(new), job("build")]),
+            )
+            print(
+                json.dumps(
+                    dict(
+                        task_id=k,
+                        repo="source/project",
+                        verdict=arms["commit"]["verdict"],
+                        runner_map=outer_loop.DEFAULT_RUNNER_MAP,
+                        arms=arms,
+                    )
+                ),
+                file=stream,
+            )
+    dest = tmp_path / "report"
+    assert (
+        cli.main(["pilot", "report", "--tasks", str(tasks), "--results", str(result), "--out", str(dest)])
+        == 0
+    )
+    data = json.loads((dest / "summary.json").read_text(encoding="utf-8"))
+    assert data["baseline_job_counts"] == {"reproduced": 5, "fails_elsewhere": 1, "passes": 1, "missing": 1}
+    assert data["runner_label_tasks"] == {"ubuntu-24.04": 4}
+    a, b, c, d = data["tasks"]
+    assert a["baseline_reproduced"] and not c["baseline_reproduced"] and not d["baseline_reproduced"]
+    assert not b["arms"]["commit"]["strict_pass"] and b["arms"]["commit"]["target_jobs_fixed"]
+    assert data["effective_rates"]["primary"] == data["effective_rates"]["commit"]
+    strict, loose = [data["effective_rates"]["primary"][k] for k in ("strict", "loose")]
+    assert (strict["rate"], loose["rate"]) == (0.25, 0.5)
+    assert strict["wilson95"] == pytest.approx([0.045587, 0.699358], abs=1e-6)
+    assert loose["wilson95"] == pytest.approx([0.150039, 0.849961], abs=1e-6)
+    assert data["top_failed_steps"]["baseline"] == [["lint", 5], ["setup", 1]]
+    assert data["top_failed_steps"]["patch"] == [["test", 4]]
+    assert data["patch_commit_pairs"] == [
+        dict(patch="failed", commit="failed", count=3),
+        dict(patch="failed", commit="passed", count=1),
+    ]
+    assert "| ubuntu-24.04 | 4 |" in (dest / "report.md").read_text(encoding="utf-8")
+
+
+def test_redacted_jobs_and_steps_leave_unmatched_failures_unknown():
+    originals = [dict(job_name=name, steps=["lint"]) for name in ("unit", "build", "format")]
+    jobs = [
+        dict(name=name, status="completed", conclusion="failure", failed_step=step)
+        for name, step in (("[REDACTED]", "lint"), ("build", "[REDACTED]"), ("format", "lint"))
+    ]
+    assert pilot._job_comparison(originals, {"jobs": jobs}, {}) == {
+        "unit": "unknown",
+        "build": "unknown",
+        "format": "reproduced",
+    }
+
+
+def test_legacy_baseline_row_without_job_metadata(tmp_path):
+    task = replace(record("legacy"), failed_jobs=[dict(job_name="lint", steps=["check"])])
+    manifest = tmp_path / "dev.jsonl"
+    write_tasks(manifest, [task])
+    results = tmp_path / "results.jsonl"
+    row = dict(
+        task_id=task.id, repo=task.repo, verdict="passed", with_baseline=True, baseline=dict(verdict="failed")
+    )
+    results.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    summary = pilot.summarize(results, manifest)
+    assert summary["verdicts"]["passed"] == sum(summary["verdicts"].values()) == 1
+    assert summary["baseline_pairs"] == [dict(baseline="failed", repair="passed", count=1)]
+    assert summary["baseline_job_counts"] == {"unknown": 1}
+    (detail,) = summary["tasks"]
+    assert detail["baseline_reproduced"] is None
+    for arm in ("patch", "baseline"):
+        assert detail["arms"][arm]["jobs"] == {"lint": "unknown"}
+        assert detail["arms"][arm]["target_jobs_fixed"] is None
+    assert detail["arms"]["patch"]["strict_pass"] is True
+
+
+def test_incomplete_job_evidence():
+    original = [dict(job_name="lint", steps=["check"])]
+    for jobs in (
+        None,
+        [dict(name="lint", status="in_progress")],
+        [dict(name="lint", status="completed", conclusion="cancelled", failed_step="check")],
+        [dict(name="lint", status="completed", conclusion="failure", failed_step=None)],
+    ):
+        assert pilot._job_comparison(original, {"jobs": jobs}, {}) == {"lint": "unknown"}
+    assert pilot._all_jobs({}, "reproduced") is None
 
 
 def test_report_counts_workflow_scope_and_legacy_rows(tmp_path):
@@ -712,7 +993,9 @@ def test_preflight_malformed_patch_uses_available_file_metadata(tmp_path, monkey
         git(work, "init", "--template=")
 
     monkeypatch.setattr(pilot, "checkout_workspace", checkout)
-    out = pilot.preflight(["a"], args["import_dir"], args["workspace_root"], tmp_path / "preflight.jsonl")
+    out = pilot.preflight(
+        ["a"], args["import_dir"], args["workspace_root"], tmp_path / "preflight.jsonl", reference="patch"
+    )
     (rec,) = rows(out)
     assert (rec["status"], rec["reference_file_count"], rec["reference_touches_workflows"]) == (
         "apply_failed",
