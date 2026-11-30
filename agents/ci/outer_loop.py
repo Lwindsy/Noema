@@ -162,12 +162,13 @@ def rewrite_runners(text, runner_map):
             len(path) not in (5, 6)
             or path[0] != "jobs"
             or path[2:4] != ("strategy", "matrix")
-            or (len(path) == 6 and path[4] != "include")
+            or (len(path) == 6 and path[4] not in ("include", "exclude"))
         ):
             continue
         ref = (path[1], path[-1])
         if ref in refs:
-            found.add(ref)
+            if len(path) == 5 or path[4] == "include":
+                found.add(ref)
             if value.casefold() in mapping:
                 if value != mapping[value.casefold()]:
                     edits[pos] = len(value), mapping[value.casefold()]

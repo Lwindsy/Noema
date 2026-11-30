@@ -912,6 +912,40 @@ def test_job_report_effective_rates_and_mapping(tmp_path):
     assert "| ubuntu-24.04 | 4 |" in (dest / "report.md").read_text(encoding="utf-8")
 
 
+def test_redacted_jobs_and_steps_leave_unmatched_failures_unknown():
+    originals = [dict(job_name=name, steps=["lint"]) for name in ("unit", "build", "format")]
+    jobs = [
+        dict(name=name, status="completed", conclusion="failure", failed_step=step)
+        for name, step in (("[REDACTED]", "lint"), ("build", "[REDACTED]"), ("format", "lint"))
+    ]
+    assert pilot._job_comparison(originals, {"jobs": jobs}, {}) == {
+        "unit": "unknown",
+        "build": "unknown",
+        "format": "reproduced",
+    }
+
+
+def test_legacy_baseline_row_without_job_metadata(tmp_path):
+    task = replace(record("legacy"), failed_jobs=[dict(job_name="lint", steps=["check"])])
+    manifest = tmp_path / "dev.jsonl"
+    write_tasks(manifest, [task])
+    results = tmp_path / "results.jsonl"
+    row = dict(
+        task_id=task.id, repo=task.repo, verdict="passed", with_baseline=True, baseline=dict(verdict="failed")
+    )
+    results.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    summary = pilot.summarize(results, manifest)
+    assert summary["verdicts"]["passed"] == sum(summary["verdicts"].values()) == 1
+    assert summary["baseline_pairs"] == [dict(baseline="failed", repair="passed", count=1)]
+    assert summary["baseline_job_counts"] == {"unknown": 1}
+    (detail,) = summary["tasks"]
+    assert detail["baseline_reproduced"] is None
+    for arm in ("patch", "baseline"):
+        assert detail["arms"][arm]["jobs"] == {"lint": "unknown"}
+        assert detail["arms"][arm]["target_jobs_fixed"] is None
+    assert detail["arms"]["patch"]["strict_pass"] is True
+
+
 def test_incomplete_job_evidence():
     original = [dict(job_name="lint", steps=["check"])]
     for jobs in (

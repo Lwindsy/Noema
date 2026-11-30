@@ -851,6 +851,8 @@ def _report_url(value):
 def _job_comparison(originals, arm, mapping):
     states = {}
     jobs = arm.get("jobs") if arm else None
+    named_jobs = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
+    unmatched = "unknown" if jobs is None or len(named_jobs) != len(jobs) else "missing"
     for original in originals:
         name = original["job_name"]
         expected = name
@@ -862,9 +864,12 @@ def _job_comparison(originals, arm, mapping):
                 name,
                 flags=re.I,
             )
-        matches = [j for j in jobs or [] if j["name"] == expected]
+        matches = [j for j in named_jobs if j["name"] == expected]
         if not matches and expected != name:
-            matches = [j for j in jobs or [] if j["name"] == name]
+            matches = [j for j in named_jobs if j["name"] == name]
+        if not matches:
+            states[name] = unmatched
+            continue
         outcomes = set()
         for job in matches:
             conclusion = job.get("conclusion")
@@ -876,16 +881,12 @@ def _job_comparison(originals, arm, mapping):
                 step = job.get("failed_step")
                 outcomes.add(
                     ("reproduced" if step in original["steps"] else "fails_elsewhere")
-                    if step and original["steps"]
+                    if step and step != "[REDACTED]" and original["steps"]
                     else "unknown"
                 )
             else:
                 outcomes.add("unknown")
-        states[name] = (
-            ("unknown" if jobs is None else "missing")
-            if not matches
-            else (outcomes.pop() if len(outcomes) == 1 else "unknown")
-        )
+        states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"
     return states
 
 

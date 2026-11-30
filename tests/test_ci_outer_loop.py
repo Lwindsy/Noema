@@ -312,6 +312,26 @@ def test_jobs_error_preserves_verdict(repos):
     assert result["verdict"] == "passed" and result["jobs"] is None and result["job_errors"] == 1
 
 
+@pytest.mark.parametrize(
+    "exclude",
+    [
+        "exclude:\n          - os: PLATFORM\n            py: '3.8'",
+        "exclude: [{os: PLATFORM, py: '3.8'}]",
+    ],
+)
+def test_exclude_matches_the_pinned_matrix_axis(exclude):
+    template = (
+        "jobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n"
+        "        os: [PLATFORM, windows-latest]\n        py: ['3.8', '3.12']\n        " + exclude + "\n"
+    )
+    workflow = template.replace("PLATFORM", "ubuntu-latest")
+    assert outer.rewrite_runners(workflow, outer.DEFAULT_RUNNER_MAP) == (
+        template.replace("PLATFORM", "ubuntu-24.04"),
+        2,
+        0,
+    )
+
+
 def test_runner_replacements_preserve_every_other_byte():
     template = """name: ubuntu-latest
 jobs:
