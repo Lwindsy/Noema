@@ -22,6 +22,7 @@ CONTAINER_LABEL = "noema-ci=1"
 WORKDIR = "/workspace"
 CACHE_DIR = "/noema-pip-cache"
 CONTROL_TIMEOUT = 120
+DEFAULT_PULL_TIMEOUT = 900
 TIMEOUT_EXIT = 124
 TRUNCATED = "\n[output truncated]\n"
 _CLIENT_VARS = {
@@ -37,6 +38,10 @@ class DockerError(RuntimeError):
     """The Docker client or daemon could not complete a backend operation."""
 
 
+class ImagePullError(DockerError):
+    """Environment preparation failed while downloading a missing image."""
+
+
 class _ControlTimeout(DockerError):
     pass
 
@@ -45,24 +50,34 @@ def _client_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() in _CLIENT_VARS}
 
 
-def _control(*args: str, missing_ok: bool = False) -> str:
+def _control(*args: str, timeout: float = CONTROL_TIMEOUT, missing: tuple[str, ...] = ()) -> str:
     try:
         result = subprocess.run(["docker", *args], stdin=subprocess.DEVNULL, capture_output=True,
-                                env=_client_env(), timeout=CONTROL_TIMEOUT)
+                                env=_client_env(), timeout=timeout)
     except OSError as exc:
         raise DockerError("Docker CLI unavailable; check that docker is installed and executable") from exc
     except subprocess.TimeoutExpired as exc:
-        raise _ControlTimeout(f"Docker {args[0]} timed out after {CONTROL_TIMEOUT}s") from exc
+        raise _ControlTimeout(f"Docker {args[0]} timed out after {timeout:g}s") from exc
     if result.returncode:
         stderr = result.stderr.decode("utf-8", "replace").strip()
-        if not (missing_ok and "no such container" in stderr.lower()):
-            raise DockerError(f"Docker {args[0]} failed ({result.returncode}); check daemon availability: {stderr}")
+        if any(message in stderr.lower() for message in missing):
+            return ""
+        raise DockerError(f"Docker {args[0]} failed ({result.returncode}); check daemon availability: {stderr}")
     return result.stdout.decode("utf-8", "replace").strip()
 
 
 def _remove(container_id: str, *, discard_anonymous: bool = False) -> None:
     flags = ("--volumes",) if discard_anonymous else ()
-    _control("rm", "--force", *flags, "--", container_id, missing_ok=True)
+    _control("rm", "--force", *flags, "--", container_id, missing=("no such container",))
+
+
+def _ensure_image(image: str, pull_timeout: float) -> None:
+    if _control("image", "inspect", "--format", "{{.Id}}", "--", image, missing=("no such image:", "no such object:")):
+        return
+    try:
+        _control("pull", "--", image, timeout=pull_timeout)
+    except DockerError as exc:
+        raise ImagePullError(f"Could not pull Docker image {image}: {exc}") from exc
 
 
 def _remove_labeled(*filters: str) -> None:
@@ -97,10 +112,13 @@ def _checkout_path(checkout: Path) -> Path:
     home = Path.home().resolve()
     if not path.is_dir() or path == Path(path.anchor) or home.is_relative_to(path):
         raise ValueError("Expected a dedicated checkout directory")
+    if Path(__file__).resolve().parents[3].is_relative_to(path):
+        raise ValueError("Cannot mount the active Noema installation or a containing directory")
     if any(path.is_relative_to((home / name).resolve()) for name in (".ssh", ".docker")):
         raise ValueError("Cannot mount a host credential directory")
-    if (path / ".env").is_file() or (path / ".ssh").exists() or (path / "docker.sock").exists():
-        raise ValueError("Checkout contains a host credentials path or Docker socket")
+    endpoint = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock" if os.name == "posix" else "")
+    if endpoint.startswith("unix://") and Path(endpoint[7:]).resolve().is_relative_to(path):
+        raise ValueError("Cannot mount a directory containing the host Docker endpoint")
     return path
 
 
@@ -116,18 +134,22 @@ class DockerBackend(ReproBackend):
     run sequentially: a timeout restarts the container, killing all its processes.
     POSIX commands use the host UID:GID. HOME=/tmp allows user installs; only the
     repository-specific pip cache mount needs a one-time ownership adjustment.
+    Missing images are pulled separately with a configurable 900-second default timeout.
     The output limit counts raw payload bytes, excluding the truncation marker.
     """
 
     def __init__(self, checkout: Path, *, image: str | None = None, network: str = "bridge",
                  environment: Mapping[str, str] | None = None, pids_limit: int = 256,
-                 memory: str = "2g", cpus: float = 2, max_output_bytes: int = 1024 * 1024):
+                 memory: str = "2g", cpus: float = 2, max_output_bytes: int = 1024 * 1024,
+                 pull_timeout: float = DEFAULT_PULL_TIMEOUT):
         if network not in {"bridge", "none"}:
             raise ValueError("network must be bridge or none")
         if pids_limit < 1 or cpus <= 0 or not math.isfinite(cpus) or max_output_bytes < 0:
             raise ValueError("Expected positive resource limits and a non-negative output limit")
         if not re.fullmatch(r"[1-9]\d*[bkmg]?", memory, re.I):
             raise ValueError("Expected a positive Docker memory limit")
+        if not math.isfinite(pull_timeout) or pull_timeout <= 0:
+            raise ValueError("pull_timeout must be positive and finite")
         self.checkout = Path(checkout)
         self.image = image
         self.network = network
@@ -135,6 +157,7 @@ class DockerBackend(ReproBackend):
         self.memory = memory
         self.cpus = cpus
         self.max_output_bytes = max_output_bytes
+        self.pull_timeout = pull_timeout
         self._lock = Lock()
         self._exec_env = []
         for name, value in (environment or {}).items():
@@ -149,6 +172,7 @@ class DockerBackend(ReproBackend):
         image = self.image or (task.env or {}).get("image") or DEFAULT_IMAGE
         if not isinstance(image, str) or image.startswith("-") or "://" in image or any(c.isspace() for c in image):
             raise ValueError("Invalid container image")
+        _ensure_image(image, self.pull_timeout)
         user = _host_user()
         instance = uuid4().hex
         name = f"noema-ci-{_slug(task.id)}-{instance}"
@@ -159,12 +183,13 @@ class DockerBackend(ReproBackend):
                 proxy_flags.extend(["--env", f"{key}="])
         instance_label = f"noema-ci-instance={instance}"
         create = (
-            "create", "--name", name, "--label", CONTAINER_LABEL, "--label", instance_label, "--user", user,
+            "create", "--pull=never", "--name", name, "--label", CONTAINER_LABEL, "--label", instance_label, "--user", user,
             "--network", self.network, "--security-opt", "no-new-privileges",
             "--pids-limit", str(self.pids_limit), "--memory", self.memory, "--cpus", str(self.cpus),
             "--mount", _bind_mount(checkout),
             "--mount", f"type=volume,source={cache_volume(task.repo)},target={CACHE_DIR},volume-nocopy",
-            "--workdir", WORKDIR, "--env", "HOME=/tmp", "--env", f"PIP_CACHE_DIR={CACHE_DIR}",
+            "--workdir", WORKDIR, "--env", "HOME=/tmp", "--env", "USER=noema", "--env", "LOGNAME=noema",
+            "--env", f"PIP_CACHE_DIR={CACHE_DIR}",
             "--env", "PYTHONUNBUFFERED=1", *proxy_flags, "--entrypoint", "/bin/sh", "--", image,
             "-c", "exec tail -f /dev/null",
         )
@@ -188,15 +213,22 @@ class DockerBackend(ReproBackend):
             raise
         return env
 
-    def run(self, env: Env, cmd: str, timeout: float) -> tuple[int, str]:
+    def run(self, env: Env, cmd: str, timeout: float, *, root: bool = False) -> tuple[int, str]:
+        """Use root=True for trusted system setup. Restore POSIX ownership before returning any exit code."""
         if timeout <= 0 or not math.isfinite(timeout):
             raise ValueError("timeout must be positive and finite")
         with self._lock:
-            return self._exec(env, cmd, timeout)
+            return self._exec(env, cmd, timeout, root)
 
-    def _exec(self, env: Env, cmd: str, timeout: float) -> tuple[int, str]:
-        command = ["docker", "exec", "--workdir", WORKDIR, *self._exec_env, "--", env.container_id,
-                   "/bin/sh", "-c", 'export PATH="$HOME/.local/bin:$PATH"\n' + cmd]
+    def _exec(self, env: Env, cmd: str, timeout: float, root: bool) -> tuple[int, str]:
+        owner = _host_user() if root else "0:0"
+        options = list(self._exec_env)
+        if root:
+            options.extend(("--user", "0:0", "--env", "HOME=/root", "--env", "USER=root", "--env", "LOGNAME=root",
+                            "--env", "PIP_CACHE_DIR=/root/.cache/pip"))
+        else:
+            cmd = 'export PATH="$HOME/.local/bin:$PATH"\n' + cmd
+        command = ["docker", "exec", "--workdir", WORKDIR, *options, "--", env.container_id, "/bin/sh", "-c", cmd]
         try:
             proc = subprocess.Popen(command, env=_client_env(), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -217,14 +249,26 @@ class DockerBackend(ReproBackend):
 
         reader = Thread(target=drain, daemon=True)
         reader.start()
+
+        def stop_execution():
+            proc.kill()
+            proc.wait(timeout=CONTROL_TIMEOUT)
+            _control("restart", "--time", "0", env.container_id)
+
         try:
             try:
                 code = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=CONTROL_TIMEOUT)
-                _control("restart", "--time", "0", env.container_id)
+                stop_execution()
                 code = TIMEOUT_EXIT
+            except BaseException:
+                if owner != "0:0":
+                    stop_execution()
+                raise
+            finally:
+                if owner != "0:0":
+                    # Change link ownership without following targets outside the checkout.
+                    _control("exec", "--user", "0:0", "--workdir", "/", env.container_id, "/bin/chown", "-hR", owner, WORKDIR)
         except BaseException:
             try:
                 if proc.poll() is None:
