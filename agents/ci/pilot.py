@@ -262,8 +262,8 @@ def _prepare(task, root, owned, row, checkout_timeout, reference):
     return patch, patch_error, failure
 
 
-def _fetch_fix(task, work, row, timeout):
-    if task.split != "dev":
+def _fetch_fix(task, work, row, timeout, *, validity_only=False):
+    if task.split != "dev" and not (validity_only and task.split == "test"):
         raise ValueError("Reference commits require a development task")
     fix = task.reference_fix_sha
     row.update(commit_available=False, commit_file_count=None, commit_touches_workflows=None)
@@ -282,14 +282,24 @@ def _fetch_fix(task, work, row, timeout):
             ok=None,
         )
         if fetch.returncode:
+            if validity_only and re.search(
+                r"could not resolve|failed to connect|connection (?:reset|timed out)|"
+                r"returned error: (?:408|429|5\d\d)|early eof|remote end hung up",
+                fetch.stderr.lower(),
+            ):
+                return dict(verdict="api_error", reason="reference_transport")
             return dict(verdict="reference_unavailable", message="Reference commit fetch failed")
     except (OSError, RuntimeError) as exc:
+        if validity_only and isinstance(exc, (WorkspaceTimeoutError, TimeoutError)):
+            return dict(verdict="timeout", reason="reference_fetch")
         return dict(
             verdict="reference_unavailable",
             error_type=type(exc).__name__,
             message="Reference commit fetch failed",
         )
     row["commit_available"] = True
+    if validity_only:
+        return None
     paths = _git(
         work,
         "diff",
@@ -313,6 +323,13 @@ def _fetch_fix(task, work, row, timeout):
 
 def _restore(work, sha):
     _git(work, "restore", "--source=" + sha, "--staged", "--worktree", "--", ".", offline=True)
+
+
+def _materialize_validity_fix(task, work, timeout):
+    failure = _fetch_fix(task, work, {}, timeout, validity_only=True)
+    if failure is None:
+        _restore(work, task.reference_fix_sha)
+    return failure
 
 
 def _compare_patch(task, work, patch):
@@ -457,11 +474,13 @@ def _batch_lock(path):
         yield
 
 
-def _latest(path, *, recover=False, field="verdict"):
+def _latest(path, *, recover=False, field="verdict", choices=None, live=False):
     latest = {}
     with path.open("a+b" if recover else "rb") as stream:
         stream.seek(0)
         for number, raw in enumerate(iter(stream.readline, b""), 1):
+            if live and not raw.endswith(b"\n"):
+                break
             try:
                 row = json.loads(raw)
             except (ValueError, UnicodeError):
@@ -469,7 +488,8 @@ def _latest(path, *, recover=False, field="verdict"):
                     stream.truncate(stream.tell() - len(raw))
                     break
                 raise ValueError(f"Invalid pilot result on line {number}") from None
-            if row.get(field) not in (VERDICTS if field == "verdict" else PREFLIGHT_STATUSES):
+            allowed = choices if choices is not None else (VERDICTS if field == "verdict" else PREFLIGHT_STATUSES)
+            if row.get(field) not in allowed:
                 raise ValueError(f"Invalid pilot {field} on line {number}")
             latest[row["task_id"]] = row
             if recover and not raw.endswith(b"\n"):
@@ -848,11 +868,11 @@ def _report_url(value):
     return match[1] if match else None
 
 
-def _job_comparison(originals, arm, mapping):
+def _job_comparison(originals, arm, mapping, *, validity=False, complete=True):
     states = {}
     jobs = arm.get("jobs") if arm else None
     named_jobs = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
-    unmatched = "unknown" if jobs is None or len(named_jobs) != len(jobs) else "missing"
+    unmatched = "unknown" if not complete or jobs is None or len(named_jobs) != len(jobs) else "missing"
     for original in originals:
         name = original["job_name"]
         expected = name
@@ -865,7 +885,9 @@ def _job_comparison(originals, arm, mapping):
                 flags=re.I,
             )
         matches = [j for j in named_jobs if j["name"] == expected]
-        if not matches and expected != name:
+        if validity and expected != name:
+            matches.extend(j for j in named_jobs if j["name"] == name)
+        elif not matches and expected != name:
             matches = [j for j in named_jobs if j["name"] == name]
         if not matches:
             states[name] = unmatched
@@ -879,14 +901,18 @@ def _job_comparison(originals, arm, mapping):
                 outcomes.add("passes")
             elif conclusion in {"failure", "timed_out"}:
                 step = job.get("failed_step")
-                outcomes.add(
-                    ("reproduced" if step in original["steps"] else "fails_elsewhere")
-                    if step and step != "[REDACTED]" and original["steps"]
-                    else "unknown"
-                )
+                if validity and not original["steps"]:
+                    outcomes.add("reproduced")
+                elif step and step != "[REDACTED]" and original["steps"]:
+                    outcomes.add("reproduced" if step in original["steps"] else "fails_elsewhere")
+                else:
+                    outcomes.add("unknown")
             else:
                 outcomes.add("unknown")
-        states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"
+        if validity and "reproduced" in outcomes:
+            states[name] = "reproduced"
+        else:
+            states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"
     return states
 
 
