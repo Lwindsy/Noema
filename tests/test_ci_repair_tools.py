@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+import errno
+from io import BytesIO
 import json
 import os
 import subprocess
@@ -80,6 +83,7 @@ def test_allowlist_and_definitions(setup, runner, lookup):
 
 
 def test_workspace_io_and_instance_freshness(setup, tmp_path, monkeypatch):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     repo = setup[0]
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -105,6 +109,7 @@ def test_workspace_io_and_instance_freshness(setup, tmp_path, monkeypatch):
 
 
 def test_unique_edit_unicode_quotes_and_write_limit(setup):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     tools = RepairTools(*setup, limits=ToolLimits(max_write_bytes=25))
     path = setup[0] / "a"
     path.write_text("a a and \u201chello\u201d", encoding="utf-8")
@@ -139,18 +144,20 @@ def test_unique_edit_unicode_quotes_and_write_limit(setup):
     ],
 )
 def test_forbidden_paths_across_file_tools(setup, raw):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     tools = RepairTools(*setup)
     for name, args in [
         ("read_file", dict(file_path=raw)),
         ("write_file", dict(file_path=raw, content="x")),
         ("edit_file", dict(file_path=raw, old_string="a", new_string="b")),
         ("list_files", dict(path=raw)),
-        ("search", dict(path=raw, pattern="x")),
+        ("search", dict(path=raw, text="x")),
     ]:
         assert tools.execute(name, args).startswith("Error:")
 
 
 def test_workflow_readable_and_protected_with_case_variants(setup):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     root = setup[0]
     tools = RepairTools(*setup)
     for path in (".github/workflows/ci.yml", ".GitHub/WorkFlows/new.yml"):
@@ -175,6 +182,7 @@ def symlink(src, dest, directory=False):
 
 
 def test_symlink_confinement_and_retarget_after_read(setup, tmp_path):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     repo = setup[0]
     outside = tmp_path / "private"
     outside.mkdir()
@@ -201,15 +209,16 @@ def test_symlink_confinement_and_retarget_after_read(setup, tmp_path):
         "edit_file", dict(file_path="flow", old_string="workflow", new_string="x")
     )
     assert tools.execute("list_files", dict(path="linked-dir")).startswith("Error:")
-    assert tools.execute("search", dict(path="linked-dir", pattern="sentinel")).startswith("Error:")
+    assert tools.execute("search", dict(path="linked-dir", text="sentinel")).startswith("Error:")
     listing = json.loads(tools.execute("list_files", dict(pattern="**/*")))["entries"]
     assert not {"linked-dir/secret", "alias", "metadata/config"}.intersection(listing)
-    assert json.loads(tools.execute("search", dict(pattern="private-sentinel")))["matches"] == []
+    assert json.loads(tools.execute("search", dict(text="private-sentinel")))["matches"] == []
     assert (outside / "secret").read_bytes() == b"private-sentinel" and not (outside / "new").exists()
     assert workflow.read_bytes() == b"workflow"
 
 
 def test_symlink_workspace_root(setup, tmp_path):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     root = tmp_path / "alias-root"
     symlink(root, setup[0], True)
     tools = RepairTools(root, *setup[1:])
@@ -220,6 +229,7 @@ def test_symlink_workspace_root(setup, tmp_path):
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
 def test_special_file_is_never_opened_as_text(setup):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     root = setup[0]
     os.mkfifo(root / "pipe")
     tools = RepairTools(*setup)
@@ -230,7 +240,7 @@ def test_special_file_is_never_opened_as_text(setup):
     ]:
         assert tools.execute(name, dict(file_path="pipe", **args)).startswith("Error:")
     assert json.loads(tools.execute("list_files", {}))["entries"] == []
-    assert json.loads(tools.execute("search", {"pattern": "."}))["matches"] == []
+    assert json.loads(tools.execute("search", {"text": "."}))["matches"] == []
 
 
 def test_text_payloads_preserve_bytes_and_audit_success(setup):
@@ -251,6 +261,7 @@ def test_text_payloads_preserve_bytes_and_audit_success(setup):
 
 
 def test_multiline_edit_accepts_runtime_newlines_and_preserves_surrounding_bytes(setup):
+    setup[1].record_hypothesis(**HYPOTHESIS)
     dest = setup[0] / "source.txt"
     dest.write_bytes(b"before\r\nold\r\nvalue\r\nafter\r\n")
     tools = RepairTools(*setup)
@@ -284,11 +295,153 @@ def test_read_search_and_list_bounds(setup):
     entries = json.loads(tools.execute("list_files", dict(pattern="**/*.py")))
     assert entries == dict(entries=["root.py", "src/one.py"], truncated=True)
     assert json.loads(tools.execute("list_files", {})) == dict(entries=["root.py", "src/"], truncated=False)
-    found = json.loads(tools.execute("search", dict(path="src", pattern="a[l]pha", include="*.py")))
+    found = json.loads(tools.execute("search", dict(path="src", text="alpha", include="*.py")))
     assert found == dict(
         matches=[dict(file="src/one.py", line=1, text="alpha-0", truncated=True)], truncated=True
     )
     assert tools.execute("search", {"pattern": "["}).startswith("Error:")
+
+
+def test_search_uses_literal_text_and_optional_case_folding(setup):
+    tools = RepairTools(*setup)
+    (setup[0] / "names").write_text("ITEM[1].py\nItem1.py\nStraße\n", encoding="utf-8")
+
+    def lines(text, **kw):
+        return [r["line"] for r in json.loads(tools.execute("search", dict(text=text, **kw)))["matches"]]
+
+    assert lines("item[1].py") == []
+    assert lines("item[1].py", ignore_case=True) == [1]
+    assert lines("STRASSE", ignore_case=True) == [3]
+    assert lines("[1].") == [1]
+    assert tools.execute("search", dict(text="item", ignore_case="yes")).startswith("Error:")
+
+
+def test_long_search_lines_are_drained_in_bounded_reads(setup, monkeypatch):
+    tools = RepairTools(*setup, limits=ToolLimits(max_search_line_bytes=6))
+    (setup[0] / "file").touch()
+    data = (
+        b"needle"
+        + b"x" * 180000
+        + b"needle\nxxxxxxneedle\nneedle\r\n"
+        + b"abcde"
+        + bytes.fromhex("c3a9")
+        + b"x" * 180000
+        + b"needle"
+    )
+
+    class CheckedStream(BytesIO):
+        def readline(self, size=-1):
+            assert 0 < size <= 65536
+            return super().readline(size)
+
+        def __iter__(self):
+            pytest.fail("search must bound every line read")
+
+    @contextmanager
+    def stream(_path):
+        with CheckedStream(data) as f:
+            yield f
+
+    monkeypatch.setattr(tools, "_open", stream)
+    result = json.loads(tools.execute("search", dict(text="needle")))
+    assert [(r["line"], r["text"], r["truncated"]) for r in result["matches"]] == [
+        (1, "needle", True),
+        (3, "needle", False),
+    ]
+    last = json.loads(tools.execute("search", dict(text="abcde")))["matches"]
+    assert len(last) == 1 and last[0]["text"] == "abcde" and last[0]["truncated"]
+
+
+@pytest.mark.parametrize(
+    "name,key,args", [("search", "matches", {"text": "hit"}), ("list_files", "entries", {})]
+)
+def test_scan_deadline_returns_partial_results(setup, monkeypatch, name, key, args):
+    for path in ("a", "b", "c"):
+        (setup[0] / path).write_text("hit\n")
+    now = [0.0]
+    tools = RepairTools(
+        *setup, clock=lambda: now[0], limits=ToolLimits(max_search_seconds=2, max_list_seconds=2)
+    )
+    original = tools._checked
+
+    def checked(path, **kw):
+        if path.name == "b":
+            now[0] = 2.0
+        return original(path, **kw)
+
+    monkeypatch.setattr(tools, "_checked", checked)
+    result = json.loads(tools.execute(name, args))
+    assert result["truncated"] and result["reason"] == "time_limit" and tools.calls[-1]["ok"]
+    assert (result[key] if name == "list_files" else [row["file"] for row in result[key]]) == ["a"]
+
+
+def test_search_deadline_applies_while_skipping_a_long_line(setup, monkeypatch):
+    (setup[0] / "file").touch()
+    now = [0]
+    tools = RepairTools(
+        *setup, clock=lambda: now[0], limits=ToolLimits(max_search_seconds=2, max_search_line_bytes=4)
+    )
+
+    class TimedStream(BytesIO):
+        def readline(self, size=-1):
+            if self.tell() > 6:
+                now[0] = 2
+            return super().readline(size)
+
+    @contextmanager
+    def stream(_path):
+        with TimedStream(b"hit\n" + b"x" * 150000 + b"\nhit\n") as f:
+            yield f
+
+    monkeypatch.setattr(tools, "_open", stream)
+    result = json.loads(tools.execute("search", dict(text="hit")))
+    assert result["reason"] == "time_limit" and [row["line"] for row in result["matches"]] == [1]
+
+
+def test_writes_require_current_active_hypothesis(setup):
+    root, state, backend, _ = setup
+    (root / "existing").write_bytes(b"first")
+    tools = RepairTools(*setup)
+    assert tools.execute("read_file", dict(file_path="existing")) == "first"
+    assert json.loads(tools.execute("search", dict(text="first")))["matches"]
+    assert (
+        json.loads(tools.execute("run_command", dict(cmd="diagnose")))["exit_code"] == 0
+        and backend.run.called
+    )
+    write = dict(file_path="sub/new", content="new")
+    edit = dict(file_path="existing", old_string="first", new_string="second")
+    for name, args in [("write_file", write), ("edit_file", edit)]:
+        assert "record_hypothesis" in tools.execute(name, args)
+        assert not tools.calls[-1]["ok"]
+    assert not (root / "sub").exists() and (root / "existing").read_bytes() == b"first"
+    assert json.loads(tools.execute("record_hypothesis", HYPOTHESIS))["status"] == "active"
+    assert not tools.execute("write_file", write).startswith("Error:")
+    assert not tools.execute("edit_file", edit).startswith("Error:")
+    state.confirm_hypothesis()
+    assert "record_hypothesis" in tools.execute("write_file", write)
+
+
+def test_errors_keep_relative_context_without_host_paths(setup, tmp_path, monkeypatch):
+    root, state, *_ = setup
+    state.record_hypothesis(**HYPOTHESIS)
+    lookup = Mock()
+    tools = RepairTools(*setup, skill_lookup=lookup)
+    missing = "no/such.txt"
+    message = tools.execute("read_file", dict(file_path=missing))
+    assert message.startswith("Error:") and missing in message and str(tmp_path) not in message
+    for exc in (
+        FileNotFoundError(errno.ENOENT, str(root), str(root / "secret")),
+        PermissionError(errno.EACCES, str(tmp_path / "private"), str(tmp_path / "private")),
+    ):
+        monkeypatch.setattr(tools, "_store", Mock(side_effect=exc))
+        message = tools.execute("write_file", dict(file_path="relative.txt", content=""))
+        assert message.startswith("Error:") and "relative.txt" in message and str(tmp_path) not in message
+    lookup.side_effect = ValueError(f"Bad input at {root}")
+    assert tools.execute("query_skill", dict(query="test")) == "Error: Bad input at <workspace>"
+    for location in (str(tmp_path / "private"), "/private/files", r"C:\Users\fixture\private"):
+        lookup.side_effect = RuntimeError(f"Cannot open '{location}'")
+        message = tools.execute("query_skill", dict(query="test"))
+        assert message.startswith("Error:") and location not in message
 
 
 def test_commands_are_backend_only_and_bounded(setup, monkeypatch):
@@ -358,7 +511,7 @@ def test_hypothesis_and_finish(setup, tmp_path, outcome):
         ("read_file", {}),
         ("read_file", {"file_path": "a", "start_line": True}),
         ("list_files", {"path": None}),
-        ("search", {"pattern": "a", "key": "extra"}),
+        ("search", {"text": "a", "key": "extra"}),
         ("write_file", {"file_path": "a", "content": 123}),
         ("edit_file", []),
         ("run_command", {"cmd": "sample", "timeout": False}),

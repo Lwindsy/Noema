@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import codecs
 from copy import deepcopy
 from dataclasses import dataclass, fields
+import errno
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import json
@@ -30,6 +31,8 @@ class ToolLimits:
     default_timeout: int = 60
     max_timeout: int = 600
     max_output_bytes: int = 32768
+    max_search_seconds: int = 5
+    max_list_seconds: int = 5
 
     def __post_init__(self):
         for field in fields(self):
@@ -73,23 +76,24 @@ _DEFS = [
     ),
     _tool(
         "search",
-        "Find regex matches in workspace text files. Git metadata and inaccessible files are excluded, and results are bounded.",
+        "Search workspace text files for literal text within each line's byte limit. For regular expressions, use run_command with grep -rnE in the timeout-limited container.",
         dict(
-            pattern=_arg("string", "Regular expression to search for."),
+            text=_arg("string", "Literal text to find, including any punctuation."),
+            ignore_case=_arg("boolean", "Use case-insensitive matching. Defaults to false."),
             path=_DIR,
             include=_arg("string", "Optional filename glob such as *.py."),
         ),
-        ["pattern"],
+        ["text"],
     ),
     _tool(
         "write_file",
-        "Create a file or replace its entire content. Read an existing file first. Stale reads, oversized writes, workflow changes and Git metadata are refused.",
+        "Create a file or replace its entire content. Call record_hypothesis first and read an existing file before writing. Stale reads, oversized writes, workflow changes and Git metadata are refused.",
         dict(file_path=_FILE, content=_arg("string", "Complete UTF-8 content to write.")),
         ["file_path", "content"],
     ),
     _tool(
         "edit_file",
-        "Replace a unique text match in an existing file after reading it. The same workspace, freshness, workflow and size restrictions as write_file apply.",
+        "Replace a unique text match in an existing file after reading it. An active hypothesis from record_hypothesis is required. The same workspace, freshness, workflow and size restrictions as write_file apply.",
         dict(
             file_path=_FILE,
             old_string=_arg("string", "Exact existing text including indentation."),
@@ -173,6 +177,8 @@ def _validate(args, schema, *, validate_values=True):
         kind = prop["type"]
         if kind == "string" and not isinstance(value, str):
             raise ValueError(f"{key} must be a string")
+        if kind == "boolean" and type(value) is not bool:
+            raise ValueError(f"{key} must be a boolean")
         if kind == "integer" and (type(value) is not int or value < 1):
             raise ValueError(f"{key} must be a positive integer")
         if kind == "number" and (type(value) not in (int, float) or not math.isfinite(value) or value <= 0):
@@ -214,14 +220,30 @@ def _version(info):
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
 
 
+class _ScanExpired(Exception):
+    """The traversal reached its monotonic deadline."""
+
+
 class RepairTools:
-    def __init__(self, workspace, state, backend, env, *, test_runner=None, skill_lookup=None, limits=None):
+    def __init__(
+        self,
+        workspace,
+        state,
+        backend,
+        env,
+        *,
+        test_runner=None,
+        skill_lookup=None,
+        limits=None,
+        clock=monotonic,
+    ):
         self.workspace = Path(workspace).resolve(strict=True)
         if not self.workspace.is_dir():
             raise ValueError("Expected a workspace directory")
         self.state, self.backend, self.env = state, backend, env
         self.test_runner, self.skill_lookup = test_runner, skill_lookup
         self.limits = limits if limits is not None else ToolLimits()
+        self._clock = clock
         self.finished = None
         self.calls = []
         self.test_results = []
@@ -242,7 +264,7 @@ class RepairTools:
             return self._execute(name, input)
 
     def _execute(self, name, input):
-        start = monotonic()
+        start = self._clock()
         ok, size = False, 0
         try:
             try:
@@ -254,21 +276,61 @@ class RepairTools:
             if self.finished is not None:
                 raise ValueError("Repair already finished")
             _validate(input, self._schemas[name]["input_schema"], validate_values=name != "record_hypothesis")
+            if name in ("write_file", "edit_file") and not self._has_active_hypothesis():
+                raise ValueError(
+                    "Call record_hypothesis to establish an active hypothesis before modifying files"
+                )
             value = getattr(self, "_" + name)(**input)
             result = value if isinstance(value, str) else _json(value)
             ok = True
         except Exception as exc:
-            result = f"Error: {exc}"
+            result = f"Error: {self._error_detail(exc, name, input)}"
         self.calls.append(
             dict(
                 name=name if isinstance(name, str) else "<invalid>",
                 ok=ok,
-                seconds=monotonic() - start,
+                seconds=self._clock() - start,
                 input_bytes=size,
                 output_bytes=len(result.encode("utf-8", "replace")),
             )
         )
         return result
+
+    def _error_detail(self, exc, name, args):
+        if isinstance(exc, OSError):
+            number = exc.errno
+            reason = (
+                os.strerror(number)
+                if type(number) is int and number in errno.errorcode
+                else "I/O operation failed"
+            )
+            path = args.get("file_path", args.get("path")) if isinstance(args, dict) else None
+            if (
+                isinstance(path, str)
+                and path
+                and not PureWindowsPath(path).anchor
+                and not path.startswith("~")
+            ):
+                return f"{reason}: {path}"
+            return reason
+
+        message = str(exc)
+        for root in (
+            str(self.workspace).replace("\\", "\\\\"),
+            str(self.workspace),
+            self.workspace.as_posix(),
+        ):
+            message = message.replace(root, "<workspace>")
+        # A provider's unstructured diagnostic can contain paths outside the checkout.
+        # Only workspace-qualified path tokens are known to be safe to repeat.
+        masked = re.sub(r"""<workspace>(?:[/\\][^\s'"<>]*)?""", "<workspace>", message)
+        if name in ("run_command", "run_tests", "query_skill"):
+            if "/" in masked or "\\" in masked:
+                return "Tool failed with a path-specific diagnostic"
+            return masked
+        if re.search(r"[A-Za-z]:[\\/]|\\\\|(?<![\w./\\-])/", masked):
+            return "Tool failed with a path-specific diagnostic"
+        return message
 
     def _checked(self, candidate, *, write=False):
         resolved = candidate.resolve()
@@ -398,20 +460,31 @@ class RepairTools:
             text += f"\n[... {omitted} bytes omitted, {last_line - last_shown} additional complete lines ...]"
         return text
 
-    def _entries(self, base, recursive):
+    def _check_time(self, deadline):
+        if self._clock() >= deadline:
+            raise _ScanExpired
+
+    def _entries(self, base, recursive, deadline):
         if not base.is_dir():
             raise ValueError("Expected a directory")
 
         def walk(directory, display, ancestors):
             with self._directory(directory) as fd:
-                names = sorted(os.listdir(fd if fd is not None else directory))
+                names = []
+                with os.scandir(fd if fd is not None else directory) as scan:
+                    for child in scan:
+                        self._check_time(deadline)
+                        names.append(child.name)
+                names.sort()
             for name in names:
+                self._check_time(deadline)
                 entry, relative_entry = directory / name, display / name
                 try:
                     real = self._checked(entry)
                     mode = real.stat().st_mode
                 except (OSError, ValueError, RuntimeError):
                     continue
+                self._check_time(deadline)
                 if stat.S_ISDIR(mode):
                     yield relative_entry, real, True
                     if recursive and real not in ancestors:
@@ -419,9 +492,12 @@ class RepairTools:
                 elif stat.S_ISREG(mode):
                     yield relative_entry, real, False
 
+        self._check_time(deadline)
         yield from walk(base, base, {base})
+        self._check_time(deadline)
 
     def _list_files(self, path=".", pattern=None):
+        deadline = self._clock() + self.limits.max_list_seconds
         base = self._path(path)
         parts = None
         if pattern is not None:
@@ -429,41 +505,66 @@ class RepairTools:
             if ".." in parts:
                 raise ValueError("Glob must stay below its base directory")
         entries = []
-        for entry, _, directory in self._entries(base, parts is not None):
-            if parts is not None and (directory or not _glob(entry.relative_to(base).parts, parts)):
-                continue
-            if len(entries) == self.limits.max_list_entries:
-                return dict(entries=entries, truncated=True)
-            entries.append(entry.relative_to(self.workspace).as_posix() + ("/" if directory else ""))
+        try:
+            for entry, _, directory in self._entries(base, parts is not None, deadline):
+                if parts is not None and (directory or not _glob(entry.relative_to(base).parts, parts)):
+                    continue
+                if len(entries) == self.limits.max_list_entries:
+                    return dict(entries=entries, truncated=True)
+                entries.append(entry.relative_to(self.workspace).as_posix() + ("/" if directory else ""))
+        except _ScanExpired:
+            return dict(entries=entries, truncated=True, reason="time_limit")
         return dict(entries=entries, truncated=False)
 
-    def _search(self, pattern, path=".", include="*"):
-        regex = re.compile(pattern)
+    def _search_lines(self, stream, deadline):
+        limit = self.limits.max_search_line_bytes
+        line_number = 0
+        while True:
+            self._check_time(deadline)
+            raw = stream.readline(limit + 2)  # Room for a full prefix followed by CRLF.
+            if not raw:
+                return
+            line_number += 1
+            content = raw.removesuffix(b"\n").removesuffix(b"\r")
+            prefix = content[:limit]
+            if b"\0" in prefix:
+                return
+            truncated = len(content) > limit
+            line = codecs.getincrementaldecoder("utf-8")().decode(prefix, final=not truncated)
+            yield line_number, line, truncated
+            # Discard the remainder without matching it or allocating a whole line.
+            while raw and not raw.endswith(b"\n"):
+                self._check_time(deadline)
+                raw = stream.readline(65536)
+
+    def _search(self, text, path=".", include="*", ignore_case=False):
+        deadline = self._clock() + self.limits.max_search_seconds
         base = self._path(path)
+        needle = text.casefold() if ignore_case else text
         matches = []
-        for entry, real, directory in self._entries(base, True):
-            if directory or not fnmatchcase(entry.name, include):
-                continue
-            try:
-                with self._open(real) as stream:
-                    for n, raw in enumerate(stream, 1):
-                        if b"\0" in raw:
-                            break
-                        line = raw.decode("utf-8").rstrip("\r\n")
-                        if regex.search(line):
+        try:
+            for entry, real, directory in self._entries(base, True, deadline):
+                if directory or not fnmatchcase(entry.name, include):
+                    continue
+                try:
+                    with self._open(real) as stream:
+                        for n, line, truncated in self._search_lines(stream, deadline):
+                            if needle not in (line.casefold() if ignore_case else line):
+                                continue
                             if len(matches) == self.limits.max_search_results:
                                 return dict(matches=matches, truncated=True)
-                            data = line.encode()
                             matches.append(
                                 dict(
                                     file=entry.relative_to(self.workspace).as_posix(),
                                     line=n,
-                                    text=_prefix(data, self.limits.max_search_line_bytes),
-                                    truncated=len(data) > self.limits.max_search_line_bytes,
+                                    text=line,
+                                    truncated=truncated,
                                 )
                             )
-            except (OSError, UnicodeError):
-                continue
+                except (OSError, UnicodeError):
+                    continue
+        except _ScanExpired:
+            return dict(matches=matches, truncated=True, reason="time_limit")
         return dict(matches=matches, truncated=False)
 
     def _writable(self, path, parent, name):
@@ -565,10 +666,13 @@ class RepairTools:
     def _record_hypothesis(self, **kwargs):
         return self.state.record_hypothesis(**kwargs)
 
+    def _has_active_hypothesis(self):
+        return any(h["status"] == "active" for h in self.state.hypotheses)
+
     def _finish(self, outcome, summary):
         if not summary.strip():
             raise ValueError("Provide a finish summary")
-        if outcome == "submit" and not any(h["status"] == "active" for h in self.state.hypotheses):
+        if outcome == "submit" and not self._has_active_hypothesis():
             raise ValueError("submit requires an active hypothesis")
         self.finished = dict(outcome=outcome, summary=summary)
         return self.finished
