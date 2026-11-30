@@ -22,8 +22,15 @@ class LanguageAdapter(ABC):
     def is_test_file(self, path: str) -> bool:
         return False
 
+    def is_collected_test_file(self, path: str) -> bool:
+        return False
+
     def test_ids(self, source: str) -> set[str] | None:
         return set()
+
+    def test_definitions(self, source: str) -> dict[str, tuple[str | None, int | None]] | None:
+        ids = self.test_ids(source)
+        return None if ids is None else dict.fromkeys(ids, (None, None))
 
     def config_findings(self, path: str, before: str | None, after: str | None) -> list[tuple[str, str]]:
         return []
@@ -33,6 +40,10 @@ class LanguageAdapter(ABC):
 
     def skip_lines(self, source: str) -> list[int]:
         return []
+
+    def skip_sites(self, source: str, hits: list[int]) -> dict[str, list[int]] | None:
+        """Group existing directive hits by owner, or return None for file-level comparison."""
+        return None
 
     def suppression_lines(self, source: str) -> list[int]:
         return []

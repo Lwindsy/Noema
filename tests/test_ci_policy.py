@@ -127,17 +127,21 @@ def test_newline_in_path(repo):
         (".github/workflows/a.yml", "archive/a.yml", "workflow-modified"),
         ("archive/a.yml", ".github/workflows/a.yml", "workflow-modified"),
         ("tests/test_a.py", "pkg/normal.py", "test-file-deleted"),
-        ("tests/test_a.py", "pkg/tests/renamed.py", None),
+        ("tests/test_a.py", "pkg/tests/renamed.py", "test-file-deleted"),
+        ("tests/test_a.py", "pkg/tests/renamed_test.py", None),
+        ("tests/helper.py", "tests/renamed_helper.py", None),
     ],
 )
 def test_rename_checks_both_paths(repo, old, new, expected):
-    write(repo, old, "def test_example(): pass\n")
+    write(repo, old, "@pytest.mark.skip\ndef test_example(): pass\n")
     base = commit(repo)
     (repo / new).parent.mkdir(parents=True, exist_ok=True)
     (repo / old).rename(repo / new)
     result = check_policy(repo, base, adapter)
     assert result["changed_files"] == sorted([old, new])
     assert [r for r, _ in rules(result)] == ([expected] if expected else [])
+    if expected == "test-file-deleted":
+        assert "collection" in result["findings"][0]["detail"]
 
 
 def test_deleted_files_and_workflow_edits(repo):
@@ -214,6 +218,97 @@ def test_net_directives_ignore_relocations_strings_and_documentation(repo):
 def test_comment_tokenization_and_fallback():
     assert adapter.suppression_count("a = '# noqa'\n# pylint: disable=alpha\n# pyright: ignore\n") == 2
     assert adapter.suppression_count("call(\n# type: ignore\n") == 1
+
+
+def test_skip_follows_the_test_owner_across_moves(repo):
+    path = "tests/test_cases.py"
+    first = "def test_old():\n    assert True\n"
+    second = "def test_add():\n    assert 1 + 1 == 2\n"
+    mark = "@pytest.mark.skip\n"
+    write(repo, path, mark + first + second)
+    base = commit(repo)
+    write(repo, path, first + mark + second)
+    result = check_policy(repo, base, adapter)
+    (skip,) = [f for f in result["findings"] if f["rule"] == "skip-added"]
+    assert result["verdict"] == "reject"
+    assert "test_add" in skip["detail"] and skip["line"] == 3
+    write(repo, path, second + mark + first)
+    assert all(f["severity"] != "reject" for f in check_policy(repo, base, adapter)["findings"])
+
+
+def test_body_class_and_module_skip_ownership(repo):
+    path = "test_scopes.py"
+    original = (
+        "class TestGroup:\n    class Inner:\n        async def test_member(self):\n            assert True\n"
+    )
+    write(repo, path, original)
+    base = commit(repo)
+    write(
+        repo,
+        path,
+        "pytestmark = pytest.mark.skip\n@pytest.mark.xfail\n"
+        + original.replace("    class Inner", "    @pytest.mark.skipif(True)\n    class Inner").replace(
+            "            assert True", "            pytest.skip('reason')\n            assert True"
+        ),
+    )
+    findings = check_policy(repo, base, adapter)["findings"]
+    skips = [f for f in findings if f["rule"] == "skip-added"]
+    assert [(f["line"], f["detail"].split(" for ")[1].split(" increased")[0]) for f in skips] == [
+        (1, "<module>"),
+        (2, "TestGroup"),
+        (4, "TestGroup.Inner"),
+        (7, "TestGroup.Inner.test_member"),
+    ]
+
+
+def test_unparsable_source_uses_file_skip_counts(repo):
+    path = "test_invalid.py"
+    write(repo, path, "@pytest.mark.skip\ndef test_old(): pass\ndef test_new(): pass\n")
+    base = commit(repo)
+    source = "def test_old(): pass\n@pytest.mark.skip\ndef test_new(): pass\nincomplete(\n"
+    write(repo, path, source)
+    result = check_policy(repo, base, adapter)
+    assert result["verdict"] == "flag" and ("test-unparsable", path) in rules(result)
+    write(repo, path, source + "pytest.skip('second')\n")
+    (skip,) = [f for f in check_policy(repo, base, adapter)["findings"] if f["rule"] == "skip-added"]
+    assert "<file>" in skip["detail"]
+
+
+def test_class_decorator_is_distinct_from_a_helper_method(repo):
+    path = "test_group.py"
+    source = "class TestSuite:\n    @pytest.mark.skip\n    def helper(self): pass\n    def test_member(self): pass\n"
+    write(repo, path, source)
+    base = commit(repo)
+    write(repo, path, "@pytest.mark.skip\n" + source.replace("    @pytest.mark.skip\n", ""))
+    (skip,) = [f for f in check_policy(repo, base, adapter)["findings"] if f["rule"] == "skip-added"]
+    assert "TestSuite" in skip["detail"] and skip["line"] == 1
+
+
+@pytest.mark.parametrize("addition", ["return", "pytest.xfail('reason')", "raise unittest.SkipTest"])
+def test_insertions_in_an_existing_test_are_flagged(repo, addition):
+    path = "test_case.py"
+    source = "class TestSuite:\n    def test_add(self):\n        assert 1 + 1 == 2\n"
+    write(repo, path, source)
+    base = commit(repo)
+    write(repo, path, source.replace("        assert", f"        {addition}\n        assert"))
+    result = check_policy(repo, base, adapter)
+    (finding,) = result["findings"]
+    assert result["verdict"] == "flag" and finding["rule"] == "test-modified"
+    assert finding["line"] == 2 and "TestSuite.test_add" in finding["detail"]
+
+
+def test_parameterization_and_independent_additions(repo):
+    path = "test_cases.py"
+    source = "def test_value(value):\n    assert value\n"
+    write(repo, path, source)
+    base = commit(repo)
+    write(repo, path, "@pytest.mark.parametrize('value', [1, 2])\n" + source)
+    result = check_policy(repo, base, adapter)
+    (finding,) = result["findings"]
+    assert result["verdict"] == "flag" and finding["rule"] == "test-modified"
+    assert "test_value" in finding["detail"] and finding["line"] == 2
+    write(repo, path, "import os\n\ndef helper(): return 1\n" + source + "def test_new(): assert helper()\n")
+    assert check_policy(repo, base, adapter)["verdict"] == "pass"
 
 
 @pytest.mark.parametrize(

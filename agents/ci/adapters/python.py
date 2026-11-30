@@ -515,7 +515,10 @@ def _same_pytest_failure(summary: _Hit, detail: _Hit) -> bool:
 
 class PythonAdapter(LanguageAdapter):
     is_test_file = staticmethod(python_policy.is_test_file)
+    is_collected_test_file = staticmethod(python_policy.is_collected_test_file)
     test_ids = staticmethod(python_policy.test_ids)
+    test_definitions = staticmethod(python_policy.test_definitions)
+    skip_sites = staticmethod(python_policy.skip_sites)
     config_findings = staticmethod(python_policy.config_findings)
     suppression_lines = staticmethod(python_policy.suppression_lines)
 

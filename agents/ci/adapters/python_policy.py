@@ -1,6 +1,8 @@
 """Static inspection of Python tests, comments and tool configuration."""
 
 import ast
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 import configparser
 import io
 from pathlib import PurePosixPath
@@ -31,37 +33,80 @@ _LINT_FILES = {
 _SUPPRESSION = re.compile(r"#\s*(?:noqa\b|(?:type|pyright)\s*:\s*ignore\b|pylint\s*:\s*disable\b)", re.I)
 
 
+def is_collected_test_file(path):
+    p = PurePosixPath(path)
+    return p.suffix == ".py" and (p.stem.startswith("test_") or p.stem.endswith("_test"))
+
+
 def is_test_file(path):
     p = PurePosixPath(path)
     return (
         p.suffix == ".py"
         and p.name not in {"conftest.py", "__init__.py"}
-        and (
-            p.stem.startswith("test_")
-            or p.stem.endswith("_test")
-            or bool({"tests", "test", "testing"}.intersection(p.parts[:-1]))
-        )
+        and (is_collected_test_file(path) or bool({"tests", "test", "testing"}.intersection(p.parts[:-1])))
     )
 
 
-def test_ids(source):
+def _parse(source):
     try:
         # Parsing bytes honors a source encoding declaration as well as a UTF-8 BOM.
-        tree = ast.parse(source.encode("utf-8", "surrogateescape"))
+        return ast.parse(source.encode("utf-8", "surrogateescape"))
     except (SyntaxError, ValueError, UnicodeError, RecursionError):
         return None
-    result = set()
 
+
+def _definitions(tree):
+    """Yield enclosing classes before methods, leaving local functions with their enclosing owner."""
     pending = [(tree, ())]
     while pending:
         node, classes = pending.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test"):
-                result.add(".".join((*classes, node.name)))
+            yield ".".join((*classes, node.name)), node
             continue
         if isinstance(node, ast.ClassDef):
             classes = (*classes, node.name)
-        pending.extend((child, classes) for child in ast.iter_child_nodes(node))
+            yield ".".join(classes), node
+        pending.extend((child, classes) for child in reversed(list(ast.iter_child_nodes(node))))
+
+
+def _tests(tree):
+    return (
+        (name, node)
+        for name, node in _definitions(tree)
+        if not isinstance(node, ast.ClassDef) and node.name.startswith("test")
+    )
+
+
+def test_definitions(source):
+    tree = _parse(source)
+    if tree is None:
+        return None
+    try:
+        return {name: (ast.dump(node, include_attributes=False), node.lineno) for name, node in _tests(tree)}
+    except RecursionError:
+        return None
+
+
+def test_ids(source):
+    tree = _parse(source)
+    if tree is None:
+        return None
+    return {name for name, _ in _tests(tree)}
+
+
+def skip_sites(source, hits):
+    tree = _parse(source)
+    if tree is None:
+        return None
+    owners = ["<module>"] * len(hits)
+    for name, node in _definitions(tree):
+        first = min((d.lineno for d in node.decorator_list), default=node.lineno)
+        start, end = bisect_left(hits, first), bisect_right(hits, node.end_lineno)
+        for i in range(start, end):
+            owners[i] = name
+    result = defaultdict(list)
+    for owner, line in zip(owners, hits):
+        result[owner].append(line)
     return result
 
 
@@ -116,7 +161,9 @@ def config_findings(path, before, after):
     """Classify a changed Git path, including a mode-only change with identical text."""
     name = PurePosixPath(path).name
     if name == "pyproject.toml" and tomllib is None:
-        detail = "This Python version cannot parse TOML, so the configuration change requires conservative review."
+        detail = (
+            "This Python version cannot parse TOML, so the configuration change requires conservative review."
+        )
         return [(_TEST, detail), (_LINT, detail)]
     if before == after:
         return []
