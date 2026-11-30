@@ -42,8 +42,9 @@ class HostFidelityError(WorkspaceError):
         super().__init__(f"Host cannot represent the failed commit: {details}")
 
 
-def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,), offline: bool = False,
-         timeout: float = GIT_TIMEOUT, binary: bool = False) -> subprocess.CompletedProcess:
+def _git(directory: Path, *args: str, ok: tuple[int, ...] | None = (0,), offline: bool = False,
+         timeout: float = GIT_TIMEOUT, binary: bool = False, extra_env: dict | None = None,
+         input_data=None) -> subprocess.CompletedProcess:
     # Ignore ambient repository selectors, URL rewrites, credential helpers, and netrc.
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
@@ -56,14 +57,17 @@ def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,), offline: bool 
     })
     if offline:
         env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    if extra_env:
+        env.update(extra_env)
     command = ["git", "-c", f"safe.directory={directory.resolve().as_posix()}", *args]
     try:
-        result = subprocess.run(command, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run(command, cwd=directory, env=env, input=input_data,
+                                stdin=subprocess.DEVNULL if input_data is None else None,
                                 capture_output=True, encoding=None if binary else "utf-8",
                                 errors=None if binary else "replace", timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise WorkspaceTimeoutError(f"git {' '.join(args)} timed out after {timeout:g}s") from exc
-    if result.returncode not in ok:
+    if ok is not None and result.returncode not in ok:
         stderr = result.stderr.decode("utf-8", "replace") if binary else result.stderr
         stderr = re.sub(r"(https?://)[^/\s]+@", r"\1[redacted]@", stderr.strip())
         raise WorkspaceError(f"git {' '.join(args)} exited {result.returncode}: {stderr}")
