@@ -1,0 +1,176 @@
+"""Create and verify shallow Git workspaces for offline CI repair."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
+
+from .task import Task
+
+
+DEFAULT_BRANCH = "failure"
+GIT_TIMEOUT = 120
+_ROOT_REFS = {
+    "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD",
+    "AUTO_MERGE", "BISECT_HEAD", "REBASE_HEAD", "MERGE_AUTOSTASH",
+}
+
+
+class WorkspaceError(RuntimeError):
+    """A Git operation failed or the workspace contains unexpected history."""
+
+
+def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+    # Ignore ambient repository selectors, URL rewrites, credential helpers, and netrc.
+    env = {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+    }}
+    env.update({
+        "HOME": os.devnull, "USERPROFILE": os.devnull, "CURL_HOME": os.devnull,
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
+        "GIT_ALLOW_PROTOCOL": "file:https", "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C",
+    })
+    command = ["git", "-c", f"safe.directory={directory.resolve().as_posix()}", *args]
+    try:
+        result = subprocess.run(command, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise WorkspaceError(f"git {' '.join(args)} timed out after {GIT_TIMEOUT}s") from exc
+    if result.returncode not in ok:
+        stderr = re.sub(r"(https?://)[^/\s]+@", r"\1[redacted]@", result.stderr.strip())
+        raise WorkspaceError(f"git {' '.join(args)} exited {result.returncode}: {stderr}")
+    return result
+
+
+def _source_url(task: Task, url: str | None) -> str:
+    if url is None:
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", task.repo, re.ASCII):
+            raise WorkspaceError("Expected a GitHub owner/repository name")
+        url = f"https://github.com/{task.repo}.git"
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise WorkspaceError("Invalid repository URL") from None
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise WorkspaceError("Repository URL must omit credentials, query and fragment")
+    if any(c.isspace() or ord(c) < 32 for c in url) or "\\" in url:
+        raise WorkspaceError("Invalid repository URL")
+    if parts.scheme == "https" and parts.hostname and parts.path:
+        return url
+    if (parts.scheme == "file" and not parts.netloc and parts.path.startswith("/")
+            and not unquote(parts.path).replace("\\", "/").startswith("//")):
+        return url
+    raise WorkspaceError("Expected an anonymous HTTPS or local file URL")
+
+
+def verify_workspace(directory: Path, task: Task, *, branch: str = DEFAULT_BRANCH,
+                     include_parents: bool | None = None) -> None:
+    """Check the entire object store, refs and reflogs against the failed commit."""
+    git_dir = directory / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        raise WorkspaceError("Expected a standalone Git worktree")
+    expected_ref = f"refs/heads/{branch}"
+    if _git(directory, "symbolic-ref", "HEAD").stdout.strip() != expected_ref:
+        raise WorkspaceError("HEAD is not attached to the expected work branch")
+    failed = task.failed_sha.lower()
+    if _git(directory, "rev-parse", "HEAD").stdout.strip() != failed:
+        raise WorkspaceError("HEAD does not point to the failed commit")
+    if _git(directory, "remote").stdout.strip():
+        raise WorkspaceError("Workspace has a configured remote")
+    refs = set(_git(directory, "for-each-ref", "--format=%(refname)").stdout.splitlines())
+    if refs != {expected_ref}:
+        raise WorkspaceError(f"Unexpected refs: {sorted(refs - {expected_ref})}")
+    for path in git_dir.iterdir():
+        if path.name == "HEAD" or not re.fullmatch(r"[A-Z][A-Z0-9_]*", path.name) or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            prefix = stream.read(128)
+        if path.name in _ROOT_REFS or re.match(rb"^(ref: |[0-9a-f]{40}(?:\s|$))", prefix):
+            raise WorkspaceError(f"Unexpected pseudo-ref: {path.name}")
+    for key, expected in (("core.autocrlf", "false"), ("core.longpaths", "true")):
+        value = _git(directory, "config", "--local", "--bool", "--get", key, ok=(0, 1)).stdout.strip()
+        if value != expected:
+            raise WorkspaceError(f"{key} must be set to {expected}")
+    if _git(directory, "cat-file", "-e", task.reference_fix_sha, ok=(0, 1)).returncode == 0:
+        raise WorkspaceError("Reference fix object is present")
+
+    header = _git(directory, "cat-file", "-p", failed).stdout.partition("\n\n")[0]
+    parents = {line[7:] for line in header.splitlines() if line.startswith("parent ")}
+    allowed = {failed} if include_parents is False else {failed, *parents}
+    objects = _git(directory, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+    commits = {line.split()[0] for line in objects.stdout.splitlines() if line.endswith(" commit")}
+    if failed not in commits:
+        raise WorkspaceError("Object store is missing the failed commit")
+    if commits - allowed:
+        raise WorkspaceError(f"Unexpected commit objects: {sorted(commits - allowed)}")
+    if include_parents is True and parents - commits:
+        raise WorkspaceError("Workspace is missing a direct parent of the failed commit")
+    log_oids = {oid.encode("ascii") for oid in commits} | {b"0" * 40}
+    for path in (git_dir / "logs").rglob("*"):
+        if path.is_file():
+            with path.open("rb") as log:
+                for line in log:
+                    oids = line.split(b" ", 2)[:2]
+                    if len(oids) != 2 or not log_oids.issuperset(oids):
+                        raise WorkspaceError(f"Unexpected commit in reflog {path.relative_to(git_dir)}")
+
+
+def _remove_readonly(func, path, exc_info):
+    # Git packfiles can be read-only on Windows.
+    if os.name != "nt" or not isinstance(exc_info[1], PermissionError):
+        raise exc_info[1]
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _publish(stage: Path, directory: Path) -> None:
+    if not directory.exists():
+        stage.rename(directory)
+        return
+    if directory.is_symlink() or not directory.is_dir() or any(directory.iterdir()):
+        raise WorkspaceError("Destination is no longer an empty directory")
+    # Keep an existing empty directory and its permissions. Claim .git first.
+    moved = []
+    try:
+        for entry in sorted(stage.iterdir(), key=lambda path: path.name != ".git"):
+            dest = directory / entry.name
+            if dest.exists() or dest.is_symlink():
+                raise WorkspaceError("Destination changed during checkout")
+            entry.rename(dest)
+            moved.append(dest)
+    except BaseException:
+        for dest in reversed(moved):
+            dest.rename(stage / dest.name)
+        raise
+
+
+def checkout_workspace(task: Task, directory: Path, *, url: str | None = None,
+                       branch: str = DEFAULT_BRANCH, include_parents: bool = True) -> Path:
+    """Publish a verified checkout at a new or empty destination."""
+    source = _source_url(task, url)
+    if directory.is_symlink() or (directory.exists() and
+                                  (not directory.is_dir() or any(directory.iterdir()))):
+        raise WorkspaceError("Destination must be a new or empty directory")
+    parent = directory.resolve().parent
+    parent.mkdir(parents=True, exist_ok=True)
+    stage = parent / f".ci-checkout-{uuid4().hex}"
+    stage.mkdir()
+    try:
+        _git(stage, "init", "--template=", "--initial-branch", branch)
+        _git(stage, "config", "--local", "core.autocrlf", "false")
+        _git(stage, "config", "--local", "core.longpaths", "true")
+        depth = 2 if include_parents else 1
+        _git(stage, "fetch", f"--depth={depth}", "--no-tags", "--no-write-fetch-head",
+             "--no-recurse-submodules", "--", source, task.failed_sha)
+        _git(stage, "checkout", "--no-recurse-submodules", "-b", branch, task.failed_sha, "--")
+        verify_workspace(stage, task, branch=branch, include_parents=include_parents)
+        _publish(stage, directory)
+        return directory
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, onerror=_remove_readonly)
