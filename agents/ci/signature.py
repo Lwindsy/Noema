@@ -31,11 +31,14 @@ _COMMON = (
 
 def failure_signature(tool: str, error_type: str, message: str,
                       rules: tuple[SignatureRule, ...] = ()) -> tuple[str, list[str]]:
+    """Build a single-line lookup key and its variables from the first diagnostic line."""
+    message = next(iter(message.splitlines()), "")
     matches = []
     for match in _QUOTED.finditer(message):
         start = match.start("single") if match["single"] is not None else match.start()
         value = message[start + 1:match.end() - 1]
-        if re.match(_PATH + r"(?=[\w.~@+-])", value) or re.fullmatch(_FILENAME, value):
+        if (re.match(r"[A-Za-z]:[\\/]", value) or re.match(_PATH + r"(?=[\w.~@+-])", value)
+                or re.fullmatch(_FILENAME, value)):
             placeholder = "<PATH>"
         elif _NAME.fullmatch(value):
             placeholder = "<NAME>"
@@ -59,4 +62,5 @@ def failure_signature(tool: str, error_type: str, message: str,
             cursor = end
             previous = placeholder
     parts.append(message[cursor:])
-    return f"{tool}::{error_type}::{''.join(parts)}", variables
+    key = f"{tool}::{error_type}::{''.join(parts)}"
+    return " ".join(key.splitlines()), variables

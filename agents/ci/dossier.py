@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from .adapters import get_adapter
+from .adapters.logblocks import EXIT_STATUS, FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
 from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, primary_error, render_dossier, render_with_stats
 from .logclean import clean_log, runner_line
 from .redact import redact_pem_blocks, redact_text
@@ -28,11 +29,6 @@ _KEYWORD = re.compile(r"\b(?:(?i:errors?|fail(?:ed|ure|ures)?|exceptions?|traceb
                       r"incorrectly sorted)|[A-Z]\w*(?:Error|Exception))\b")
 _BENIGN = re.compile(r"\b(?:0|no)\s+(?:errors?|failures?|failed|exceptions?)\b|--[\w-]+|"
                      r"\bcontinue[-_]on[-_]error\s*:\s*(?:true|false)|\berrors\s*=\s*['\"]ignore['\"]", re.I)
-_STATUS = re.compile(r"(?:error:\s*)?Process completed with exit code -?\d+\.?", re.I)
-_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-_HOOK = re.compile(r"^(.+?)\.{3,}\s*Failed$", re.I)
-_TRACE = re.compile(r"^(?:error:\s*)?(?:(?P<notebook>[\w.]+)\s+)?Traceback \(most recent call last\):?$", re.I)
-_EXCEPTION_LINE = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Z]\w*)(?::.*)?$")
 
 
 def _group(lines, start):
@@ -103,48 +99,23 @@ def _locate(raw):
     return clean_log("\n".join(lines[start:end + 1])), command, code, method, env
 
 
-def _trace_terminal(lines, start, notebook_type):
-    indent = len(lines[start]) - len(lines[start].lstrip())
-    for pos in range(start + 1, len(lines)):
-        body = lines[pos]
-        text = body.strip()
-        if _TRACE.fullmatch(text) or _STATUS.fullmatch(text) or _HUNK.match(body):
-            break
-        if not text or len(body) - len(body.lstrip()) > indent:
-            continue
-        exception = _EXCEPTION_LINE.fullmatch(text.removeprefix("error: "))
-        if exception and (not notebook_type or exception[1] == notebook_type):
-            return pos, exception[1]
-        # Notebook tracebacks also contain unindented frame headings and source.
-        if not notebook_type:
-            break
-    return None
-
 
 def _generic_candidates(lines):
-    old = new = index = 0
+    index = 0
     while index < len(lines):
         pos = index
         line = lines[pos]
         index += 1
-        hunk = _HUNK.match(line) if line.startswith("@@") else None
+        hunk = HUNK_HEADER.match(line) if line.startswith("@@") else None
         if hunk:
-            old, new = (int(size or 1) for size in hunk.groups())
+            index = after_hunk(lines, pos, hunk)
             continue
-        if old or new:
-            if line.startswith("\\ No newline"):
-                continue
-            if line.startswith(("+", "-", " ")):
-                old = max(0, old - int(line[0] != "+"))
-                new = max(0, new - int(line[0] != "-"))
-                continue
-            old = new = 0
         message = line.strip()
-        if line.startswith(("--- ", "+++ ", "@@ ")) or _STATUS.fullmatch(message):
+        if line.startswith(("--- ", "+++ ", "@@ ")) or EXIT_STATUS.fullmatch(message):
             continue
-        trace = _TRACE.fullmatch(message)
+        trace = TRACE_HEADER.fullmatch(message)
         if trace:
-            terminal = _trace_terminal(lines, pos, trace["notebook"])
+            terminal = trace_terminal(lines, pos, trace["notebook"])
             if terminal:
                 end, kind = terminal
                 yield max(pos, end - 6), end + 1, lines[end].strip().removeprefix("error: "), kind, False
@@ -155,7 +126,7 @@ def _generic_candidates(lines):
             continue
         start = max(0, pos - CONTEXT_RADIUS)
         end = min(len(lines), pos + CONTEXT_RADIUS + 1)
-        hook = _HOOK.fullmatch(message) if "..." in message else None
+        hook = FAILED_HOOK.fullmatch(message) if "..." in message else None
         if hook:
             yield start, end, hook[1].rstrip() + " failed", None, False
         elif message.lower().startswith("error:") or _KEYWORD.search(_BENIGN.sub("", line)):

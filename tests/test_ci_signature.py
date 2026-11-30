@@ -13,6 +13,13 @@ def test_names_are_separate_from_signature_and_in_source_order():
     assert failure_signature("pytest", "ImportError", "unexpected import 'alpha'", rules)[0] != a
 
 
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\u2028"])
+def test_only_first_line_contributes_to_key_and_variables(separator):
+    assert failure_signature("tool", "failure", "failed at 3" + separator + "additional detail 9") == (
+        "tool::failure::failed at <N>", ["3"]
+    )
+
+
 def test_paths_numbers_versions_addresses_in_order():
     message = r"at C:\src\demo.py line 31: 4 failures under /tmp/aa on 3.12.1 near 0xA32F"
     sig, values = failure_signature("tool", "failure", message)
@@ -55,3 +62,13 @@ def test_collapse_only_adjacent_identical_placeholders_separated_by_commas():
     sig, values = failure_signature("tool", "failure", "'a', 'b', 2, 3; 5")
     assert sig == "tool::failure::<NAME>, <N>; <N>"
     assert values == ["a", "b", "2", "3", "5"]
+
+
+def test_escaped_windows_drive_path_is_preserved_as_a_variable():
+    path = r"D:\\build agent\\temp\\input.csv"
+    sig, values = failure_signature("python", "OSError", f"could not read '{path}'")
+    assert sig == "python::OSError::could not read <PATH>" and values == [path]
+    assert failure_signature("python", "OSError", r"invalid 'C:\\(cache)\\file'")[0].endswith("invalid <PATH>")
+    assert failure_signature("python", "OSError", r"invalid 'D: label'")[0].endswith("invalid <STR>")
+    assert failure_signature("python", "OSError", r"invalid 'not a path\\n'")[0].endswith("invalid <STR>")
+    assert failure_signature("python", "ValueError", r"input 'hello\\nworld'")[0].endswith("input <STR>")
