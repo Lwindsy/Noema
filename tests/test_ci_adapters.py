@@ -94,7 +94,7 @@ def test_non_errors_are_left_for_the_dossier():
 @pytest.mark.parametrize("name", ["skip", "skipif", "xfail"])
 def test_skip_decorators(name):
     assert find_cheat_patterns([f"  @pytest.mark.{name}(reason='later')"], adapter.cheat_patterns()) == [
-        "@pytest.mark." + name
+        "pytest.mark." + name
     ]
 
 
@@ -104,6 +104,46 @@ def test_skip_call_and_lookalikes():
         "# @pytest.mark.skip\ns = '''pytest.skip(\\n@pytest.mark.xfail'''\n"
         "def my_skip(): pass\nother.pytest.skip()\n@pytest.mark.skipper\ndef ordinary(): pass"
     ) == []
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("        value = 1\n    @pytest.mark.skip(reason='x')\n    def test_a():\n        pass\n", "pytest.mark.skip"),
+    ("    call(a,\n@pytest.mark.skipif(True, reason='x')\ndef test_c(): pass\n", "pytest.mark.skipif"),
+    ("            x = 1\n        pytest.skip('later')\n", "pytest.skip("),
+    ("pytestmark = pytest.mark.skip(reason='x')", "pytest.mark.skip"),
+    ("@pytest.mark.parametrize('a', [pytest.param(1, marks=pytest.mark.xfail)])", "pytest.mark.xfail"),
+])
+def test_skip_markers_in_incomplete_hunks_and_expressions(source, expected):
+    assert find_cheat_patterns(source) == [expected]
+
+
+def test_broken_hunk_keeps_strings_and_comments_opaque():
+    source = ("        value = 1\n    text = '''line one\npytest.skip('text')\n'''\n"
+              "    # pytest.mark.skipif(True)\n    value = 'pytest.mark.xfail'\n"
+              "    pytest.mark.skipper\n    other.pytest.skip()\n    marks = pytest.mark.skip\n")
+    assert find_cheat_patterns(source) == ["pytest.mark.skip"]
+    assert find_cheat_patterns("call(\ns = '''unfinished\n@pytest.mark.skip\n") == []
+
+
+def test_assertion_explanations_are_not_separate_errors():
+    log = ("E   AssertionError: callback mismatch\nE   Expected: callback(1)\n"
+           "E   Actual: callback(2)\nE   Kwargs: {}\nE   Test: tests/test_callback.py\n"
+           "E   Traceback: detail follows\nE   Traceback (most recent call last):")
+    err, = adapter.extract_errors(log)
+    assert (err["error_type"], err["message"]) == ("AssertionError", "callback mismatch")
+
+
+@pytest.mark.parametrize("kind", ["client.StorageFull", "pexpect.exceptions.TIMEOUT", "InvalidLine"])
+def test_custom_exception_class_names_survive(kind):
+    err, = adapter.extract_errors(f"E   {kind}: unavailable")
+    assert (err["error_type"], err["message"]) == (kind, "unavailable")
+
+
+def test_ruff_fix_marker_identifies_tool_and_is_removed_from_message():
+    first, second = adapter.extract_errors("a.py:2:1: I001 [*] imports out of order\nb.py:3:1: I001 imports out of order")
+    assert first["message"] == second["message"] == "imports out of order"
+    assert first["tool"] == second["tool"] == "ruff"
+    assert first["signature"] == second["signature"]
 
 
 @pytest.mark.parametrize(("method", "args"), [("env_spec", ({}, None)), ("related_tests", ([],)), ("run_tests", ([],))])

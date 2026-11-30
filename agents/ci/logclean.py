@@ -3,7 +3,7 @@
 import re
 
 
-_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
 _TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 _MARKER = re.compile(r"^(\s*)##\[([\w-]+)(?: ([^]\n]*))?\]")
 _PROGRESS = re.compile(
@@ -19,7 +19,7 @@ def clean_log(raw: str) -> str:
     Empty group markers and progress rows disappear. An overwritten line keeps its last
     display state. Other lines retain their indentation, order and final LF when present.
     """
-    raw = raw.removeprefix("\ufeff").removeprefix("ï»¿").replace("\r\n", "\n")
+    raw = raw.replace("\r\n", "\n")
     if "\x1b" in raw:
         raw = _ANSI.sub("", raw)
     result = []
@@ -28,6 +28,7 @@ def clean_log(raw: str) -> str:
         overwritten = "\r" in line
         if overwritten:
             line = line.rstrip("\r").rsplit("\r", 1)[-1]
+        line = line.removeprefix("\ufeff").removeprefix("ï»¿")
         line = _TIMESTAMP.sub("", line, count=1)
         marker = _MARKER.match(line) if "##[" in line else None
         if marker:

@@ -18,7 +18,7 @@ _RULES = (
                              r"(?<=distribution found for )|(?<=satisfies the requirement )|"
                              r"(?<=building wheel for )|(?<=::))" + _NAME, re.I), "<NAME>"),
 )
-_SKIPS = tuple(("@", "pytest", ".", "mark", ".", name) for name in ("skip", "skipif", "xfail")) + (
+_SKIPS = tuple(("pytest", ".", "mark", ".", name) for name in ("skip", "skipif", "xfail")) + (
     ("pytest", ".", "skip", "("),
 )
 _LINT = re.compile(r"^(.+?):(\d+):(\d+):\s*([A-Z]+\d{2,4})\s+(.*)$")
@@ -39,24 +39,40 @@ _PIP_ERRORS = (
 )
 _LINTER = re.compile(r"(?<![\w-])(ruff|flake8)(?![\w-])", re.I)
 
+# Scan strings as single tokens even when a diff hunk has inconsistent indentation,
+# unbalanced brackets, or ends before a string's closing delimiter.
+_HUNK_LEXER = re.compile(
+    r"""(?P<triple>'''|"{3})(?:\\[\s\S]|(?!(?P=triple))[^\\])*(?P=triple)?"""
+    r"""|(?P<quote>['"])(?:\\[\s\S]|(?!(?P=quote))[^\\\n\r])*(?P=quote)?"""
+    r"|(?P<comment>\#[^\n\r]*)|\w+|\.\.\.|[^\s]"
+)
+
+
+def _hunk_tokens(source: str) -> list[str]:
+    try:
+        tokens = []
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.ERRORTOKEN and token.string in {"'", '"'}:
+                break
+            if token.type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT, tokenize.NL):
+                tokens.append(token.string)
+        else:
+            return tokens
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return [match[0] for match in _HUNK_LEXER.finditer(source) if match.lastgroup != "comment"]
+
 
 def find_cheat_patterns(added_lines, patterns=_SKIPS) -> list[str]:
     """Match Python token sequences in a contiguous hunk of newly added source."""
     source = added_lines if isinstance(added_lines, str) else "\n".join(s.rstrip("\r\n") for s in added_lines)
-    tokens = []
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT, tokenize.NL):
-                tokens.append(token.string)
-    except (tokenize.TokenError, IndentationError):
-        pass  # An added hunk can end in the middle of a statement.
+    tokens = _hunk_tokens(source)
     matches = []
     for index, token in enumerate(tokens):
         for pattern in patterns:
             if tuple(tokens[index:index + len(pattern)]) != pattern:
                 continue
-            if index and ((token == "@" and tokens[index - 1] not in ("\n", "\r\n"))
-                          or (token == "pytest" and tokens[index - 1] == ".")):
+            if index and token == "pytest" and tokens[index - 1] == ".":
                 continue
             name = "".join(pattern)
             if name not in matches:
@@ -91,7 +107,9 @@ def _pytest_exception(text: str) -> tuple[str, str] | None:
         return parsed
     # Pytest can report domain-specific exception classes without an Error suffix.
     custom = re.match(r"^((?:\w+\.)*[A-Z]\w*):\s*(.*)$", text)
-    return (custom[1], custom[2] or custom[1]) if custom else None
+    if custom and custom[1] not in {"Traceback", "Test", "Expected", "Actual", "Kwargs"}:
+        return custom[1], custom[2] or custom[1]
+    return None
 
 
 def _summary(text: str, index: int) -> _Hit | None:
@@ -149,7 +167,11 @@ def _scan(lines: list[str]):
         if ":" in text:
             lint = _LINT.match(text)
             if lint:
-                yield _Hit(index, linter, lint[4], lint[5], lint[1], int(lint[2]))
+                msg = lint[5]
+                if msg.startswith("[*]"):
+                    linter = "ruff"
+                    msg = msg[3:].lstrip()
+                yield _Hit(index, linter, lint[4], msg, lint[1], int(lint[2]))
                 continue
             mypy = _MYPY.match(text)
             if mypy:

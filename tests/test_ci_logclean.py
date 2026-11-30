@@ -26,3 +26,8 @@ def test_progress_and_overwrites():
 def test_cleaning_preserves_other_lines_and_is_stable():
     raw = "\n  assert percent == '80%'\n\nnot a 2025-02-03T01:02:03Z prefix  \n"
     assert clean_log(raw) == raw == clean_log(clean_log(raw))
+
+
+def test_intermediate_escape_bytes_and_bom_on_later_lines():
+    raw = "first\nï»¿2025-03-04T07:08:09Z \x1b(Bplain\x1b)0\n\ufeff2025-03-04T07:08:10Z end"
+    assert clean_log(raw) == "first\nplain\nend"
