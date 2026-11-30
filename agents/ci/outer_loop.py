@@ -2,6 +2,7 @@
 
 import base64
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from http.client import HTTPException
 import math
@@ -372,12 +373,14 @@ def run_outer_loop(
     first_wait=300,
     early_failure=True,
     deepen_on_rejection=True,
+    push_lock=None,
     clock=time.time,
     sleep=time.sleep,
 ):
     """Push a new candidate and observe its checks using only the evaluation credential.
 
     Supply a unique run_id per attempt. If token is omitted it is read from token_env.
+    An optional per-repository push_lock serializes publishing without blocking other polls.
     Polling intervals and deadlines are in seconds; clock returns Unix time.
     """
     if repository(eval_repo).split("/")[0].casefold() != component(org).casefold():
@@ -403,17 +406,18 @@ def run_outer_loop(
     try:
         _git(scratch, "check-ref-format", "refs/heads/" + branch, offline=True)
         sha = _candidate(scratch, workspace, task, workflow_text, run_id)
-        start = clock()
-        reason = _push(scratch, eval_repo, sha, branch, token)
-        deepened, deepen_seconds = False, 0
-        if reason == "shallow_history" and deepen_on_rejection:
-            begin_fetch = clock()
-            try:
-                deepened = _deepen(scratch, task)
-            except (WorkspaceError, OSError, ValueError):
-                deepened = False
-            deepen_seconds = clock() - begin_fetch
-            reason = _push(scratch, eval_repo, sha, branch, token) if deepened else "deepen_failed"
+        with push_lock if push_lock is not None else nullcontext():
+            start = clock()
+            reason = _push(scratch, eval_repo, sha, branch, token)
+            deepened, deepen_seconds = False, 0
+            if reason == "shallow_history" and deepen_on_rejection:
+                begin_fetch = clock()
+                try:
+                    deepened = _deepen(scratch, task)
+                except (WorkspaceError, OSError, ValueError):
+                    deepened = False
+                deepen_seconds = clock() - begin_fetch
+                reason = _push(scratch, eval_repo, sha, branch, token) if deepened else "deepen_failed"
     finally:
         if os.name == "nt":
             shutil.rmtree(scratch, onerror=_remove_readonly)
