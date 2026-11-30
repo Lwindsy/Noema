@@ -1,5 +1,6 @@
 """Create and verify shallow Git workspaces for offline CI repair."""
 
+import math
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,10 @@ from .task import Task
 
 DEFAULT_BRANCH = "failure"
 GIT_TIMEOUT = 120
+CHECKOUT_TIMEOUT = 1800
+MAX_PATH_EXAMPLES = 6
+_WINDOWS_ILLEGAL = re.compile(r'[<>:"|?*\\\x00-\x1f]')
+_WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.ASCII | re.I)
 _ROOT_REFS = {
     "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD",
     "AUTO_MERGE", "BISECT_HEAD", "REBASE_HEAD", "MERGE_AUTOSTASH",
@@ -24,7 +29,21 @@ class WorkspaceError(RuntimeError):
     """A Git operation failed or the workspace contains unexpected history."""
 
 
-def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,), offline: bool = False) -> subprocess.CompletedProcess:
+class WorkspaceTimeoutError(WorkspaceError):
+    """A Git command exceeded the configured time limit."""
+
+
+class HostFidelityError(WorkspaceError):
+    """The host cannot represent the tree; reasons contain kinds and bounded example paths."""
+
+    def __init__(self, reasons: list[dict]):
+        self.reasons = reasons
+        details = "; ".join(f"{r['kind']}: {r['paths']!r}" for r in reasons)
+        super().__init__(f"Host cannot represent the failed commit: {details}")
+
+
+def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,), offline: bool = False,
+         timeout: float = GIT_TIMEOUT, binary: bool = False) -> subprocess.CompletedProcess:
     # Ignore ambient repository selectors, URL rewrites, credential helpers, and netrc.
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
@@ -40,11 +59,13 @@ def _git(directory: Path, *args: str, ok: tuple[int, ...] = (0,), offline: bool 
     command = ["git", "-c", f"safe.directory={directory.resolve().as_posix()}", *args]
     try:
         result = subprocess.run(command, cwd=directory, env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
+                                capture_output=True, encoding=None if binary else "utf-8",
+                                errors=None if binary else "replace", timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise WorkspaceError(f"git {' '.join(args)} timed out after {GIT_TIMEOUT}s") from exc
+        raise WorkspaceTimeoutError(f"git {' '.join(args)} timed out after {timeout:g}s") from exc
     if result.returncode not in ok:
-        stderr = re.sub(r"(https?://)[^/\s]+@", r"\1[redacted]@", result.stderr.strip())
+        stderr = result.stderr.decode("utf-8", "replace") if binary else result.stderr
+        stderr = re.sub(r"(https?://)[^/\s]+@", r"\1[redacted]@", stderr.strip())
         raise WorkspaceError(f"git {' '.join(args)} exited {result.returncode}: {stderr}")
     return result
 
@@ -130,11 +151,80 @@ def _remove_readonly(func, path, exc_info):
     func(path)
 
 
+def _supports_symlinks(directory: Path) -> bool:
+    link = directory / f".ci-link-{uuid4().hex}"
+    try:
+        link.symlink_to(".git/HEAD")
+    except (OSError, NotImplementedError):
+        return False
+    try:
+        return link.is_symlink()
+    finally:
+        link.unlink()
+
+
+def _case_sensitive(directory: Path) -> bool:
+    probe = directory / f".ci-case-{uuid4().hex}"
+    probe.touch(exist_ok=False)
+    try:
+        return not probe.with_name(probe.name.upper()).exists()
+    finally:
+        probe.unlink()
+
+
+def _invalid_windows_path(path: str) -> bool:
+    return any(part.endswith((".", " ")) or _WINDOWS_ILLEGAL.search(part)
+               or _WINDOWS_DEVICE.fullmatch(part.partition(".")[0].rstrip(" "))
+               for part in path.split("/"))
+
+
+def _check_tree(tree: bytes, *, symlinks: bool, case_sensitive: bool, windows: bool) -> None:
+    unsupported = []
+    collisions = []
+    invalid = []
+    seen = {}
+    # -t includes directory entries, so sibling directories and file/directory
+    # collisions are checked even when their descendant filenames differ.
+    for entry in tree.split(b"\0"):
+        if not entry:
+            continue
+        meta, raw_path = entry.split(b"\t", 1)
+        path = raw_path.decode("utf-8", "surrogateescape")
+        if not symlinks and meta.startswith(b"120000 ") and len(unsupported) < MAX_PATH_EXAMPLES:
+            unsupported.append(path)
+        if not case_sensitive and len(collisions) < MAX_PATH_EXAMPLES:
+            previous = seen.setdefault(path.casefold(), path)
+            if previous != path:
+                collisions.extend([previous, path])
+        if windows and len(invalid) < MAX_PATH_EXAMPLES and _invalid_windows_path(path):
+            invalid.append(path)
+    reasons = [{"kind": kind, "paths": paths} for kind, paths in (
+        ("symlinks", unsupported), ("case_collision", collisions), ("windows_name", invalid)
+    ) if paths]
+    if reasons:
+        raise HostFidelityError(reasons)
+
+
+def _check_host_tree(stage: Path, failed_sha: str, destination: Path) -> None:
+    tree = _git(stage, "ls-tree", "-r", "-t", "-z", "--full-tree", failed_sha, binary=True).stdout
+    symlinks = _supports_symlinks(stage)
+    case_sensitive = _case_sensitive(stage)
+    if destination.exists():
+        symlinks = symlinks and _supports_symlinks(destination)
+        case_sensitive = case_sensitive and _case_sensitive(destination)
+    _check_tree(tree, symlinks=symlinks, case_sensitive=case_sensitive, windows=os.name == "nt")
+    if symlinks:
+        _git(stage, "config", "--local", "core.symlinks", "true")
+
+
 def _publish(stage: Path, directory: Path) -> None:
     if not directory.exists():
         stage.rename(directory)
         return
-    if directory.is_symlink() or not directory.is_dir() or any(directory.iterdir()):
+    if directory.is_symlink() or not directory.is_dir():
+        raise WorkspaceError("Destination is no longer an empty directory")
+    allowed_entry = stage.name if stage.parent == directory.resolve() else None
+    if any(p.name != allowed_entry for p in directory.iterdir()):
         raise WorkspaceError("Destination is no longer an empty directory")
     # Keep an existing empty directory and its permissions. Claim .git first.
     moved = []
@@ -152,13 +242,17 @@ def _publish(stage: Path, directory: Path) -> None:
 
 
 def checkout_workspace(task: Task, directory: Path, *, url: str | None = None,
-                       branch: str = DEFAULT_BRANCH, include_parents: bool = True) -> Path:
-    """Publish a verified checkout at a new or empty destination."""
+                       branch: str = DEFAULT_BRANCH, include_parents: bool = True,
+                       timeout: float = CHECKOUT_TIMEOUT) -> Path:
+    """Publish a faithful, verified checkout. The extended timeout applies only to fetch and checkout."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
     source = _source_url(task, url)
     if directory.is_symlink() or (directory.exists() and
                                   (not directory.is_dir() or any(directory.iterdir()))):
         raise WorkspaceError("Destination must be a new or empty directory")
-    parent = directory.resolve().parent
+    # An existing destination may have different filesystem capabilities from its parent.
+    parent = directory.resolve() if directory.exists() else directory.resolve().parent
     parent.mkdir(parents=True, exist_ok=True)
     stage = parent / f".ci-checkout-{uuid4().hex}"
     stage.mkdir()
@@ -168,8 +262,12 @@ def checkout_workspace(task: Task, directory: Path, *, url: str | None = None,
         _git(stage, "config", "--local", "core.longpaths", "true")
         depth = 2 if include_parents else 1
         _git(stage, "fetch", f"--depth={depth}", "--no-tags", "--no-write-fetch-head",
-             "--no-recurse-submodules", "--", source, task.failed_sha)
-        _git(stage, "checkout", "--no-recurse-submodules", "-b", branch, task.failed_sha, "--")
+             "--no-recurse-submodules", "--", source, task.failed_sha, timeout=timeout)
+        _check_host_tree(stage, task.failed_sha, directory)
+        _git(stage, "checkout", "--no-recurse-submodules", "-b", branch, task.failed_sha, "--", timeout=timeout)
+        status = _git(stage, "status", "--porcelain", "--untracked-files=all").stdout
+        if status:
+            raise WorkspaceError("Dirty worktree after checkout:\n" + "\n".join(status.splitlines()[:MAX_PATH_EXAMPLES]))
         verify_workspace(stage, task, branch=branch, include_parents=include_parents)
         _publish(stage, directory)
         return directory
