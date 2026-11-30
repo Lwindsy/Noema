@@ -51,9 +51,11 @@ def check(status="completed", conclusion="success", name="job", **extra):
 )
 def test_failure_conclusions(bad):
     rows = [check(conclusion=bad), check("queued", None)]
-    assert outer.check_verdict(rows, 0) == "failed"
+    assert outer.check_verdict(rows, 0) == ("failed" if bad == "failure" else None)
     assert outer.check_verdict(rows, 0, early_failure=False) is None
-    assert outer.check_verdict(rows[:1], 0, workflow_runs=[check()], early_failure=False) == "failed"
+    assert outer.check_verdict(rows[:1], 0, workflow_runs=[check()], early_failure=False) == (
+        "failed" if bad == "failure" else "infra"
+    )
 
 
 def test_check_verdict_no_signal_success_and_timeout():
@@ -172,6 +174,7 @@ def run(
     clock = Clock()
 
     def dispatch(method, path, *args):
+        assert method == "GET" and "/cancel" not in path
         if "/jobs?" in path:
             return jobs(method, path, *args) if jobs else (200, {}, {"jobs": []})
         if "/actions/runs?" in path:
@@ -590,6 +593,112 @@ def test_missing_reusable_workflow_preserves_workspace(repos):
     assert before == snapshot(work) and not list(work.parent.glob(".noema-eval-*"))
 
 
+def observe_timeline(workflows, checks, jobs=lambda t: [], **kwargs):
+    clock = Clock()
+    start = clock()
+    requests = []
+
+    def exchange(method, path, *args):
+        assert method == "GET" and "/cancel" not in path
+        requests.append((clock() - start, path))
+        if "/jobs?" in path:
+            return 200, {}, {"jobs": jobs(clock() - start)}
+        if "/actions/runs?" in path:
+            rows = workflows(clock() - start)
+            return (404, {}, {}) if rows is None else (200, {}, {"workflow_runs": rows})
+        return 200, {}, {"check_runs": checks(clock() - start)}
+
+    result = outer.observe_commit(
+        "eval/demo",
+        "b" * 40,
+        token="fixture",
+        clock=clock,
+        sleep=clock.sleep,
+        api=GitHubAPI("fixture", exchange=exchange, clock=clock, sleep=clock.sleep),
+        **kwargs,
+    )
+    return result, requests
+
+
+def test_five_hour_run_with_adaptive_polling_and_no_deadline():
+    def runs(t):
+        if t < 10800:
+            return [check("queued", None, id=1)]
+        if t < 18000:
+            return [check("in_progress", None, id=1)]
+        return [check(id=1)]
+
+    result, requests = observe_timeline(
+        runs, lambda t: [check()] if t >= 18000 else [], timeout=60, interval=30
+    )
+    times = [t for t, path in requests if "/actions/runs?" in path]
+    assert result["verdict"] == "passed" and times[-1] >= 18000
+    assert len(times) == result["polls"] < 200
+    assert {b - a for a, b in zip(times, times[1:])} == {30, 60, 120}
+
+
+def test_unresolved_checks_get_fresh_timeout_after_queue():
+    result, _ = observe_timeline(
+        lambda t: [check("waiting", None, id=9)] if t < 100 else [check(id=9)],
+        lambda t: [check("queued", None)],
+        interval=5,
+        timeout=10,
+    )
+    assert (result["verdict"], result["elapsed_seconds"]) == ("timeout", 110)
+
+
+@pytest.mark.parametrize(
+    "conclusion", ["cancelled", "timed_out", "startup_failure", "stale", "action_required"]
+)
+def test_github_infrastructure_reason_and_failure_priority(conclusion):
+    runs = lambda t: [check(conclusion=conclusion, id=1)]
+    result, _ = observe_timeline(runs, lambda t: [check(conclusion=conclusion)])
+    assert (result["verdict"], result["reason"]) == ("infra", "github_" + conclusion)
+    result, _ = observe_timeline(
+        runs,
+        lambda t: [check(conclusion=conclusion)],
+        lambda t: [check(conclusion="failure"), check(conclusion="cancelled")],
+    )
+    assert (result["verdict"], result["reason"]) == ("failed", None)
+
+
+@pytest.mark.parametrize("gone", [[], None])
+def test_observed_run_disappears(gone):
+    result, _ = observe_timeline(lambda t: [check("requested", None, id=5)] if t == 0 else gone, lambda t: [])
+    assert (result["verdict"], result["reason"]) == ("infra", "run_missing")
+
+
+def test_reattached_sha_with_no_run_is_missing_on_first_read():
+    result, requests = observe_timeline(lambda t: [], lambda t: [], reattach=True)
+    assert (result["verdict"], result["reason"], result["polls"]) == ("infra", "run_missing", 1)
+    assert len(requests) == 1 and "head_sha=" in requests[0][1]
+
+
+def test_completed_run_uses_jobs_when_checks_lag_and_ranks_infra_reasons():
+    result, _ = observe_timeline(
+        lambda t: [check(id=1)], lambda t: [], lambda t: [check(conclusion="failure")], timeout=3, interval=1
+    )
+    assert result["verdict"] == "failed"
+    result, _ = observe_timeline(
+        lambda t: [check(conclusion="stale", id=1)],
+        lambda t: [check(conclusion="timed_out")],
+        lambda t: [check(conclusion="cancelled")],
+    )
+    assert (result["verdict"], result["reason"]) == ("infra", "github_cancelled")
+
+
+@pytest.mark.parametrize("finish,expected", [(8, "pending"), (2, "passed")])
+def test_detach_only_an_active_run(finish, expected):
+    result, _ = observe_timeline(
+        lambda t: [check("pending", None, id=5)] if t < finish else [check(id=5)],
+        lambda t: [check()],
+        interval=2,
+        detach_after=5,
+        timeout=2,
+    )
+    assert result["verdict"] == expected and result["workflow_runs"][0]["id"] == 5
+
+
 def observe(exchange, *, timeout=10, first_wait=3):
     clock = Clock()
     api = GitHubAPI("dummy-only", exchange=exchange, clock=clock, sleep=clock.sleep)
@@ -633,8 +742,8 @@ def test_needs_workflow_barrier_and_workflow_pages(repos):
     [
         ([], [check()], 5, None),
         ([check("queued", None)], [], 5, None),
-        ([check()], [], 0, "no_signal"),
-        ([check(conclusion="startup_failure")], [], 0, "failed"),
+        ([check()], [], 0, None),
+        ([check(conclusion="startup_failure")], [], 0, "infra"),
         ([check()], [check(conclusion="neutral")], 0, "no_signal"),
         ([check("in_progress", None)], [check(conclusion="failure")], 0, "failed"),
     ],

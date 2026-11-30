@@ -484,7 +484,7 @@ def test_concurrent_tasks_serialize_only_same_fork_pushes(tmp_path, monkeypatch)
 
     monkeypatch.setattr(outer_loop, "_candidate", lambda *a: "a" * 40)
     monkeypatch.setattr(outer_loop, "_push", push)
-    monkeypatch.setattr(outer_loop, "_observe", lambda *a: ("passed", None, [], [], None, 1, 0))
+    monkeypatch.setattr(outer_loop, "_observe", lambda *a, **kw: ("passed", None, [], [], None, 1, 0))
     path = pilot.run_pilot(**args, workers=3)
     result = rows(path)
     assert len(result) == len({r["task_id"] for r in result}) == 3
@@ -784,8 +784,11 @@ def test_reference_scope_counts_workflow_renamed_out(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("flags", "expected"),
     [
-        ([], (30, 3600, 300)),
-        (["--poll-interval", "7", "--poll-timeout", "9000", "--first-wait", "42"], (7, 9000, 42)),
+        ([], (30, 3600, 300, 0)),
+        (
+            ["--poll-interval", "7", "--poll-timeout", "9000", "--first-wait", "42", "--detach-after", "51"],
+            (7, 9000, 42, 51),
+        ),
     ],
 )
 def test_run_passes_polling_limits_to_both_arms(integration, tmp_path, monkeypatch, flags, expected):
@@ -796,7 +799,7 @@ def test_run_passes_polling_limits_to_both_arms(integration, tmp_path, monkeypat
     calls = []
 
     def observe(*args, **kw):
-        calls.append((kw["interval"], kw["timeout"], kw["first_wait"]))
+        calls.append((kw["interval"], kw["timeout"], kw["first_wait"], kw["detach_after"]))
         assert kw["early_failure"] == bool(flags)
         assert kw["runner_map"] == ({"custom": "self-hosted", "other": "ubuntu-22.04"} if flags else {})
         return {"verdict": "passed"}
@@ -944,6 +947,152 @@ def test_legacy_baseline_row_without_job_metadata(tmp_path):
         assert detail["arms"][arm]["jobs"] == {"lint": "unknown"}
         assert detail["arms"][arm]["target_jobs_fixed"] is None
     assert detail["arms"]["patch"]["strict_pass"] is True
+
+
+def test_detached_repair_continues_to_baseline(integration, monkeypatch):
+    args, _, _ = integration
+    expected = iter(["pending", "passed"])
+
+    def observe(task, work, workflow, target, run_id, **options):
+        assert options["detach_after"] == 10
+        return dict(
+            verdict=next(expected),
+            sha="a" * 40,
+            eval_repo=target,
+            branch=run_id,
+            workflow_runs=[dict(id=4, status="in_progress")],
+        )
+
+    monkeypatch.setattr(pilot, "run_outer_loop", observe)
+    (row,) = rows(pilot.run_pilot(**args, with_baseline=True, detach_after=10))
+    assert row["verdict"] == "pending" and row["baseline"]["verdict"] == "passed"
+    assert row["sha"] and row["eval_repo"] and row["branch"] and row["workflow_runs"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
+    monkeypatch.setenv("FIXTURE_EVAL", SECRET)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected checkout or push")
+
+    monkeypatch.setattr(pilot, "checkout_workspace", forbidden)
+    monkeypatch.setattr(outer_loop, "_push", forbidden)
+    calls = []
+
+    def exchange(method, path, *args):
+        assert method == "GET" and "/cancel" not in path
+        calls.append(path)
+        if "/actions/runs?" in path:
+            return 200, {}, {"workflow_runs": [dict(id=1, status="completed", conclusion="success")]}
+        if "/jobs?" in path:
+            return (
+                200,
+                {},
+                {
+                    "jobs": [
+                        dict(name="check", status="completed", conclusion="success", labels=["ubuntu-24.04"])
+                    ]
+                },
+            )
+        return (
+            200,
+            {},
+            {
+                "check_runs": [
+                    dict(
+                        name="check",
+                        status="completed",
+                        conclusion="failure" if "b" * 40 in path else "success",
+                    )
+                ]
+            },
+        )
+
+    monkeypatch.setattr(
+        outer_loop, "GitHubAPI", lambda token, **kw: GitHubAPI(token, exchange=exchange, **kw)
+    )
+    path = tmp_path / "results.jsonl"
+    primary = dict(
+        verdict="timeout",
+        eval_repo="eval/demo",
+        sha="a" * 40,
+        branch="repair",
+        checks=[dict(name="[REDACTED]")],
+    )
+    base = dict(primary, sha="b" * 40, branch="baseline", verdict="timeout" if legacy else "pending")
+    row = dict(primary, task_id="id", repo="up/demo", attempt="original", baseline=base)
+    if not legacy:
+        row["arms"] = dict(commit=primary, patch=dict(verdict="apply_failed"), baseline=base)
+    path.write_text(
+        json.dumps(dict(row, attempt="superseded")) + "\n" + json.dumps(row) + "\n", encoding="utf-8"
+    )
+    cmd = [
+        "pilot",
+        "reattach",
+        "--results-dir",
+        str(tmp_path),
+        "--eval-token-env",
+        "FIXTURE_EVAL",
+        "--workers",
+        "16",
+    ]
+    assert cli.main(cmd) == 0
+    records = rows(path)
+    assert len(records) == 3
+    update = records[-1]
+    label = "patch" if legacy else "commit"
+    assert update["attempt"] == "original" and update["verdict"] == "passed"
+    assert update["reattached"] == [label, "baseline"] and update["reattached_from"] == "timeout"
+    assert update["baseline"] == update["arms"]["baseline"] and update["baseline"]["verdict"] == "failed"
+    assert update["runner_labels"] == ["ubuntu-24.04"] and update["arms"][label]["jobs"]
+    assert update["checks"][0]["name"] == "[REDACTED]"
+    if not legacy:
+        assert update["arms"]["patch"] == row["arms"]["patch"]
+    assert len(calls) == 6 and all(any("head_sha=" + sha * 40 in p for p in calls) for sha in "ab")
+    assert cli.main(cmd) == 0 and rows(path) == records and len(calls) == 6
+    with pilot._batch_lock(tmp_path / ".pilot.lock"), pytest.raises(ValueError, match="Another pilot"):
+        pilot.reattach(tmp_path, verdicts=["passed"], token_env="FIXTURE_EVAL")
+
+
+def test_reattach_interrupted_then_resumed(tmp_path, monkeypatch):
+    path = tmp_path / "results.jsonl"
+    data = [
+        dict(task_id=k, repo="up/demo", attempt=k, verdict="timeout", eval_repo="eval/demo", sha=k * 40)
+        for k in ("a", "b")
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in data), encoding="utf-8")
+    monkeypatch.setenv("FIXTURE_EVAL", SECRET)
+    calls = []
+
+    def observe(repo, sha, **kw):
+        calls.append(sha[0])
+        if calls == ["a", "b"]:
+            raise KeyboardInterrupt
+        return dict(verdict="infra", reason="run_missing", jobs=None)
+
+    monkeypatch.setattr(pilot, "observe_commit", observe)
+    with pytest.raises(KeyboardInterrupt):
+        pilot.reattach(tmp_path, workers=1, token_env="FIXTURE_EVAL")
+    assert len(rows(path)) == 3
+    pilot.reattach(tmp_path, workers=1, token_env="FIXTURE_EVAL")
+    assert calls == ["a", "b", "b"] and len(rows(path)) == 4
+
+
+def test_report_pending_and_infra_populations(tmp_path):
+    path = tmp_path / "results.jsonl"
+    data = [
+        dict(task_id=k, repo="up/demo", verdict=v, reason=r)
+        for k, v, r in [("a", "passed", None), ("b", "pending", None), ("c", "infra", "github_cancelled")]
+    ]
+    data[0]["baseline"] = dict(verdict="pending")
+    path.write_text("".join(json.dumps(r) + "\n" for r in data), encoding="utf-8")
+    summary = pilot.write_report(path, tmp_path / "out")
+    assert summary["overall"]["total"] == 2 and summary["adjusted"]["total"] == 1
+    assert summary["pending_arms"] == {"patch": 1, "baseline": 1} and summary["pending"] == 1
+    assert summary["infra_reasons"] == {"github_cancelled": 1}
+    assert summary["effective_rates"]["primary"]["strict"]["total"] == 1
+    assert "| github_cancelled | 1 |" in (tmp_path / "out/report.md").read_text(encoding="utf-8")
 
 
 def test_incomplete_job_evidence():
