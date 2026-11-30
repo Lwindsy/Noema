@@ -24,7 +24,7 @@ CATEGORIES = (
     "usable", "baseline_passed", "baseline_other_failure", "fix_failed",
     "fix_unavailable", "not_runnable", "infra",
 )
-RETRYABLE = {"api_error", "timeout", "no_signal", "error"}
+RETRYABLE = {"api_error", "infra", "timeout", "no_signal", "error"}
 LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
 
 
@@ -329,11 +329,8 @@ def run(args) -> None:
                                 token, api, args, polling)
                 row.update(task_id=task.id, split=task.split,
                            elapsed_seconds=round(time.monotonic() - started, 2))
-                payload = json.dumps(pilot._safe(row, token), ensure_ascii=False) + "\n"
-                with write_lock, path.open("ab") as stream:
-                    stream.write(payload.encode("utf-8"))
-                    stream.flush()
-                    os.fsync(stream.fileno())
+                with write_lock:
+                    pilot._append_row(path, pilot._safe(row, token))
                     completed += 1
                     print(f"{args.split} {completed}/{len(pending)} {task.id} {row['category']}", flush=True)
             finally:

@@ -61,7 +61,7 @@ def test_validity_categories(baseline, fix, reproduced, expected):
     ("success", "skipped", "passed"),
     ("success", "neutral", "failed"),
     ("neutral", "success", "failed"),
-    ("cancelled", "cancelled", "api_error"),
+    ("cancelled", "cancelled", "infra"),
 ])
 def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatch, conclusion, job_conclusion, expected):
     workspace = tmp_path / "checkout"
@@ -125,12 +125,13 @@ def test_queued_and_running_workflows_have_no_local_deadline(monkeypatch):
 
     monkeypatch.setattr(outer_loop, "_pages", pages)
     api.request.side_effect = lambda *a, **k: run()
-    result = outer_loop._observe_validity(
-        api, "noema-ci-eval/project", "sha", lambda: now[0], sleep, 30, 600,
-        dict(checkpoint=Mock(), set_queued=Mock()),
+    result = outer_loop.observe_commit(
+        "noema-ci-eval/project", "c" * 40, token="mock-token", api=api,
+        clock=lambda: now[0], sleep=sleep, interval=30, first_wait=600,
+        validity=dict(checkpoint=Mock(), set_queued=Mock()),
     )
-    assert result[0] == "passed" and result[-1] >= 12000
-    assert result[-3] < 200
+    assert result["verdict"] == "passed" and result["queued_seconds"] >= 12000
+    assert result["polls"] < 200
 
 
 def test_observe_saved_run_does_not_push(task, monkeypatch):
