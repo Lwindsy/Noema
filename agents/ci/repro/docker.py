@@ -130,8 +130,8 @@ class DockerBackend(ReproBackend):
     """Use a dedicated checkout and one disposable container per prepare call.
 
     Image priority is constructor override, task.env.image, then DEFAULT_IMAGE. Network
-    defaults to Docker's bridge; W2 will tighten network access. Commands on one Env
-    run sequentially: a timeout restarts the container, killing all its processes.
+    defaults to Docker's bridge. Setup mode can detach and reattach that network.
+    Commands on one Env run sequentially. A timeout restarts the container, killing all its processes.
     POSIX commands use the host UID:GID. HOME=/tmp allows user installs; only the
     repository-specific pip cache mount needs a one-time ownership adjustment.
     Missing images are pulled separately with a configurable 900-second default timeout.
@@ -142,8 +142,8 @@ class DockerBackend(ReproBackend):
                  environment: Mapping[str, str] | None = None, pids_limit: int = 256,
                  memory: str = "2g", cpus: float = 2, max_output_bytes: int = 1024 * 1024,
                  pull_timeout: float = DEFAULT_PULL_TIMEOUT):
-        if network not in {"bridge", "none"}:
-            raise ValueError("network must be bridge or none")
+        if network not in {"bridge", "none", "setup"}:
+            raise ValueError("network must be bridge, none or setup")
         if pids_limit < 1 or cpus <= 0 or not math.isfinite(cpus) or max_output_bytes < 0:
             raise ValueError("Expected positive resource limits and a non-negative output limit")
         if not re.fullmatch(r"[1-9]\d*[bkmg]?", memory, re.I):
@@ -159,6 +159,7 @@ class DockerBackend(ReproBackend):
         self.max_output_bytes = max_output_bytes
         self.pull_timeout = pull_timeout
         self._lock = Lock()
+        self._connected = {}
         self._exec_env = []
         for name, value in (environment or {}).items():
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or _SECRET_NAME.search(name):
@@ -184,7 +185,7 @@ class DockerBackend(ReproBackend):
         instance_label = f"noema-ci-instance={instance}"
         create = (
             "create", "--pull=never", "--name", name, "--label", CONTAINER_LABEL, "--label", instance_label, "--user", user,
-            "--network", self.network, "--security-opt", "no-new-privileges",
+            "--network", "bridge" if self.network == "setup" else self.network, "--security-opt", "no-new-privileges",
             "--pids-limit", str(self.pids_limit), "--memory", self.memory, "--cpus", str(self.cpus),
             "--mount", _bind_mount(checkout),
             "--mount", f"type=volume,source={cache_volume(task.repo)},target={CACHE_DIR},volume-nocopy",
@@ -211,13 +212,50 @@ class DockerBackend(ReproBackend):
             # rm --volumes removes only anonymous volumes, leaving the named cache intact.
             _remove(container_id, discard_anonymous=True)
             raise
+        if self.network == "setup":
+            with self._lock:
+                self._connected[container_id] = True
         return env
 
-    def run(self, env: Env, cmd: str, timeout: float, *, root: bool = False) -> tuple[int, str]:
-        """Use root=True for trusted system setup. Restore POSIX ownership before returning any exit code."""
+    def _network_state(self, env):
+        if self.network != "setup":
+            return self.network == "bridge"
+        cid = env.container_id
+        if cid not in self._connected:
+            raise DockerError("Setup container unavailable or network transition incomplete")
+        if self._connected[cid] is None:
+            networks = json.loads(_control("inspect", "--format", "{{json .NetworkSettings.Networks}}", cid))
+            if set(networks) - {"bridge", "none"}:
+                raise DockerError("Unexpected container network")
+            self._connected[cid] = "bridge" in networks
+        return self._connected[cid]
+
+    def _set_network(self, env, connected):
+        with self._lock:
+            if self.network != "setup":
+                raise DockerError("Network switching requires setup mode")
+            if self._network_state(env) != connected:
+                cid = env.container_id
+                # If the switch is interrupted, allow cleanup but no further commands.
+                del self._connected[cid]
+                _control("network", "connect" if connected else "disconnect", "bridge", cid)
+                self._connected[cid] = connected
+
+    def online(self, env):
+        self._set_network(env, True)
+
+    def offline(self, env):
+        self._set_network(env, False)
+
+    def run(self, env: Env, cmd: str, timeout: float, *, root: bool = False,
+            network: bool | None = None) -> tuple[int, str]:
+        """Commands default to offline except in legacy bridge mode. Use root=True for trusted setup."""
         if timeout <= 0 or not math.isfinite(timeout):
             raise ValueError("timeout must be positive and finite")
         with self._lock:
+            requested = self.network == "bridge" if network is None else network
+            if requested is not self._network_state(env):
+                raise DockerError("Command network declaration does not match container state")
             return self._exec(env, cmd, timeout, root)
 
     def _exec(self, env: Env, cmd: str, timeout: float, root: bool) -> tuple[int, str]:
@@ -253,6 +291,8 @@ class DockerBackend(ReproBackend):
         def stop_execution():
             proc.kill()
             proc.wait(timeout=CONTROL_TIMEOUT)
+            if self.network == "setup":
+                self._connected[env.container_id] = None
             _control("restart", "--time", "0", env.container_id)
 
         try:
@@ -289,3 +329,4 @@ class DockerBackend(ReproBackend):
     def cleanup(self, env: Env) -> None:
         with self._lock:
             _remove(env.container_id)
+            self._connected.pop(env.container_id, None)

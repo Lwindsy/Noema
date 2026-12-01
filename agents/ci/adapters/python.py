@@ -6,10 +6,12 @@ import io
 from itertools import chain
 from pathlib import Path
 import re
+import shlex
 import tokenize
 
 from .base import LanguageAdapter
 from . import python_policy
+from .python_related import related_tests
 from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
 from ..signature import SignatureRule, failure_signature
 
@@ -514,6 +516,20 @@ def _same_pytest_failure(summary: _Hit, detail: _Hit) -> bool:
 
 
 class PythonAdapter(LanguageAdapter):
+    related_tests = staticmethod(related_tests)
+
+    def run_tests(self, selection):
+        if not selection:
+            return None
+        return shlex.join(["python", "-m", "pytest", "-q", "--tb=short", "--color=no", "-rfE", "--", *selection])
+
+    def parse_test_results(self, exit_code, output):
+        lines = output.rstrip().splitlines()
+        failed = []
+        errors = self.extract_errors(output, failed_nodeids=failed)
+        return dict(passed=exit_code in (0, 5), failed=failed, errors=errors,
+                    summary=lines[-1] if lines else f"pytest exited with code {exit_code}")
+
     is_test_file = staticmethod(python_policy.is_test_file)
     is_collected_test_file = staticmethod(python_policy.is_collected_test_file)
     test_ids = staticmethod(python_policy.test_ids)
@@ -537,7 +553,7 @@ class PythonAdapter(LanguageAdapter):
     def cheat_patterns(self):
         return _SKIPS
 
-    def extract_errors(self, log: str) -> list[dict]:
+    def extract_errors(self, log: str, *, failed_nodeids: list[str] | None = None) -> list[dict]:
         lines = log.split("\n")
         hits = list(_scan(lines))
         by_subject = defaultdict(list)
@@ -579,4 +595,6 @@ class PythonAdapter(LanguageAdapter):
             result.append(dict(tool=hit.tool, error_type=hit.kind, file=hit.file, line=hit.line,
                                message=hit.message, context=hit.context or "\n".join(lines[max(0, hit.index - 2):hit.index + 3]),
                                signature=signature, variables=variables))
+        if failed_nodeids is not None:
+            failed_nodeids.extend(summaries)
         return result
