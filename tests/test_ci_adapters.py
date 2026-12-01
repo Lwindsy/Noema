@@ -1,3 +1,8 @@
+import ast
+from collections import Counter
+from pathlib import Path
+import shlex
+
 import pytest
 
 from agents.ci.adapters import get_adapter
@@ -152,10 +157,87 @@ def test_ruff_fix_marker_identifies_tool_and_is_removed_from_message():
     assert first["signature"] == second["signature"]
 
 
-@pytest.mark.parametrize(("method", "args"), [("env_spec", ({}, None)), ("related_tests", ([],)), ("run_tests", ([],))])
+@pytest.mark.parametrize(("method", "args"), [("env_spec", ({}, None))])
 def test_repair_layer_reports_unimplemented(method, args):
     with pytest.raises(NotImplementedError):
         getattr(adapter, method)(*args)
+
+
+@pytest.mark.parametrize("prefix", ["", "src/"])
+def test_related_tests_union_and_distance(tmp_path, prefix, monkeypatch):
+    marker = tmp_path / "imported"
+    files = {
+        prefix + "pkg/core.py": f"open({str(marker)!r}, 'w').close()",
+        prefix + "pkg/__init__.py": "",
+        prefix + "pkg/sub/wrapper.py": "from .. import core\nfrom . import cycle",
+        prefix + "pkg/sub/cycle.py": "from .wrapper import fun",
+        "tests/test_alpha.py": "from pkg.core import run",
+        "tests/test_beta.py": "import pkg.sub.wrapper as wrapper",
+        "tests/test_core.py": "from pkg import core",
+        "tests/core_test.py": "",
+        "tests/test_modified.py": "",
+        "tests/test_external.py": "from missing import core",
+        "tests/test_invalid.py": "from pkg import core\n(",
+    }
+    for path, content in files.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    parsed = Counter()
+    parse = ast.parse
+
+    def count(source, filename):
+        parsed[filename] += 1
+        return parse(source, filename)
+
+    monkeypatch.setattr(ast, "parse", count)
+    assert adapter.related_tests([prefix + "pkg/core.py", "tests/test_modified.py"], tmp_path) == [
+        "tests/core_test.py", "tests/test_core.py", "tests/test_modified.py", "tests/test_alpha.py",
+        "tests/test_beta.py",
+    ]
+    assert max(parsed.values()) == 1 and not marker.exists()
+
+
+def test_related_tests_limit_and_missing_inputs(tmp_path, monkeypatch):
+    (tmp_path / "target.py").touch()
+    (tmp_path / "wrapper.py").write_text("import target")
+    (tmp_path / "test_00.py").write_text("import wrapper")
+    for n in reversed(range(1, 23)):
+        (tmp_path / f"test_{n:02}.py").write_text("import target")
+    expected = [f"test_{n:02}.py" for n in range(1, 21)]
+    assert adapter.related_tests(["target.py"], tmp_path) == expected
+    assert adapter.related_tests(["target.py"], tmp_path, limit=2) == expected[:2]
+    assert adapter.related_tests(["missing.py", "README.md"], tmp_path) == []
+    read = Path.read_bytes
+
+    def unreadable(path):
+        if path.name == "target.py":
+            raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    assert adapter.related_tests(["target.py"], tmp_path) == []
+
+
+def test_pytest_command_quotes_selection():
+    paths = ["tests/test a.py", "tests/test_it's $fine.py"]
+    command = adapter.run_tests(paths)
+    assert shlex.split(command) == ["python", "-m", "pytest", "-q", "--tb=short", "--color=no", "-rfE", "--", *paths]
+    assert adapter.run_tests([]) is None
+
+
+@pytest.mark.parametrize("code,line,summary,nodeids", [
+    (0, "", "1 passed in 0.1s", []),
+    (1, "FAILED tests/test_a.py::test_sum[1] - ValueError: incorrect", "1 failed in 0.1s",
+     ["tests/test_a.py::test_sum[1]"]),
+    (2, "ERROR tests/test_a.py - ImportError: missing", "1 error in 0.1s", ["tests/test_a.py"]),
+    (5, "", "no tests ran in 0.1s", []),
+])
+def test_pytest_results(code, line, summary, nodeids):
+    output = f"{line}\n{summary}\n"
+    result = adapter.parse_test_results(code, output)
+    assert result == dict(passed=code in (0, 5), failed=nodeids, errors=adapter.extract_errors(output), summary=summary)
+    assert bool(result["errors"]) == bool(nodeids)
 
 
 @pytest.mark.parametrize(

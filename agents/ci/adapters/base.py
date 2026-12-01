@@ -54,7 +54,7 @@ class LanguageAdapter(ABC):
     def env_spec(self, workflow, repo):
         raise NotImplementedError("Repair environment selection is not implemented")
 
-    def related_tests(self, changed_files):
+    def related_tests(self, changed_files, repo, limit=20):
         raise NotImplementedError("Related test selection is not implemented")
 
     def run_tests(self, selection):
