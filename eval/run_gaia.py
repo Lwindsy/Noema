@@ -151,7 +151,7 @@ def _prepare_mcp_config(src: Path, dst: Path) -> None:
     _write_json(dst, config)
 
 
-def _spawn(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path) -> tuple[subprocess.Popen, Any]:
+def _spawn(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path | int) -> tuple[subprocess.Popen, Any]:
     log_file = open(log_path, "w", encoding="utf-8", errors="replace")
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -166,12 +166,9 @@ def _spawn(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path) ->
     return proc, log_file
 
 
-def _kill_tree(proc: subprocess.Popen, job=None) -> None:
+def _kill_tree(proc: subprocess.Popen) -> None:
     try:
-        if job:
-            kernel, handle = job
-            kernel.TerminateJobObject(handle, 1)
-        elif os.name == "nt":
+        if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
         else:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -179,46 +176,25 @@ def _kill_tree(proc: subprocess.Popen, job=None) -> None:
         proc.kill()
 
 
-def _windows_job(proc):
-    """Keep a handle to descendants even if the worker exits before its children."""
-    import ctypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.restype = ctypes.c_void_p
-    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
-    if not job or not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(proc._handle))):
-        error = ctypes.WinError(ctypes.get_last_error())
-        if job:
-            kernel.CloseHandle(job)
-        raise error
-    return kernel, job
-
-
-def run_worker(cmd, *, cwd, env, log_path, remaining, track_descendants=False):
+def run_worker(cmd, *, cwd, env, log_path, remaining):
     """Wait for a worker using its current time allowance. Reap its group on failure."""
     proc, log_file = _spawn(cmd, cwd=cwd, env=env, log_path=log_path)
-    job = None
     try:
-        if track_descendants and os.name == "nt":
-            job = _windows_job(proc)
         while True:
             seconds = remaining()
             if seconds <= 0 and proc.poll() is None:
-                _kill_tree(proc, job)
+                _kill_tree(proc)
                 proc.wait()
                 return "timeout"
             try:
                 if proc.wait(timeout=max(0, seconds)):
-                    _kill_tree(proc, job)
+                    if os.name != "nt":
+                        _kill_tree(proc)
                     return "crash"
                 return "ok"
             except subprocess.TimeoutExpired:
                 continue
     finally:
-        if job:
-            kernel, handle = job
-            kernel.TerminateJobObject(handle, 1)
-            kernel.CloseHandle(handle)
         if proc.poll() is None:
             _kill_tree(proc)
             proc.wait()

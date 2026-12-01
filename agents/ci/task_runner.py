@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 from tempfile import mkdtemp
 from time import monotonic
+from traceback import extract_tb
 from uuid import uuid4
 
 from .adapters import get_adapter
@@ -28,11 +29,28 @@ from .replay_config import credential_names, validate_config
 from .repro import DockerBackend
 from .review import review
 from .triage import route, triage
-from .workspace import WorkspaceError, _remove_readonly, checkout_workspace
+from .workspace import _remove_readonly, checkout_workspace
 
 
 def save(path, value):
     _write(path, (json.dumps(value, ensure_ascii=True, allow_nan=False) + "\n").encode())
+
+
+def credential_cleaner(config):
+    hidden = sorted({v for name in credential_names(config) for v in credential_forms(os.environ.get(name))},
+                    key=len, reverse=True)
+
+    def clean(text):
+        for value in hidden:
+            text = text.replace(value, "[REDACTED]")
+        return redact_text(text)[0]
+
+    return clean
+
+
+def describe_error(exc, clean):
+    frame, = extract_tb(exc.__traceback__, limit=-1)
+    return clean(f"{type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}: {exc}")[:300]
 
 
 class NoExecution:
@@ -125,13 +143,7 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
     validate_config(config)
     out.mkdir(parents=True, exist_ok=True)
     result = initial_result(task.id, config["arm"], config["repair"]["model"])
-    hidden = [v for name in credential_names(config) for v in credential_forms(os.environ.get(name))]
-
-    def clean(text):
-        for value in hidden:
-            text = text.replace(value, "[REDACTED]")
-        return redact_text(text)[0]
-
+    clean = credential_cleaner(config)
     start, cleanup = monotonic(), []
     work = env = None
     backend = NoExecution()
@@ -166,10 +178,8 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
             result = run_fix(task=task.id, arm=config["arm"], model=config["repair"]["model"], state=state,
                              session=session, workspace=work, base=task.failed_sha, adapter=adapter, gates=gates,
                              budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False)
-    except WorkspaceError as exc:
-        result["reason"] = clean(str(exc))
     except Exception as exc:
-        result["reason"] = f"Task runner failed ({type(exc).__name__})."
+        result["reason"] = describe_error(exc, clean)
     finally:
         if env is not None:
             try:

@@ -8,7 +8,7 @@ from pathlib import Path
 import platform
 import shutil
 import sys
-from tempfile import mkdtemp
+from tempfile import TemporaryFile, mkdtemp
 from time import monotonic
 
 from agents.ci.crb_import import parquet_sha256
@@ -18,7 +18,7 @@ from agents.ci.pilot import _artifact, _timing_stats
 from agents.ci.replay_config import credential_names, validate_config
 from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL
 from agents.ci.task import read_tasks
-from agents.ci.task_runner import finish_result, run_task, save
+from agents.ci.task_runner import credential_cleaner, describe_error, finish_result, run_task, save
 from agents.ci.workspace import _remove_readonly
 from eval.run_gaia import REPO_ROOT, _git_commit, _read_json, _wilson, completed_jobs, existing_result, run_worker
 
@@ -53,15 +53,25 @@ def run_one(task, config, root, out, work_root, *, url=None):
            "--workspace-root", str(owned), "--task", task.id]
     if url is not None:
         cmd += ["--url", url]
-    errors, status = [], "error"
+    errors, status, reason = [], "error", ""
+    log = directory / "worker.log"
+    clean = credential_cleaner(config)
     try:
-        status = run_worker(cmd, cwd=owned, env=worker_env(config), log_path=os.devnull, track_descendants=True,
-                            remaining=lambda: _remaining(timer, start, config["task_timeout_seconds"]))
-        result = existing_result(directory)
-        if status == "ok" and result is None:
-            status = "crash"
-    except Exception:
-        status = "error"
+        # Only sanitized output may reach the persistent task directory.
+        with TemporaryFile() as output:
+            try:
+                status = run_worker(cmd, cwd=owned, env=worker_env(config), log_path=os.dup(output.fileno()),
+                                    remaining=lambda: _remaining(timer, start, config["task_timeout_seconds"]))
+                result = existing_result(directory)
+                if status == "ok" and result is None:
+                    status = "crash"
+            except Exception as exc:
+                status, reason = "error", describe_error(exc, clean)
+            if status == "ok":
+                log.unlink(missing_ok=True)
+            else:
+                output.seek(0)
+                log.write_bytes(clean(output.read().decode("utf-8", "replace"))[-4000:].encode("utf-8"))
     finally:
         if status != "ok" and config["backend"]["kind"] == "docker":
             try:
@@ -77,7 +87,7 @@ def run_one(task, config, root, out, work_root, *, url=None):
             errors.append("Worker workspace cleanup failed.")
     if status != "ok":
         result = initial_result(task.id, config["arm"], config["repair"]["model"])
-        result["reason"] = f"Worker {status}."
+        result["reason"] = reason or f"Worker {status}. See worker.log."
         return finish_result(result, directory, start, errors)
     if errors:
         result["cleanup_errors"].extend(errors)
@@ -133,18 +143,20 @@ def replay(config_path, root, out, work_root):
             start = monotonic()
             try:
                 return run_one(task, config, root, out, work_root)
-            except Exception:
+            except Exception as exc:
                 directory = _artifact(out, "tasks", task.id, "")
                 directory.mkdir(exist_ok=True, parents=True)
                 result = initial_result(task.id, config["arm"], config["repair"]["model"])
-                result["reason"] = "Could not supervise the task worker."
+                result["reason"] = describe_error(exc, credential_cleaner(config))
                 return finish_result(result, directory, start, [])
 
         for task, future in completed_jobs(pending, config["workers"], execute, admit):
             result = future.result()
             results[task.id] = result
             spent += result["usage"]["cost_usd"]
-        reason = "cost_limit" if spent >= limit else "insufficient_headroom" if len(results) < len(tasks) else "complete"
+        reason = "complete"
+        if len(results) < len(tasks):
+            reason = "cost_limit" if spent >= limit else "insufficient_headroom"
         record.update(ended_at=_now(), stop_reason=reason, cost_usd=spent, cost_over_limit=spent > limit,
                       tasks={i: results[i]["verdict"] if i in results else "not_started" for i in task_ids})
         save(path, record)

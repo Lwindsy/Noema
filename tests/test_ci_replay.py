@@ -11,6 +11,7 @@ import pytest
 from agents.ci import cli
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_flow import initial_result
+from agents.ci.github_api import credential_forms
 from agents.ci.locks import directory_lock
 from agents.ci.task import write_tasks
 from agents.ci.task_runner import finish_result, save
@@ -66,6 +67,7 @@ def test_real_workers_checkout_errors_isolation_resume_and_cli(experiment, tmp_p
     result = run()
     assert result["tasks"] == {"sample-1": "error", "sample-2": "gave_up", "sample-3": "gave_up"}
     assert len(set(worker_roots)) == 3 and not list(work.iterdir())
+    assert not list(out.rglob("worker.log"))
     assert result["started_at"] and result["ended_at"] and result["platform"] and result["manifest_sha256"]
     first = out / "tasks" / "sample-1" / "result.json"
     old_error = first.stat().st_mtime_ns
@@ -79,6 +81,7 @@ def test_real_workers_checkout_errors_isolation_resume_and_cli(experiment, tmp_p
 @pytest.mark.parametrize("limit,workers,spent,expected,reason", [
     (2, 1, 2.1, 1, "cost_limit"), (2.4, 2, 0.1, 3, "complete"),
     (1.24, 2, 0, 0, "insufficient_headroom"), (2.5, 2, 1.25, 2, "cost_limit"),
+    (3.75, 1, 1.25, 3, "complete"), (4.25, 2, 1.5, 3, "complete"),
 ])
 def test_cost_admission_order_and_actual_overrun(experiment, monkeypatch, limit, workers, spent, expected, reason):
     cfg, _, _, _, _, _, run = experiment
@@ -139,19 +142,28 @@ def test_worker_environment_delivered_to_subprocess(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("crash", [False, True])
 def test_worker_crash_or_timeout_and_tree_cleanup(experiment, monkeypatch, tmp_path, crash):
-    cfg, records, _, _, _, _, run = experiment
+    cfg, records, _, _, out, _, run = experiment
+    key = "private-worker-fixture"
+    monkeypatch.setenv("FIXTURE_KEY", key)
+    diagnostic = "x" * 4100 + " tail " + " ".join(credential_forms(key)) + " Authorization: Bearer opaque"
     child_mark = tmp_path / "survived"
     child = f"import time, pathlib; time.sleep(2); pathlib.Path({str(child_mark)!r}).touch()"
     action = "sys.exit(4)" if crash else "time.sleep(20)"
-    sleeper = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); {action}"
+    sleeper = (f"import subprocess, sys, time; print({diagnostic!r}, file=sys.stderr, flush=True); "
+               f"subprocess.Popen([sys.executable, '-c', {child!r}]); {action}")
     real = replay.run_worker
     monkeypatch.setattr(replay, "run_worker", lambda cmd, **kw: real(
         [sys.executable, "-c", sleeper], **kw))
     cfg.update(task_timeout_seconds=0.5)
     result = run()
     assert list(result["tasks"].values()) == ["error"] * len(records)
-    time.sleep(2)
-    assert not child_mark.exists()
+    for t in records:
+        log = (out / "tasks" / t.id / "worker.log").read_text(encoding="utf-8")
+        assert len(log) <= 4000 and " tail " in log and "opaque" not in log
+        assert not any(value in log for value in credential_forms(key))
+    if not (crash and os.name == "nt"):
+        time.sleep(2)
+        assert not child_mark.exists()
 
 
 def test_github_wait_excluded_across_completed_and_active_rounds(tmp_path, monkeypatch):

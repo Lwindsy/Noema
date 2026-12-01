@@ -28,6 +28,10 @@ MODEL_PRICES: dict[str, Price] = {
     "claude-sonnet-5-5": Price(2, 10, 0.05),
     # Haiku 5.5 base tier (prompts up to 100K tokens); longer prompts cost 5x.
     "claude-haiku-5-5": Price(0.10, 0.50, 0.1),
+    # Base rates checked 2026-12-01: https://developers.openai.com/api/docs/pricing
+    # Above 272K input tokens, input/cache rates double and output is 1.5x.
+    # This experiment budgets cache writes at the input rate.
+    "gpt-6-luna": Price(0.10, 0.50, 0.1, 1.0),
     "claude-opus-5": Price(5, 25, 0.1),
     "claude-sonnet-5": Price(2, 10, 0.1),
     "claude-opus-4-8": Price(5, 25, 0.1),

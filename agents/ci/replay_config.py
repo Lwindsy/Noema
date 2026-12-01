@@ -66,7 +66,7 @@ def validate_config(data):
             _fields(section, dict(kind=lambda x: x == "none"))
         elif key == "backend":
             if section.get("network") == "bridge":
-                raise ValueError("容器网络策略尚未确定 (backend.network must be none)")
+                raise ValueError("Container network policy is undecided, so backend.network must be 'none'.")
             _fields(section, dict(kind=lambda x: x == "docker", image=_text, network=lambda x: x == "none"),
                     dict(cpus=positive, memory=lambda x: _text(x) and re.fullmatch(r"[1-9]\d*[bkmg]?", x, re.I),
                          pids_limit=lambda x: count(x) and x > 0, max_output_bytes=count, pull_timeout=positive))

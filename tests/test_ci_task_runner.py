@@ -8,6 +8,7 @@ from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_state import BUDGET_KEYS
 from agents.ci.github_api import DEFAULT_ORG
 from agents.ci.replay_config import validate_config
+from agents.ci.workspace import WorkspaceError
 from tests.mock_llm import MockLLM
 from tests.test_ci_repair_session import call, finish
 from tests.test_ci_review import blind, compare
@@ -54,7 +55,7 @@ def test_invalid_config(updates):
 
 def test_bridge_rejected_and_explicit_test_split_allowed():
     cfg = configuration() | dict(backend=dict(kind="docker", image="python", network="bridge"))
-    with pytest.raises(ValueError, match="容器网络策略尚未确定"):
+    with pytest.raises(ValueError, match=r"network policy is undecided.*network must be 'none'"):
         validate_config(cfg)
     cfg["backend"]["network"] = "none"
     validate_config(cfg | dict(split="test", allow_test=True, triage=None))
@@ -168,9 +169,14 @@ def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(t
 @pytest.mark.parametrize("checkout", (True, False))
 def test_errors_are_durable_and_sanitized(trial, monkeypatch, checkout):
     _, _, out, work, run, key = trial
-    exc = runner.WorkspaceError("Failed checkout: " + key) if checkout else RuntimeError(key)
-    monkeypatch.setattr(runner, "checkout_workspace" if checkout else "build_dossier", Mock(side_effect=exc))
+    exc = WorkspaceError if checkout else RuntimeError
+
+    def fail(*args, **kwargs):
+        raise exc(f"Fixture diagnostic {key} " + "x" * 400)
+
+    monkeypatch.setattr(runner, "checkout_workspace" if checkout else "build_dossier", fail)
     result = run()
     assert result["verdict"] == "error" and key not in (out / "result.json").read_text()
-    assert ("Failed checkout" in result["reason"]) == checkout
+    assert f"test_ci_task_runner.py:{fail.__code__.co_firstlineno + 1}" in result["reason"]
+    assert "Fixture diagnostic [REDACTED]" in result["reason"] and len(result["reason"]) <= 300
     assert not list(work.iterdir())
