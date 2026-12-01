@@ -67,14 +67,14 @@ def _matrix_rows(strategy):
     return rows + added
 
 
-def _lookup(matrix, key):
+def _lookup(matrix, key, missing=None):
     if matrix is None:
         return _UNKNOWN
     value = matrix
     for part in key.split("."):
         if not isinstance(value, dict) or part not in value:
             # GitHub dereferences a missing property to an empty string.
-            return None
+            return missing
         value = value[part]
     return value
 
@@ -155,12 +155,28 @@ def _default_pattern(key, original, matrix):
 
 def job_name_candidates(names, workflow):
     """Return compatible job IDs, including unresolved candidates and repeated variants."""
+    matches = _job_matches(names, _parse_workflow(workflow))
+    return {name: [(key, kind) for key, kind, _ in rows] for name, rows in matches.items()}
+
+
+def _parse_workflow(workflow, *, preserve_versions=False):
     yaml = require_yaml()
-    result = {name: [] for name in names}
+    loader = yaml.SafeLoader
+    if preserve_versions:
+        # Keep the spelling of unquoted Python versions such as 3.10.
+        class VersionLoader(yaml.SafeLoader):
+            pass
+
+        VersionLoader.add_constructor("tag:yaml.org,2002:float", yaml.SafeLoader.construct_scalar)
+        loader = VersionLoader
     try:
-        parsed = yaml.safe_load(workflow)
+        return yaml.load(workflow, Loader=loader)
     except (yaml.YAMLError, ValueError, RecursionError):
-        parsed = None
+        return None
+
+
+def _job_matches(names, parsed):
+    result = {name: [] for name in names}
     jobs = parsed.get("jobs") if isinstance(parsed, dict) else None
     if not isinstance(jobs, dict):
         return result
@@ -174,7 +190,7 @@ def job_name_candidates(names, workflow):
         display = job.get("name")
         if display is not None and not isinstance(display, str):
             for candidates in result.values():
-                candidates.append((key, "possible"))
+                candidates.append((key, "possible", None))
             continue
         patterns = []
         for original, matrix in rows if rows is not None else [({}, None)]:
@@ -186,7 +202,7 @@ def job_name_candidates(names, workflow):
                 if uncertain:
                     if display is not None and label:
                         # Matrix expansion may be unknown even when the declared name is fixed.
-                        patterns.append((re.compile(literal), False))
+                        patterns.append((re.compile(literal), False, None))
                         pattern = literal + r" \([\s\S]*\)"
                     else:
                         pattern = literal + r"(?: \([\s\S]*\))?"
@@ -195,10 +211,73 @@ def job_name_candidates(names, workflow):
             else:
                 pattern, uncertain = _name_pattern(display, matrix)
                 uncertain |= rows is None
-            patterns.append((re.compile(pattern), uncertain))
+            patterns.append((re.compile(pattern), uncertain, matrix))
         for name, candidates in result.items():
-            matches = [uncertain for pattern, uncertain in patterns if pattern.fullmatch(name)]
-            candidates.extend((key, "possible" if uncertain else "exact") for uncertain in matches)
-            if "uses" in job and any(re.match(pattern.pattern + r" / ", name) for pattern, _ in patterns):
-                candidates.append((key, "possible"))
+            candidates.extend((key, "possible" if uncertain else "exact", matrix)
+                              for pattern, uncertain, matrix in patterns if pattern.fullmatch(name))
+            if "uses" in job and any(re.match(pattern.pattern + r" / ", name) for pattern, _, _ in patterns):
+                candidates.append((key, "possible", None))
     return result
+
+
+def render_value(value, matrix, env, *, runner_os=None):
+    """Substitute known values, leaving unresolved expressions available for diagnostics."""
+    def replace(match):
+        expression = match[0][3:-2].strip()
+        context, _, key = expression.partition(".")
+        if context in {"env", "matrix"} and re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", key):
+            scope = env if context == "env" else matrix
+            resolved = _scalar(_lookup(scope, key, _UNKNOWN))
+        elif expression.casefold() == "secrets.github_token":
+            return ""
+        elif expression.casefold() == "runner.os" and runner_os is not None:
+            return runner_os
+        else:
+            resolved = _scalar(_render(expression, matrix))
+        return match[0] if resolved is _UNKNOWN else resolved
+
+    return _EXPRESSION.sub(replace, _scalar(value))
+
+
+def _step_index(steps, recorded, matrix, env):
+    names = []
+    for step in steps:
+        command = str(step.get("run") or step.get("uses") or "").strip()
+        default = "Run " + command.split("\n", 1)[0]
+        label = step.get("name", default)
+        names.append({str(label).strip(), render_value(label, matrix, env, runner_os="Linux").strip()})
+    for name in recorded:
+        hits = [i for i, labels in enumerate(names) if name.strip() in labels]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+def locate_failure(task, workflow):
+    """Locate the first uniquely matched failed step in a Linux job."""
+    parsed = _parse_workflow(workflow, preserve_versions=True)
+    failures = task.failed_jobs or [{"job_name": task.job_name or "", "steps": [task.step_name] if task.step_name else []}]
+    names = [_mapped_job_name(normalize_job_name(f["job_name"]), DEFAULT_RUNNER_MAP) for f in failures]
+    matches = _job_matches(names, parsed)
+    reasons = []
+    for name, failure in zip(names, failures):
+        if len(matches[name]) != 1:
+            reasons.append("job not located")
+            continue
+        key, kind, matrix = matches[name][0]
+        if kind != "exact" or matrix is None:
+            reasons.append("job not located")
+            continue
+        job = parsed["jobs"][key]
+        runner = job.get("runs-on", [])
+        labels = runner if isinstance(runner, list) else [runner]
+        if not any(isinstance(v, str) and re.fullmatch(r"linux|ubuntu-[\w.-]+", render_value(v, matrix, {}), re.I)
+                   for v in labels):
+            reasons.append("Linux runner not identified")
+            continue
+        index = _step_index(job.get("steps", []), failure["steps"], matrix,
+                            {**parsed.get("env", {}), **job.get("env", {})})
+        if index is not None:
+            return dict(workflow=parsed, job=job, matrix=matrix, step_index=index, blockers=[])
+        reasons.append("step not located")
+    return dict(blockers=list(dict.fromkeys(reasons)) or ["job not located"])

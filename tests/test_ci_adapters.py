@@ -157,12 +157,6 @@ def test_ruff_fix_marker_identifies_tool_and_is_removed_from_message():
     assert first["signature"] == second["signature"]
 
 
-@pytest.mark.parametrize(("method", "args"), [("env_spec", ({}, None))])
-def test_repair_layer_reports_unimplemented(method, args):
-    with pytest.raises(NotImplementedError):
-        getattr(adapter, method)(*args)
-
-
 @pytest.mark.parametrize("prefix", ["", "src/"])
 def test_related_tests_union_and_distance(tmp_path, prefix, monkeypatch):
     marker = tmp_path / "imported"

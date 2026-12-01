@@ -11,6 +11,7 @@ import tokenize
 
 from .base import LanguageAdapter
 from . import python_policy
+from .python_env import env_spec
 from .python_related import related_tests
 from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
 from ..signature import SignatureRule, failure_signature
@@ -521,6 +522,7 @@ def _same_pytest_failure(summary: _Hit, detail: _Hit) -> bool:
 
 
 class PythonAdapter(LanguageAdapter):
+    env_spec = staticmethod(env_spec)
     related_tests = staticmethod(related_tests)
 
     def run_tests(self, selection):
