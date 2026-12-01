@@ -812,9 +812,10 @@ def _observe(
     return verdict, reason, runs, checks, first, polls, errors
 
 
-def _run_url(target, value):
+def _run_url(target, value, *, job=False):
+    suffix = r"/job/\d+" if job else ""
     match = re.match(
-        rf"^(https://github\.com/{re.escape(target)}/actions/runs/\d+)(?=[/?#]|$)", str(value), re.I
+        rf"^(https://github\.com/{re.escape(target)}/actions/runs/\d+{suffix})(?=[/?#]|$)", str(value), re.I
     )
     return match[1] if match else None
 
@@ -1030,6 +1031,8 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
             default={},
         )
         record = dict(
+            id=job.get("id") if isinstance(job.get("id"), int) else safe(job.get("id")),
+            html_url=safe(_run_url(eval_repo, job.get("html_url"), job=True)),
             name=safe(job["name"]),
             status=safe(job["status"]),
             conclusion=safe(job.get("conclusion")),
@@ -1041,7 +1044,7 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
             completed_at=safe(job.get("completed_at")),
         )
         if validity is not None:
-            record.update(id=job.get("id"), run_id=job.get("run_id"), failed_steps=[
+            record.update(run_id=job.get("run_id"), failed_steps=[
                 safe(step["name"]) for step in job.get("steps", [])
                 if step.get("conclusion") == "failure" and isinstance(step.get("name"), str)
             ])

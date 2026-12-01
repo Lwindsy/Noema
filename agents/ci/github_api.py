@@ -1,5 +1,6 @@
 """Small GitHub REST client with bounded rate-limit waits and injectable transport."""
 
+import base64
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -10,7 +11,7 @@ import re
 import subprocess
 import time
 from urllib.error import HTTPError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -73,7 +74,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _exchange(method, path, payload, token, timeout):
+def _exchange(method, path, payload, token, timeout, *, headers_only=False):
     data = None if payload is None else json.dumps(payload).encode()
     req = Request(
         "https://api.github.com" + path,
@@ -90,11 +91,120 @@ def _exchange(method, path, payload, token, timeout):
         req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with build_opener(_NoRedirect()).open(req, timeout=timeout) as response:
+            if headers_only:
+                return response.status, response.headers, {}
             body = response.read()
             return response.status, response.headers, json.loads(body) if body else {}
     except HTTPError as exc:
         with exc:
             return exc.code, exc.headers, {}
+
+
+# GitHub's hosted-runner reference lists these destinations for job logs.
+LOG_STORAGE_HOSTS = ("results-receiver.actions.githubusercontent.com", "*.blob.core.windows.net")
+_LOG_TRUNCATED = b"[Job log truncated: showing the final bytes.]\n"
+PARTIAL_LOG_TAIL = b"[Job log truncated: first line is incomplete.]\n"
+_LOG_CHUNK = 65536
+
+
+def _storage_url(location):
+    if not isinstance(location, str) or "\\" in location or any(c.isspace() or ord(c) < 32 for c in location):
+        return False
+    target = urlsplit(location)
+    if target.scheme != "https" or not target.netloc or target.fragment or not target.path:
+        return False
+    host = target.netloc.lower().removesuffix(":443")
+    exact, wildcard = LOG_STORAGE_HOSTS
+    return host == exact or re.fullmatch(r"[a-z0-9]+" + re.escape(wildcard[1:]), host) is not None
+
+
+def _open_storage(request, timeout):
+    return build_opener(_NoRedirect()).open(request, timeout=timeout)
+
+
+def credential_forms(token):
+    if not token:
+        return ()
+    encoded = base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
+    return token, encoded
+
+
+def job_log(api, repo, job_id, *, max_bytes, timeout, open_storage=None):
+    """Fetch one log via a single API redirect and a separate credential-free storage GET."""
+    try:
+        if (
+            api.via_gh
+            or type(job_id) is not int
+            or job_id <= 0
+            or type(max_bytes) is not int
+            or max_bytes <= 0
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return None
+        deadline = api.clock() + timeout
+
+        def remaining():
+            left = deadline - api.clock()
+            if left <= 0:
+                raise TimeoutError
+            return left
+
+        if api.quota is not None:
+
+            def wait(delay):
+                if delay >= remaining():
+                    raise TimeoutError
+                api.sleep(delay)
+
+            api.quota.wait(api.clock, wait)
+        path = f"/repos/{repository(repo)}/actions/jobs/{job_id}/logs"
+        token = api._token
+        params = ("GET", path, None, token, remaining())
+        if api.exchange is _exchange:
+            status, headers, _ = _exchange(*params, headers_only=True)
+        else:
+            status, headers, _ = api.exchange(*params)
+        headers = {k.lower(): v for k, v in headers.items()}
+        if api.quota is not None:
+            api.quota.update(headers, api.clock())
+        location = headers.get("location")
+        if status != 302 or not _storage_url(location):
+            return None
+        secrets = tuple(s.encode() for s in credential_forms(token))
+        if any(s in unquote(location).encode() for s in secrets):
+            return None
+        # Retain overlap to mask credentials crossing the start of the displayed tail.
+        capacity = max_bytes + max(map(len, secrets), default=1)
+        tail = bytearray()
+        total = 0
+        request = Request(location, method="GET")
+        with (open_storage or _open_storage)(request, remaining()) as response:
+            if response.status != 200:
+                return None
+            read = getattr(response, "read1", response.read)
+            while True:
+                remaining()
+                chunk = read(_LOG_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                tail.extend(chunk)
+                if len(tail) > capacity:
+                    del tail[:-capacity]
+        remaining()
+        marker = b""
+        if total > max_bytes:
+            marker = _LOG_TRUNCATED if tail[-max_bytes - 1] == ord("\n") else PARTIAL_LOG_TAIL
+        for secret in secrets:
+            tail = tail.replace(secret, b"*" * len(secret))
+        return marker + bytes(tail[-max_bytes:])
+    except HTTPError as exc:
+        exc.close()
+        return None
+    except Exception:
+        # Network diagnostics can include the signed URL or request credentials.
+        return None
 
 
 def _gh_response(result):
