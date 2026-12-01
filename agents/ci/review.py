@@ -292,6 +292,12 @@ class _Review(ModelSession):
                     "The blind reviewer requested human review."
                 ]
         finally:
+            result["usage"] = dict(
+                zip(
+                    ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"),
+                    agent._usage(),
+                )
+            )
             await agent.close_client()
 
 
@@ -320,6 +326,7 @@ def review(
         differences=[],
         cost_usd=0.0,
         model_calls=0,
+        usage=dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0),
     )
     try:
         session = _Review(
