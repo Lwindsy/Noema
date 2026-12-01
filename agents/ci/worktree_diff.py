@@ -74,9 +74,9 @@ def changes(workspace, base):
             yield old, new, content(old_mode, old_oid), content(new_mode, new_oid)
 
 
-def worktree_patch(workspace, base):
+def worktree_patch(workspace, base, *, scratch_parent=None):
     """Return an applicable binary patch and both sides of any renamed paths."""
-    with TemporaryDirectory(prefix="noema-snapshot-") as tmp:
+    with TemporaryDirectory(prefix="noema-snapshot-", dir=scratch_parent) as tmp:
         tree, git = _index(Path(workspace).resolve(), base, Path(tmp))
         paths = {path for old, new, *_ in _entries(tree, git) for path in (old, new) if path is not None}
         patch = git(
