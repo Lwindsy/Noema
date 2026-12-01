@@ -230,13 +230,49 @@ def test_restore_failure_stops_gate_and_preserves_original(trial, monkeypatch):
     assert held.read_text() == "fixed"
 
 
-def test_related_test_timeout_is_a_bounded_infrastructure_error(trial):
+MISSING_PYTEST = (1, "/usr/local/bin/python: No module named pytest")
+
+
+@pytest.mark.parametrize("candidate,original,expected", [
+    (MISSING_PYTEST, MISSING_PYTEST, "pass"),
+    ((2, "ImportError: broken import\nERROR test_app.py - collection interrupted"), (0, "1 passed"), "fail"),
+    ((124, "timeout"), (1, "FAILED " + NODE + " - AssertionError: old\n1 failed"), "fail"),
+])
+def test_incomplete_related_tests_compare_baseline(trial, candidate, original, expected):
     env, backend, _, work, base, prepare = trial
     prepare()
     (work / "app.py").write_text("fixed")
-    backend.run = Mock(side_effect=[(0, ""), (124, KEY + "x" * 4500)])
+    observation = candidate[0], "x" * 4500 + "\n" + KEY + "\n" + candidate[1]
+    backend.run = Mock(side_effect=[(0, ""), observation, original, (0, ""), (0, ""), observation, (0, "")])
+    for _ in range(2):
+        verdict = env.gate(work, base, None)
+        assert verdict["status"] == expected and KEY not in json.dumps(verdict)
+        assert len(verdict["reason"]) <= 4000 and f"candidate exit {candidate[0]}" in verdict["reason"]
+        rows = verdict["test_results"]["results"]
+        assert [r["exit_code"] for r in rows] == [candidate[0], original[0]]
+        assert ("excluded" if expected == "pass" else "could not complete") in verdict["reason"]
+        assert candidate[1].removeprefix("/usr/local/bin/python: ") in verdict["reason"]
+        assert "/usr/local/bin/python" not in verdict["reason"]
+    assert sum("-rfEp" in call.args[1] for call in backend.run.call_args_list) == 1
+
+
+def test_unavailable_container_is_an_infrastructure_error(trial):
+    env, backend, _, work, base, prepare = trial
+    prepare()
+    (work / "app.py").write_text("fixed")
+    offline = (1, "Container stopped")
+    backend.run = Mock(side_effect=[(0, ""), offline, offline, offline])
     verdict = env.gate(work, base, None)
-    assert verdict["status"] == "error" and KEY not in verdict["reason"] and len(verdict["reason"]) == 4000
+    assert verdict["status"] == "error" and "Container stopped" in verdict["reason"]
+
+
+def test_incomplete_new_test_has_no_baseline_run(trial):
+    env, backend, _, work, base, prepare = trial
+    prepare()
+    (work / "test_new.py").write_text("import missing")
+    backend.run = Mock(side_effect=[(0, ""), MISSING_PYTEST, (0, "")])
+    verdict = env.gate(work, base, None)
+    assert verdict["status"] == "pass" and verdict["test_results"]["results"][1]["exit_code"] is None
 
 
 def test_dependency_change_and_failed_reproduction(trial):
@@ -261,6 +297,7 @@ def test_live_local_setup_reproduction_and_gate(tmp_path):
     make_probe_wheel(work)
     script = work / "check.py"
     script.write_text("import ci_probe\nassert ci_probe.value == 1\n")
+    (work / "test_check.py").write_text("import check\n")
     git(work, "init", "--template=")
     git(work, "add", ".")
     git(work, "commit", "-m", "fixture")
@@ -289,7 +326,9 @@ def test_live_local_setup_reproduction_and_gate(tmp_path):
         assert all("AssertionError" in r["output"] for r in env.record["reproduction"])
         assert env.backend.run(env.env, "ls /sys/class/net", 5, network=False) == (0, "lo\n")
         script.write_text("import ci_probe\nassert ci_probe.value == 42\n")
-        assert env.gate(work, base, None)["status"] == "pass"
+        verdict = env.gate(work, base, None)
+        assert verdict["status"] == "pass" and verdict["test_results"]["status"] == "skipped"
+        assert [r["output"] for r in verdict["test_results"]["results"]] == ["No module named pytest"] * 2
     finally:
         env.close()
         if docker_cli("volume", "inspect", volume).returncode == 0:

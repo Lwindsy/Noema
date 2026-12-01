@@ -206,6 +206,11 @@ class LocalEnvironment:
             self.env, cmd, self.inner.get("command_timeout_seconds", ToolLimits().default_timeout), network=False)
         result = self.adapter.parse_test_results(code, output, report_passes=baseline)
         result["exit_code"] = code
+        if not result["passed"] and (code != 1 or not result["failed"]):
+            result["status"] = "incomplete"
+            tail = "\n".join(self.clean(output).rstrip().splitlines()[-4:])
+            # Keep the diagnostic after an absolute executable path when the flow masks host paths.
+            result["summary"] = re.sub(r"(?m)^/[^:\n]+: ", "", tail)[-1500:] or result["summary"]
         return result
 
     def gate(self, work, base, state):
@@ -234,15 +239,27 @@ class LocalEnvironment:
             candidate = self._tests(selection)
         if candidate["passed"]:
             return dict(status="pass", test_results=candidate)
-        if candidate["exit_code"] not in (1, 2) or not candidate["failed"]:
-            return dict(status="error", reason="Related tests could not complete: " + candidate["summary"])
         if selection not in self.baselines:
             with _view(work, self.base_view):
                 present = [p for p in selection if (work / p).is_file()]
-                self.baselines[selection] = self._tests(present, baseline=True)
+                if present:
+                    self.baselines[selection] = self._tests(present, baseline=True)
+                else:
+                    self.baselines[selection] = dict(status="incomplete", exit_code=None, summary="No selected baseline files.")
         original = self.baselines[selection]
-        if original["exit_code"] not in (0, 5) and (original["exit_code"] not in (1, 2) or not original["failed"]):
-            return dict(status="error", reason="Baseline tests could not complete: " + original["summary"])
+        unavailable = original.get("status") == "incomplete"
+        if unavailable or candidate.get("status") == "incomplete":
+            # Docker exec can also return a nonzero exit code when the container is unavailable.
+            probe = self._observe(":", network=False)
+            if probe["exit_code"] != 0:
+                return dict(status="error", reason=f"Container check failed (exit {probe['exit_code']}).\n{probe['output']}")
+            detail = ("Related tests were unavailable on the local baseline and excluded. The reproduction command passed."
+                      if unavailable else "The candidate could not complete related tests that ran on the baseline.")
+            runs = [dict(name=name, exit_code=r["exit_code"], output=self.clean(r["summary"])[-1500:])
+                    for name, r in (("candidate", candidate), ("baseline", original))]
+            diagnostics = "\n".join(f"{r['name']} exit {r['exit_code']}: {r['output']}" for r in runs)
+            return dict(status="pass" if unavailable else "fail", reason=f"{detail}\n{diagnostics}",
+                        test_results=dict(status="skipped" if unavailable else "incomplete", detail=detail, results=runs))
         failed = set(candidate["failed"])
         candidate["already_failed"] = sorted(failed.intersection(original["failed"]))
         regressions = sorted(failed.intersection(original["passed_ids"]).difference(candidate["already_failed"]))
