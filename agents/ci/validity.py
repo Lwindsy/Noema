@@ -19,6 +19,7 @@ from .eval_forks import _network, _state
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, APIError, GitHubAPI, component, repository, role_token
 from .job_identity import job_name_candidates, normalize_job_name, require_yaml
 from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, run_outer_loop
+from .tag_diagnostics import failed_tag_steps
 from .task import read_tasks
 from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, _transport_error, checkout_workspace
 
@@ -29,7 +30,7 @@ CATEGORIES = (
 )
 RETRYABLE = {"api_error", "infra", "timeout", "no_signal", "error"}
 LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
-JUDGMENT_VERSION = 4
+JUDGMENT_VERSION = 5
 
 
 class _SharedQuota:
@@ -89,9 +90,12 @@ class _QueueAdmission:
                 self.changed.notify_all()
 
 
-def _ambiguous_job_names(names, workflow):
+def _proven_name_collisions(names, workflow):
+    # A complete runtime list can resolve uncertain templates. A collision whose
+    # names are proven in YAML still leaves the historical definition ambiguous
+    # when only one of the definitions is present in the replay.
     return {name for name, candidates in job_name_candidates(names, workflow).items()
-            if len(candidates) != 1 or candidates[0][1] == "possible"}
+            if sum(kind == "exact" for _, kind in candidates) > 1}
 
 
 def _baseline_jobs(task, jobs, *, complete, workflow):
@@ -100,16 +104,33 @@ def _baseline_jobs(task, jobs, *, complete, workflow):
     if not originals:
         return {}
     counts = Counter(expected for _, expected in originals)
-    collisions = _ambiguous_job_names(counts, workflow)
-    actual = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
+    actual = {}
+    hidden_names = False
+    for job in jobs or []:
+        name = normalize_job_name(job["name"])
+        if name == "[REDACTED]":
+            hidden_names = True
+        else:
+            actual.setdefault(name, []).append(job)
+    names_complete = complete and jobs is not None and not hidden_names
+    matches_by_name = {
+        job["job_name"]: [observed for alias in {normalize_job_name(job["job_name"]), expected}
+                          for observed in actual.get(alias, ())]
+        for job, expected in originals
+    }
+    unique_names = {expected for job, expected in originals
+                    if names_complete and counts[expected] == 1 and len(matches_by_name[job["job_name"]]) == 1}
+    collisions = _proven_name_collisions(unique_names, workflow) if unique_names else set()
     states = {}
     for original, expected in originals:
         name = original["job_name"]
-        matches = [job for job in actual if normalize_job_name(job["name"]) in {normalize_job_name(name), expected}]
-        if counts[expected] > 1 or expected in collisions or len(matches) > 1:
+        matches = matches_by_name[name]
+        if not matches:
+            outcome = "missing" if names_complete else "unknown"
+        elif counts[expected] > 1 or expected in collisions or len(matches) > 1:
             outcome = "ambiguous"
-        elif not matches:
-            outcome = "missing" if complete and jobs is not None and len(actual) == len(jobs) else "unknown"
+        elif not names_complete:
+            outcome = "unknown"
         else:
             job = matches[0]
             conclusion = job.get("conclusion") if job.get("status") == "completed" else None
@@ -216,16 +237,17 @@ def _run_arm(task, target, work, path, label, lock, queue, token, api, org, poll
         state.pop("owned_checkout")
         _atomic_json(path, state)
     saved = state.get("result")
-    recheck_checkout = saved and saved["verdict"] == "checkout_failed" and saved.get("reason") == "other"
+    if rejudge and not (state.get("sha") and state.get("run_ids")):
+        return saved or _arm_record(dict(verdict="api_error", reason="rejudge_no_run_id"), 0, 0)
     old_observation = saved and state.get("sha") and saved.get("judgment_version", 1) < JUDGMENT_VERSION
-    refresh = old_observation or (rejudge and (state.get("sha") or recheck_checkout))
+    refresh = old_observation or rejudge
     if saved and saved["verdict"] not in RETRYABLE and not refresh:
         return saved
     publication = state.setdefault("publication", "published" if state.get("run_ids") else "legacy")
     if publication == "legacy" and state.get("run_ids"):
         state["publication"] = "published"
-    if rejudge and state.get("sha") and publication in {"retry", "rejected"}:
-        state["publication"] = "published" if state.get("run_ids") else "legacy"
+    if rejudge:
+        state["publication"] = "published"
 
     def save_push(sha, start, branch):
         state.update(sha=sha, push_started=start, branch=branch, run_ids=[], publication="pending")
@@ -271,7 +293,7 @@ def _run_arm(task, target, work, path, label, lock, queue, token, api, org, poll
                            checkpoint=checkpoint, save_checkout=save_checkout, arm=label)
             result = _attempt_arm(task, target, work, label, lock, queue, token, api, org,
                                   polling, checkout_timeout, workflow, options)
-        if _retry_published(result, state["publication"]):
+        if not rejudge and _retry_published(result, state["publication"]):
             state["publication"] = "retry"
             _atomic_json(path, state)
         if result["verdict"] not in RETRYABLE or attempt > retries:
@@ -599,9 +621,24 @@ def report(args) -> None:
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
     statuses, data = {}, []
+    tag_step_counts = {}
     for split in ("test", "dev"):
         tasks = _tasks(root, split)
-        cohort = [rows.get(t.id, dict(task_id=t.id, split=split, category="pending")) for t in tasks]
+        cohort = []
+        tag_step_counts[split] = Counter()
+        for task in tasks:
+            row = rows.get(task.id, dict(task_id=task.id, split=split, category="pending"))
+            arm = {"baseline_other_failure": "baseline", "fix_failed": "fix"}.get(row["category"])
+            if arm and (row.get(arm) or {}).get("jobs"):
+                try:
+                    workflow = _workflow_snapshot(root, task)
+                except (OSError, ValueError):
+                    workflow = ""
+                tag_steps = failed_tag_steps(row[arm], workflow)
+                if tag_steps:
+                    row = dict(row, exclusion_detail="git_tag_step_failure", tag_failure_steps=tag_steps)
+                    tag_step_counts[split][row["category"]] += 1
+            cohort.append(row)
         data.extend(cohort)
         counts = Counter(row["category"] for row in cohort)
         statuses[split] = {key: counts[key] for key in (*CATEGORIES, "pending")}
@@ -628,6 +665,11 @@ def report(args) -> None:
                   "Infrastructure observations were " + (", ".join(f"{reason} ({n})" for reason, n in issues.items()) or "none") + ".",
                   "A task is usable when at least one original failed job reproduces at its recorded step "
                   "(or fails when no step was recorded) and the repair workflow succeeds with every job successful or skipped."])
+    lines.extend(["", "## Exclusions with a Git tag step failure", "",
+                  "Counts use failed step names and matching archived commands as evidence of possible missing tags.", "",
+                  "| Split | Different baseline failure | Fix failed | Total |", "| --- | ---: | ---: | ---: |"])
+    for split, counts in tag_step_counts.items():
+        lines.append(f"| {split} | {counts['baseline_other_failure']} | {counts['fix_failed']} | {sum(counts.values())} |")
     rejudged = [row for row in data if "rejudged_from" in row]
     if rejudged:
         lines.extend(["", f"## Rejudged results ({len(rejudged)})", ""])
@@ -635,7 +677,10 @@ def report(args) -> None:
     tmp = output / "STATUS.tmp"
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     tmp.replace(output / "STATUS.md")
-    _atomic_json(output / "validity.json", dict(counts=statuses, tasks=data))
+    _atomic_json(output / "validity.json", dict(counts=statuses,
+                 exclusion_subcategories=dict(git_tag_step_failure={split: dict(counts)
+                                                                    for split, counts in tag_step_counts.items()}),
+                 tasks=data))
 
 
 def register_cli(commands) -> None:

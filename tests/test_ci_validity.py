@@ -1,6 +1,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,12 +11,17 @@ import pytest
 from agents.ci import cli, eval_forks, outer_loop, pilot, validity
 from agents.ci.github_api import APIError, GitHubAPI
 from agents.ci.job_identity import job_name_candidates
+from agents.ci.tag_diagnostics import failed_tag_steps
 from agents.ci.task import Task, write_tasks
 from agents.ci.workspace import WorkspaceError
 
 
-pytest.importorskip("yaml")
 WORKFLOW = "jobs:\n  test:\n    name: Test (ubuntu-latest)\n  Other: {}\n"
+
+
+@pytest.fixture
+def yaml_parser():
+    return pytest.importorskip("yaml")
 
 
 @pytest.fixture
@@ -42,6 +48,78 @@ def _run(run_id, status="completed", conclusion="success", **fields):
     return {**data, **fields}
 
 
+def test_incomplete_or_redacted_runtime_job_names_cannot_prove_uniqueness(task):
+    failed = _job("Test (ubuntu-24.04)", "failure", "Tests")
+    for jobs, complete in [([failed], False), ([failed, _job("[REDACTED]", "skipped")], True)]:
+        states = validity._baseline_jobs(task, jobs, complete=complete, workflow=WORKFLOW)
+        assert states["Test (ubuntu-latest)"] == "unknown"
+
+
+def test_duplicate_runtime_names_are_ambiguous_without_yaml(task):
+    jobs = [_job("Test (ubuntu-24.04)", "failure", "Tests"), _job("Test (ubuntu-24.04)", "skipped")]
+    assert validity._baseline_jobs(task, jobs, complete=True, workflow=WORKFLOW)["Test (ubuntu-latest)"] == "ambiguous"
+
+
+@pytest.mark.usefixtures("yaml_parser")
+def test_proven_duplicate_names_across_triggers_remain_ambiguous(task):
+    workflow = """jobs:
+  historical:
+    if: github.event_name == 'pull_request'
+    name: Test
+  replay:
+    if: github.event_name == 'push'
+    name: Test
+"""
+    original = replace(task, failed_jobs=[{"job_name": "Test", "steps": ["Tests"]}])
+    assert validity._baseline_jobs(original, [_job("Test", "failure", "Tests")], complete=True,
+                                   workflow=workflow) == {"Test": "ambiguous"}
+
+
+@pytest.mark.usefixtures("yaml_parser")
+def test_proven_same_name_matrix_variants_remain_ambiguous(task):
+    workflow = """jobs:
+  tests:
+    name: Tests (${{ matrix.python }})
+    strategy:
+      matrix:
+        python: ['3.10']
+        group: [1, 2, 3, 4, 5, 6, 7, 8]
+"""
+    name = "Tests (3.10)"
+    original = replace(task, failed_jobs=[{"job_name": name, "steps": ["Tests"]}])
+    assert validity._baseline_jobs(original, [_job(name, "failure", "Tests")], complete=True,
+                                   workflow=workflow) == {name: "ambiguous"}
+
+
+@pytest.mark.usefixtures("yaml_parser")
+@pytest.mark.parametrize(("name", "definition"), [
+    ("Linux / Python 3.11 / tox -e security", """    name: Linux / Python ${{ matrix.config['python-version'] }} / tox -e ${{ matrix.config['tox-env'] }}
+    strategy:
+      matrix:
+        config: [{python-version: '3.11', tox-env: security}, {python-version: '3.12', tox-env: type-checking}]
+"""),
+    ("test (3.13, pylint)", """    strategy:
+      matrix:
+        include: [{python-version: '3.13', env: {TOXENV: pylint}}, {python-version: '3.9', env: {TOXENV: typing}}]
+"""),
+    ("test / source-code-checks", "    uses: ./.github/workflows/test.yml\n"),
+    ("Linux Functional (3.10)", """    name: Linux ${{ matrix.test-name }} (${{ matrix.python-version }})
+    strategy:
+      matrix:
+        python-version: ${{ fromJSON(needs.set_python_versions.outputs.versions) }}
+        include: [{test-name: Functional}, {test-name: Integration}]
+"""),
+])
+def test_unique_runtime_names_resolve_uncertain_static_candidates(task, name, definition):
+    workflow = "jobs:\n  test:\n" + definition
+    original = replace(task, failed_jobs=[{"job_name": name, "steps": ["Tests"]}])
+    states = validity._baseline_jobs(original, [_job(name, "failure", "Tests")], complete=True, workflow=workflow)
+    assert states == {name: "reproduced"}
+    assert validity._baseline_jobs(original, [_job("Other", "failure", "Tests")], complete=True,
+                                   workflow=workflow) == {name: "missing"}
+
+
+@pytest.mark.usefixtures("yaml_parser")
 def test_baseline_accepts_one_named_failure_and_handles_missing_steps(task):
     jobs = [_job("Test (ubuntu-24.04)", "failure", "Tests"), _job("Other", "cancelled")]
     assert set(validity._baseline_jobs(task, jobs, complete=True, workflow=WORKFLOW).values()) == {"reproduced", "unknown"}
@@ -54,6 +132,7 @@ def test_baseline_accepts_one_named_failure_and_handles_missing_steps(task):
     assert validity._baseline_jobs(task, [], complete=True, workflow=WORKFLOW)["Other"] == "missing"
 
 
+@pytest.mark.usefixtures("yaml_parser")
 def test_baseline_uses_all_actual_failures_and_excludes_timed_out_jobs(task):
     name = "Test (ubuntu-24.04)"
     both = dict(_job(name, "failure", "Setup"), failed_steps=["Setup", "Tests"])
@@ -64,6 +143,7 @@ def test_baseline_uses_all_actual_failures_and_excludes_timed_out_jobs(task):
         assert validity._baseline_jobs(task, jobs, complete=True, workflow=WORKFLOW)["Test (ubuntu-latest)"] == expected
 
 
+@pytest.mark.usefixtures("yaml_parser")
 def test_baseline_refuses_colliding_matrix_values_and_workflow_jobs(task):
     original = {"job_name": "Test (ubuntu-latest)", "steps": ["Tests"]}
     other = {"job_name": "Test (ubuntu-24.04)", "steps": ["Tests"]}
@@ -80,6 +160,7 @@ def test_baseline_refuses_colliding_matrix_values_and_workflow_jobs(task):
     assert validity._baseline_jobs(replace(task, failed_jobs=[]), today, complete=True, workflow=WORKFLOW) == {}
 
 
+@pytest.mark.usefixtures("yaml_parser")
 def test_baseline_distinguishes_job_definitions_by_matrix_values(task):
     raw = """jobs:
   a:
@@ -98,6 +179,7 @@ def test_baseline_distinguishes_job_definitions_by_matrix_values(task):
                                    workflow=raw) == {"Test A": "reproduced"}
 
 
+@pytest.mark.usefixtures("yaml_parser")
 def test_baseline_does_not_expand_enumerable_jit_target_to_any_job(task, tmp_path):
     raw = """jobs:
   interpreter:
@@ -126,6 +208,7 @@ def test_baseline_does_not_expand_enumerable_jit_target_to_any_job(task, tmp_pat
 
 @pytest.mark.parametrize("header", [">-", ">", ">+"])
 @pytest.mark.parametrize("name", ["Test", "Test suite"])
+@pytest.mark.usefixtures("yaml_parser")
 def test_baseline_catches_name_collision_with_folded_yaml_scalar(task, name, header):
     folded = "\n      ".join(name.split(" "))
     raw = f"jobs:\n  a:\n    name: {name}\n  b:\n    name: {header}\n      {folded}\n\n    runs-on: ubuntu-latest\n"
@@ -135,6 +218,7 @@ def test_baseline_catches_name_collision_with_folded_yaml_scalar(task, name, hea
 
 
 @pytest.mark.parametrize(("name", "yaml_value"), [("Test", r'"T\u0065st"'), ("It's a test", "'It''s a test'")])
+@pytest.mark.usefixtures("yaml_parser")
 def test_yaml_escaped_matrix_values_can_name_the_same_job(task, name, yaml_value):
     raw = f"""jobs:
   fixed:
@@ -151,6 +235,7 @@ def test_yaml_escaped_matrix_values_can_name_the_same_job(task, name, yaml_value
                                    workflow=raw) == {name: "ambiguous"}
 
 
+@pytest.mark.usefixtures("yaml_parser")
 def test_matrix_include_exclude_and_dynamic_names():
     workflow = """jobs:
   static:
@@ -178,6 +263,7 @@ def test_matrix_include_exclude_and_dynamic_names():
     }
 
 
+@pytest.mark.usefixtures("yaml_parser")
 def test_finite_matrix_formats_and_default_suffixes():
     workflow = """jobs:
   tox:
@@ -224,7 +310,8 @@ def test_validity_categories(baseline, fix, reproduced, expected):
     ("fix", "neutral", "success", "failed"),
     ("fix", "cancelled", "cancelled", "infra"),
 ])
-def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatch, arm, conclusion, job_conclusion, expected):
+def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatch, arm, conclusion,
+                                                      job_conclusion, expected):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     monkeypatch.setattr(outer_loop, "_git", Mock())
@@ -263,13 +350,13 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
     assert result["jobs"][0]["failed_step"] == "Setup"
     assert result["jobs"][0]["failed_steps"] == ["Setup", "Tests"]
     if job_conclusion == "failure":
+        pytest.importorskip("yaml")
         assert validity._baseline_jobs(task, result["jobs"], complete=True, workflow=WORKFLOW)["Test (ubuntu-latest)"] == "reproduced"
     saved.assert_called_once_with([100])
     assert sum("head_sha=" in path for _, path in calls) >= 3
     assert all(method == "GET" for method, _ in calls)
     if arm == "baseline" and job_conclusion == "neutral":
-        states = validity._baseline_jobs(task, result["jobs"], complete=True, workflow=WORKFLOW)
-        assert validity.classify(result, {"verdict": "passed"}, "reproduced" in states.values()) == "baseline_passed"
+        assert validity.classify(result, {"verdict": "passed"}, False) == "baseline_passed"
 
 
 def test_queued_and_running_workflows_have_no_local_deadline(monkeypatch):
@@ -459,6 +546,24 @@ def test_legacy_checkpoint_confirms_branch_by_task_prefix_and_sha(task):
     api.request.assert_called_once_with("GET", f"/repos/eval/project/git/matching-refs/heads/noema-eval/{task.id}")
 
 
+def test_rejudging_disappeared_run_does_not_publish_a_replacement(task, tmp_path, monkeypatch):
+    checkpoint = tmp_path / "saved.json"
+    checkpoint.write_text(json.dumps(dict(target="eval/project", sha="c" * 40, push_started=0, run_ids=[123],
+                                          publication="published", result={"verdict": "failed"})), encoding="utf-8")
+    observe = Mock(return_value=dict(verdict="infra", reason="run_missing", jobs=None))
+    monkeypatch.setattr(validity, "_attempt_arm", observe)
+    monkeypatch.setattr(validity.time, "sleep", Mock())
+    result = validity._run_arm(
+        task, "eval/project", tmp_path, checkpoint, "baseline", validity.Lock(), validity._QueueAdmission(8),
+        "mock-token", Mock(), "eval", {"interval": 1}, 10, 1, WORKFLOW, rejudge=True,
+    )
+    assert result["verdict"] == "infra"
+    assert observe.call_count == 2
+    assert all(call.args[-1]["resume_sha"] == "c" * 40 and call.args[-1]["run_ids"] == [123]
+               for call in observe.call_args_list)
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["publication"] == "published"
+
+
 def test_quota_reads_headers_from_real_client_and_preserves_reserve():
     now = [0]
 
@@ -517,6 +622,57 @@ def test_queue_blocks_push_until_unobserved_and_queued_work_clears():
     assert not thread.is_alive()
 
 
+def test_validity_cli_reports_missing_optional_yaml_before_reading_inputs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    args = ["validity", "run", "--import-dir", str(tmp_path / "missing-import"),
+            "--plan", str(tmp_path / "missing-plan"), "--workspace-root", str(tmp_path / "workspace"),
+            "--results-dir", str(tmp_path / "results"), "--split", "dev"]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 1
+    assert "Install noema[ci]" in capsys.readouterr().err
+    assert not (tmp_path / "workspace").exists()
+
+
+def test_report_counts_excluded_tag_steps_without_changing_primary_categories(task, tmp_path):
+    root = tmp_path / "import"
+    (root / "tasks").mkdir(parents=True)
+    kept = replace(task, id="kept")
+    write_tasks(root / "tasks/test.jsonl", [task, kept])
+    write_tasks(root / "tasks/dev.jsonl", [])
+    data = tmp_path / "results"
+    data.mkdir()
+    jobs = [_job("Test", "failure", "Get tags"), _job("Test 2", "success", "Run git describe")]
+    failure = dict(verdict="failed", jobs=jobs)
+    pilot._append_row(data / "results.jsonl", dict(task_id=task.id, split="test", category="fix_failed", fix=failure))
+    pilot._append_row(data / "results.jsonl", dict(task_id=kept.id, split="test", category="usable", baseline=failure))
+    output = tmp_path / "report"
+    assert cli.main(["validity", "report", "--import-dir", str(root), "--results-dir", str(data),
+                     "--out", str(output)]) == 0
+    result = json.loads((output / "validity.json").read_text(encoding="utf-8"))
+    assert result["exclusion_subcategories"]["git_tag_step_failure"]["test"] == {"fix_failed": 1}
+    assert result["tasks"][0]["category"] == "fix_failed"
+    assert result["tasks"][0]["tag_failure_steps"] == ["Get tags"]
+    assert "exclusion_detail" not in result["tasks"][1]
+    assert "| test | 0 | 1 | 1 |" in (output / "STATUS.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.usefixtures("yaml_parser")
+def test_tag_heuristic_uses_archived_step_command_and_ignores_no_tags_and_timeout():
+    workflow = """jobs:
+  build:
+    steps:
+      - name: Read version
+        run: git describe --tags
+      - name: Update shallow history
+        run: git fetch --no-tags origin
+"""
+    jobs = [_job("build", "failure", "Read version"), _job("clone", "failure", "Update shallow history"),
+            _job("slow", "timed_out", "Get tags"), _job("command", "failure", "Run git fetch origin +refs/tags/*:refs/tags/*")]
+    assert failed_tag_steps({"jobs": jobs}, workflow) == ["Read version", "Run git fetch origin +refs/tags/*:refs/tags/*"]
+
+
+@pytest.mark.usefixtures("yaml_parser")
 def test_validity_cli_runs_both_arms_with_explicit_test_access_and_resumes(task, tmp_path, monkeypatch):
     root = tmp_path / "import"
     (root / "tasks").mkdir(parents=True)
