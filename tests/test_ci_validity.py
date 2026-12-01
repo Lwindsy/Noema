@@ -394,6 +394,9 @@ def test_validity_cli_runs_both_arms_with_explicit_test_access_and_resumes(task,
                                           "tasks": [{"task_id": task.id, "repo": task.repo}]}],
     }))
     monkeypatch.setenv("NOEMA_CI_EVAL_TOKEN", "mock-token")
+    offline_api = Mock()
+    offline_api.request.side_effect = AssertionError("Unexpected GitHub request")
+    monkeypatch.setattr(validity, "GitHubAPI", lambda *a, **k: offline_api)
     monkeypatch.setattr(pilot, "_read_patch", lambda *a: pytest.fail("Unexpected patch access"))
     monkeypatch.setattr(validity, "checkout_workspace", lambda t, path, **kw: path.mkdir())
     monkeypatch.setattr(validity.time, "sleep", Mock())
@@ -446,6 +449,7 @@ def test_validity_cli_runs_both_arms_with_explicit_test_access_and_resumes(task,
     for arm, run_id in (("baseline", 20), ("fix", 21)):
         path = results / ".checkpoints" / f"{task.id}-{arm}.json"
         state = json.loads(path.read_text(encoding="utf-8"))
+        state.pop("publication", None)
         state.update(sha="c" * 40, push_started=0, run_ids=[run_id])
         state["result"].pop("judgment_version")
         if arm == "baseline":

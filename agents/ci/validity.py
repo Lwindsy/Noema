@@ -254,6 +254,8 @@ def _run_arm(task, target, work, path, label, lock, queue, token, api, org, poll
     if saved and saved["verdict"] not in RETRYABLE and not refresh:
         return saved
     publication = state.setdefault("publication", "published" if state.get("run_ids") else "legacy")
+    if publication == "legacy" and state.get("run_ids"):
+        state["publication"] = "published"
     if rejudge and state.get("sha") and publication in {"retry", "rejected"}:
         state["publication"] = "published" if state.get("run_ids") else "legacy"
 
