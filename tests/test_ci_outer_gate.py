@@ -113,11 +113,11 @@ def job(job_id, name="lint", step="Check"):
 def gate(monkeypatch, task, tmp_path):
     monkeypatch.setenv("TEST_GATE_EVAL", TOKEN)
 
-    def setup(run, *, workflow="jobs: {}", fetch=None, **options):
+    def setup(run, *, workflow="jobs: {}", repo=REPO, fetch=None, **options):
         observe = Mock(return_value=run)
         monkeypatch.setattr(outer_gate, "run_outer_loop", observe)
         download = fetch or Mock(return_value=LOG)
-        outer = outer_gate.make_outer_gate(task, REPO, workflow, arm="no-skill", org="eval-org",
+        outer = outer_gate.make_outer_gate(task, repo, workflow, arm="no-skill", org=repo.split("/")[0],
                                            token_env="TEST_GATE_EVAL", api=object(), fetch_log=download, **options)
         return lambda attempt=1: outer(tmp_path, task.failed_sha, object(), attempt), observe, download
 
@@ -205,9 +205,10 @@ def test_feedback_removes_private_metadata_and_new_refs(gate):
     branch = "noema-eval/synthetic/private-attempt"
     run_url = f"https://github.com/{REPO}/actions/runs/50"
     commit = "1b2c3d4e" * 5
-    secrets = (REPO, "private-fork", branch, run_url, commit, commit[:8], TOKEN,
+    secrets = (REPO, "eval-org", branch, run_url, commit, commit[:8], TOKEN,
                "future-tag", "future-branch", "[new tag]", "[new branch]", "ghp_" + "Z" * 30)
     trace = "\n".join([f"error: failed in {REPO} on {branch}", f"{run_url}/job/23 {commit} {commit[:8]}",
+                       "GITHUB_REPOSITORY_OWNER=eval-org",
                        f"Working directory: /work/private-fork {TOKEN} {secrets[-1]}",
                        "2025-01-01T00:00:00Z  * [new tag] future-tag -> future-tag",
                        " * [new \x1b[31mbranch\x1b[0m] future-branch -> future-branch", "tail sentinel"])
@@ -217,7 +218,35 @@ def test_feedback_removes_private_metadata_and_new_refs(gate):
     result = outer()
     feedback = "\n".join(result[key] for key in ("reason", "excerpt", "signature"))
     assert all(secret not in feedback for secret in secrets)
+    assert "/work/private-fork" in result["excerpt"]
     assert "tail sentinel" in result["excerpt"] and result["run"] is record
+
+
+def test_feedback_preserves_package_paths_and_dossier_signature(task, gate):
+    log = ("##[group]Run lint\n##[endgroup]\n"
+           "errbot/core.py:42:2: F821 missing errbot.core.dispatch\n"
+           "errbot/tests/test_core.py:17:2: F821 missing errbot.core.dispatch\n"
+           "##[error]Process completed with exit code 1.")
+    outer, _, _ = gate(dict(verdict="failed", jobs=[job(23)]), repo="noema-ci-eval/errbot",
+                       fetch=Mock(return_value=log.encode()))
+    result = outer()
+    for detail in ("errbot/core.py:42", "errbot/tests/test_core.py:17", "errbot.core.dispatch"):
+        assert detail in result["excerpt"]
+    assert result["signature"] == build_dossier(task, [("lint", log)])["signature"]
+
+
+def test_feedback_preserves_sha256_and_masks_full_commit(gate):
+    digest = "abcd1234" * 8
+    log = f"sha256:{digest}\ncommit: {'B' * 40}"
+    outer, _, _ = gate(dict(verdict="failed", jobs=[job(23)]), fetch=Mock(return_value=log.encode()))
+    assert f"sha256:{digest}\ncommit: [commit]" in outer()["excerpt"]
+
+
+def test_feedback_only_masks_known_prefixes_of_at_least_seven_digits(gate):
+    record = dict(verdict="failed", jobs=[job(23)], sha="2025123" + "b" * 33)
+    log = b"year=2025 line=20251 count=202512 candidate=2025123 base=AAAAAAA other=2025124"
+    outer, _, _ = gate(record, fetch=Mock(return_value=log))
+    assert "year=2025 line=20251 count=202512 candidate=[commit] base=[commit] other=2025124" in outer()["excerpt"]
 
 
 @pytest.mark.parametrize("limit", [128, 4000])

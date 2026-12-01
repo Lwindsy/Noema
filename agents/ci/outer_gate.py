@@ -24,7 +24,7 @@ DEFAULT_LOG_BYTES = 256 * 1024
 DEFAULT_LOG_TIMEOUT = 30
 _NEW_REF = re.compile(r"\*\s*\[new\s+(?:tag|branch)\]", re.I)
 _URL = re.compile(r"(?:https?://|ssh://|git://|git@github\.com:)[^\s<>\"']+", re.I)
-_HEX = re.compile(r"(?<![0-9a-f])[0-9a-f]{4,64}(?![0-9a-f])", re.I)
+_HEX = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.I)
 
 
 def _feedback_filter(run, repo, run_id, base, token):
@@ -34,7 +34,8 @@ def _feedback_filter(run, repo, run_id, base, token):
             private.add(row["html_url"])
     literals = private | {quote(s, safe="") for s in private} | {s.replace("/", "\\") for s in private}
     patterns = [re.escape(s) for s in sorted(literals, key=len, reverse=True)]
-    patterns.append(r"(?<![\w-])" + re.escape(repo.split("/")[-1]) + r"(?![\w-])")
+    owner = repo.partition("/")[0]
+    patterns.append(r"(?<![\w-])" + re.escape(owner) + r"(?![\w-])")
     hidden = re.compile("|".join(patterns), re.I)
     commits = [s.lower() for s in (run.get("sha"), base) if s]
     secrets = credential_forms(token)
@@ -48,7 +49,7 @@ def _feedback_filter(run, repo, run_id, base, token):
 
     def safe_hash(match):
         value = match[0].lower()
-        if len(value) >= 40 or any(sha.startswith(value) for sha in commits):
+        if len(value) == 40 or any(sha.startswith(value) for sha in commits):
             return "[commit]"
         return match[0]
 
