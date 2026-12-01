@@ -75,38 +75,7 @@ def _flow_parts(value):
     yield start, value[start:]
 
 
-def _block_job_name(lines, key_indent, header):
-    explicit = re.search(r"[1-9]", header)
-    margin = key_indent + int(explicit[0]) if explicit else None
-    contents = []
-    for raw in lines:
-        line = raw.rstrip("\r\n")
-        if not line.strip():
-            contents.append("")
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if indent <= key_indent or (margin is not None and indent < margin):
-            break
-        if margin is None:
-            margin = indent
-        contents.append(line[margin:])
-    named = [(index, line) for index, line in enumerate(contents) if line]
-    if not named:
-        return ""
-    index, previous = named[0]
-    parts = ["\n" * index, previous]
-    for next_index, line in named[1:]:
-        distance = next_index - index
-        if header.startswith("|") or previous.startswith((" ", "\t")) or line.startswith((" ", "\t")):
-            separator = "\n" * distance
-        else:
-            separator = " " if distance == 1 else "\n" * (distance - 1)
-        parts.extend((separator, line))
-        index, previous = next_index, line
-    return "".join(parts)
-
-
-def _runner_fields(text, *, block_job_names=False):
+def _runner_fields(text):
     """Yield scalar spans and mapping paths from block and single-line flow YAML."""
 
     def values(path, s, offset):
@@ -129,8 +98,7 @@ def _runner_fields(text, *, block_job_names=False):
     stack = []
     block = None
     offset = 0
-    lines = text.splitlines(keepends=True)
-    for index, raw in enumerate(lines):
+    for raw in text.splitlines(keepends=True):
         base = offset
         offset += len(raw)
         line = raw.rstrip("\r\n")
@@ -170,11 +138,7 @@ def _runner_fields(text, *, block_job_names=False):
             stack.append((key_indent, path))
         elif key and re.fullmatch(r"[|>][+-]?\d*[+-]?", value.strip()):
             block = key_indent
-            header = value.strip()
-            if block_job_names and len(path) == 3 and path[0] == "jobs" and path[2] == "name":
-                yield path, base + pos, _block_job_name(lines[index + 1:], key_indent, header)
-            else:
-                yield path, base + pos, header
+            yield path, base + pos, value.strip()
         else:
             yield from values(path, value, base + pos)
 

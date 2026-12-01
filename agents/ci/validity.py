@@ -17,7 +17,8 @@ from uuid import uuid4
 from . import pilot
 from .eval_forks import _network, _state
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, APIError, GitHubAPI, component, repository, role_token
-from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, _runner_fields, run_outer_loop
+from .job_identity import job_name_candidates, normalize_job_name, require_yaml
+from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, run_outer_loop
 from .task import read_tasks
 from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, _transport_error, checkout_workspace
 
@@ -28,7 +29,7 @@ CATEGORIES = (
 )
 RETRYABLE = {"api_error", "infra", "timeout", "no_signal", "error"}
 LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
-JUDGMENT_VERSION = 3
+JUDGMENT_VERSION = 4
 
 
 class _SharedQuota:
@@ -89,66 +90,22 @@ class _QueueAdmission:
 
 
 def _ambiguous_job_names(names, workflow):
-    definitions = {}
-    for path, offset, value in _runner_fields(workflow, block_job_names=True):
-        if len(path) >= 3 and path[0] == "jobs":
-            quoted = offset > 0 and workflow[offset - 1] in "'\""
-            opaque = "${{" in value or (not quoted and value.startswith(("*", "&", "!", ">", "|")))
-            definitions.setdefault(path[1], []).append((path[2:], value, opaque))
-    patterns = []
-    for key, fields in definitions.items():
-        display = next((value for path, value, _ in fields if path == ("name",)), None)
-        matrix = {}
-        opaque_dimensions = set()
-        for path, value, opaque in fields:
-            if len(path) > 2 and path[:2] == ("strategy", "matrix") and path[2] != "exclude":
-                dimension = path[3:] if path[2] == "include" else path[2:]
-                matrix.setdefault(dimension, set()).add(value)
-                if opaque:
-                    opaque_dimensions.add(dimension)
-            elif path == ("strategy", "matrix"):
-                opaque_dimensions.add(())
-        collapsed = {new.casefold() for old, new in DEFAULT_RUNNER_MAP.items() if any(
-            {old, new.casefold()} <= {v.casefold() for v in values} for values in matrix.values()
-        )}
-        if display is None:
-            pattern = re.escape(key) + (r"(?: \(.*\))?" if matrix else "")
-        else:
-            normalized = pilot._mapped_job_name(display, DEFAULT_RUNNER_MAP)
-            parts = re.split(r"(\$\{\{.*?\}\})", normalized)
-            pattern = re.escape(parts[0])
-            for expression, literal in zip(parts[1::2], parts[2::2], strict=True):
-                ref = re.fullmatch(r"\$\{\{\s*matrix\.([\w.-]+)\s*\}\}", expression)
-                dimension = tuple(ref[1].split(".")) if ref else None
-                proven = dimension is not None and not any(
-                    dimension[:len(opaque)] == opaque for opaque in opaque_dimensions
-                )
-                values = matrix.get(dimension, ()) if proven else ()
-                choices = {pilot._mapped_job_name(value, DEFAULT_RUNNER_MAP) for value in values}
-                # Unknown expressions describe a possible name and cannot rule out a collision.
-                pattern += ("(?:" + "|".join(map(re.escape, sorted(choices))) + ")"
-                            if choices else ".*")
-                pattern += re.escape(literal)
-        implicit_collision = display is not None and "${{" not in display and any(len(v) > 1 for v in matrix.values())
-        patterns.append((re.compile(pattern), collapsed, implicit_collision))
-    collisions = set()
-    for name in names:
-        candidates = [(collapsed, implicit) for pattern, collapsed, implicit in patterns if pattern.fullmatch(name)]
-        if len(candidates) > 1 or any(implicit or any(value in name.casefold() for value in collapsed)
-                                      for collapsed, implicit in candidates):
-            collisions.add(name)
-    return collisions
+    return {name for name, candidates in job_name_candidates(names, workflow).items()
+            if len(candidates) != 1 or candidates[0][1] == "possible"}
 
 
-def _baseline_jobs(task, jobs, *, complete, workflow=""):
-    originals = [(job, pilot._mapped_job_name(job["job_name"], DEFAULT_RUNNER_MAP)) for job in task.failed_jobs]
+def _baseline_jobs(task, jobs, *, complete, workflow):
+    originals = [(job, pilot._mapped_job_name(normalize_job_name(job["job_name"]), DEFAULT_RUNNER_MAP))
+                 for job in task.failed_jobs]
+    if not originals:
+        return {}
     counts = Counter(expected for _, expected in originals)
     collisions = _ambiguous_job_names(counts, workflow)
     actual = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
     states = {}
     for original, expected in originals:
         name = original["job_name"]
-        matches = [job for job in actual if job["name"] in {name, expected}]
+        matches = [job for job in actual if normalize_job_name(job["name"]) in {normalize_job_name(name), expected}]
         if counts[expected] > 1 or expected in collisions or len(matches) > 1:
             outcome = "ambiguous"
         elif not matches:
@@ -502,6 +459,7 @@ def run(args) -> None:
     """Run one split with bounded runner pressure and append one record per finished task."""
     if args.split == "test" and not args.allow_test_reference:
         raise ValueError("Testing this split requires --allow-test-reference")
+    require_yaml()
     if (args.workers < 1 or args.max_queued < 0 or args.retries < 1
             or args.limit is not None and args.limit < 1):
         raise ValueError("Expected positive workers, retries and limit, and a nonnegative queue threshold")

@@ -9,8 +9,13 @@ import pytest
 
 from agents.ci import cli, eval_forks, outer_loop, pilot, validity
 from agents.ci.github_api import APIError, GitHubAPI
+from agents.ci.job_identity import job_name_candidates
 from agents.ci.task import Task, write_tasks
 from agents.ci.workspace import WorkspaceError
+
+
+pytest.importorskip("yaml")
+WORKFLOW = "jobs:\n  test:\n    name: Test (ubuntu-latest)\n  Other: {}\n"
 
 
 @pytest.fixture
@@ -39,14 +44,14 @@ def _run(run_id, status="completed", conclusion="success", **fields):
 
 def test_baseline_accepts_one_named_failure_and_handles_missing_steps(task):
     jobs = [_job("Test (ubuntu-24.04)", "failure", "Tests"), _job("Other", "cancelled")]
-    assert set(validity._baseline_jobs(task, jobs, complete=True).values()) == {"reproduced", "unknown"}
+    assert set(validity._baseline_jobs(task, jobs, complete=True, workflow=WORKFLOW).values()) == {"reproduced", "unknown"}
     jobs = [_job("Test (ubuntu-24.04)", "failure", "Setup"), _job("Other", "failure")]
-    assert set(validity._baseline_jobs(task, jobs, complete=True).values()) == {"fails_elsewhere", "reproduced"}
+    assert set(validity._baseline_jobs(task, jobs, complete=True, workflow=WORKFLOW).values()) == {"fails_elsewhere", "reproduced"}
     jobs = [_job("Test (ubuntu-24.04)", "failure", "Setup"), _job("Test (ubuntu-latest)", "failure", "Tests")]
-    assert validity._baseline_jobs(task, jobs, complete=False) == {
+    assert validity._baseline_jobs(task, jobs, complete=False, workflow=WORKFLOW) == {
         "Test (ubuntu-latest)": "ambiguous", "Other": "unknown",
     }
-    assert validity._baseline_jobs(task, [], complete=True)["Other"] == "missing"
+    assert validity._baseline_jobs(task, [], complete=True, workflow=WORKFLOW)["Other"] == "missing"
 
 
 def test_baseline_uses_all_actual_failures_and_excludes_timed_out_jobs(task):
@@ -56,14 +61,14 @@ def test_baseline_uses_all_actual_failures_and_excludes_timed_out_jobs(task):
     renamed = _job(name, "failure", "Renamed tests")
     for jobs, expected in (([both], "reproduced"), ([timed_out], "timed_out"), ([renamed], "fails_elsewhere"),
                            ([], "missing")):
-        assert validity._baseline_jobs(task, jobs, complete=True)["Test (ubuntu-latest)"] == expected
+        assert validity._baseline_jobs(task, jobs, complete=True, workflow=WORKFLOW)["Test (ubuntu-latest)"] == expected
 
 
 def test_baseline_refuses_colliding_matrix_values_and_workflow_jobs(task):
     original = {"job_name": "Test (ubuntu-latest)", "steps": ["Tests"]}
     other = {"job_name": "Test (ubuntu-24.04)", "steps": ["Tests"]}
     today = [_job(other["job_name"], "success"), _job(other["job_name"], "failure", "Tests")]
-    states = validity._baseline_jobs(replace(task, failed_jobs=[original, other]), today, complete=True)
+    states = validity._baseline_jobs(replace(task, failed_jobs=[original, other]), today, complete=True, workflow=WORKFLOW)
     assert set(states.values()) == {"ambiguous"}
     for workflow in (
         "jobs:\n  Test:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, ubuntu-24.04]\n",
@@ -72,7 +77,7 @@ def test_baseline_refuses_colliding_matrix_values_and_workflow_jobs(task):
         states = validity._baseline_jobs(replace(task, failed_jobs=[original]), today[1:], complete=True,
                                          workflow=workflow)
         assert states[original["job_name"]] == "ambiguous"
-    assert validity._baseline_jobs(replace(task, failed_jobs=[]), today, complete=True) == {}
+    assert validity._baseline_jobs(replace(task, failed_jobs=[]), today, complete=True, workflow=WORKFLOW) == {}
 
 
 def test_baseline_distinguishes_job_definitions_by_matrix_values(task):
@@ -119,13 +124,81 @@ def test_baseline_does_not_expand_enumerable_jit_target_to_any_job(task, tmp_pat
     assert not validity._needs_rejudge(tmp_path, original, old, {}, {})
 
 
+@pytest.mark.parametrize("header", [">-", ">", ">+"])
 @pytest.mark.parametrize("name", ["Test", "Test suite"])
-def test_baseline_catches_name_collision_with_folded_yaml_scalar(task, name):
+def test_baseline_catches_name_collision_with_folded_yaml_scalar(task, name, header):
     folded = "\n      ".join(name.split(" "))
-    raw = f"jobs:\n  a:\n    name: {name}\n  b:\n    name: >-\n      {folded}\n    runs-on: ubuntu-latest\n"
+    raw = f"jobs:\n  a:\n    name: {name}\n  b:\n    name: {header}\n      {folded}\n\n    runs-on: ubuntu-latest\n"
+    original = replace(task, failed_jobs=[{"job_name": name, "steps": ["Tests"]}])
+    assert validity._baseline_jobs(original, [_job(name + "\n", "failure", "Tests")], complete=True,
+                                   workflow=raw) == {name: "ambiguous"}
+
+
+@pytest.mark.parametrize(("name", "yaml_value"), [("Test", r'"T\u0065st"'), ("It's a test", "'It''s a test'")])
+def test_yaml_escaped_matrix_values_can_name_the_same_job(task, name, yaml_value):
+    raw = f"""jobs:
+  fixed:
+    name: "{name}"
+  matrix-job:
+    name: ${{{{ matrix.label }}}}
+    strategy:
+      matrix:
+        label: [{yaml_value}]
+"""
+    assert job_name_candidates([name], raw) == {name: [("fixed", "exact"), ("matrix-job", "exact")]}
     original = replace(task, failed_jobs=[{"job_name": name, "steps": ["Tests"]}])
     assert validity._baseline_jobs(original, [_job(name, "failure", "Tests")], complete=True,
                                    workflow=raw) == {name: "ambiguous"}
+
+
+def test_matrix_include_exclude_and_dynamic_names():
+    workflow = """jobs:
+  static:
+    name: Build ${{ matrix.label }} (${{ matrix.debug && 'debug' || 'release' }})
+    strategy:
+      matrix:
+        label: [a, b]
+        debug: [true, false]
+        exclude:
+          - label: b
+        include:
+          - label: b
+            debug: true
+  dynamic:
+    name: Deploy ${{ matrix.target }}
+    strategy:
+      matrix: ${{ fromJSON(inputs.targets) }}
+  unresolved:
+    name: Check ${{ inputs.display }}
+"""
+    names = ["Build a (debug)", "Build b (debug)", "Build b (release)", "Deploy staging", "Check title"]
+    assert job_name_candidates(names, workflow) == {
+        names[0]: [("static", "exact")], names[1]: [("static", "exact")], names[2]: [],
+        names[3]: [("dynamic", "possible")], names[4]: [("unresolved", "possible")],
+    }
+
+
+def test_finite_matrix_formats_and_default_suffixes():
+    workflow = """jobs:
+  tox:
+    name: ${{ matrix.tox == 'normal' && format('py{0}', matrix.python) || matrix.tox }}
+    strategy:
+      matrix:
+        include:
+          - tox: normal
+            python: '3.10'
+          - tox: min
+  pytest:
+    name: PyTest
+    strategy:
+      matrix:
+        python: ['3.11']
+        extra: [null]
+"""
+    names = ["py3.10", "min", "PyTest (3.11)"]
+    assert job_name_candidates(names, workflow) == {
+        names[0]: [("tox", "exact")], names[1]: [("tox", "exact")], names[2]: [("pytest", "exact")],
+    }
 
 
 @pytest.mark.parametrize(("baseline", "fix", "reproduced", "expected"), [
@@ -190,12 +263,12 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
     assert result["jobs"][0]["failed_step"] == "Setup"
     assert result["jobs"][0]["failed_steps"] == ["Setup", "Tests"]
     if job_conclusion == "failure":
-        assert validity._baseline_jobs(task, result["jobs"], complete=True)["Test (ubuntu-latest)"] == "reproduced"
+        assert validity._baseline_jobs(task, result["jobs"], complete=True, workflow=WORKFLOW)["Test (ubuntu-latest)"] == "reproduced"
     saved.assert_called_once_with([100])
     assert sum("head_sha=" in path for _, path in calls) >= 3
     assert all(method == "GET" for method, _ in calls)
     if arm == "baseline" and job_conclusion == "neutral":
-        states = validity._baseline_jobs(task, result["jobs"], complete=True)
+        states = validity._baseline_jobs(task, result["jobs"], complete=True, workflow=WORKFLOW)
         assert validity.classify(result, {"verdict": "passed"}, "reproduced" in states.values()) == "baseline_passed"
 
 
@@ -448,7 +521,7 @@ def test_validity_cli_runs_both_arms_with_explicit_test_access_and_resumes(task,
     root = tmp_path / "import"
     (root / "tasks").mkdir(parents=True)
     (root / "workflows").mkdir()
-    (root / "workflows" / f"{task.id}.yml").write_text("mock workflow")
+    (root / "workflows" / f"{task.id}.yml").write_text("# mock workflow\n" + WORKFLOW, encoding="utf-8")
     write_tasks(root / "tasks/test.jsonl", [task])
     write_tasks(root / "tasks/dev.jsonl", [replace(task, id="dev-item", split="dev")])
     plan = tmp_path / "plan.json"
