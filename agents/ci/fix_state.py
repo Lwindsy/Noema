@@ -35,6 +35,7 @@ _HYPOTHESIS = {
     "supersedes",
 }
 _ATTEMPT = {
+    "review_blind",
     "round",
     "hypothesis_id",
     "diff_ref",
@@ -144,12 +145,17 @@ def _read(directory):
             invalid(value)
         return number
 
-    return json.loads(
+    data = json.loads(
         (directory / "state.json").read_bytes(),
         object_pairs_hook=fields,
         parse_constant=invalid,
         parse_float=finite,
     )
+    if isinstance(data, dict) and isinstance(data.get("attempts"), list):
+        for attempt in data["attempts"]:
+            if isinstance(attempt, dict):
+                attempt.setdefault("review_blind", None)
+    return data
 
 
 def _write(path, content):
@@ -396,8 +402,10 @@ class FixState:
                 gate_failed=gate_failed,
                 failure_excerpt=failure_excerpt[:MAX_EXCERPT],
                 error_signature=error_signature,
+                review_blind=data["review_blind"],
             )
             data["attempts"].append(record)
+            data["review_blind"] = None
         return deepcopy(record)
 
     def set_review_blind(self, result):
