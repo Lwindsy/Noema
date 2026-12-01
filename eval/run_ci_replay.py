@@ -1,0 +1,229 @@
+"""Chronological, resumable CI repair experiments."""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import platform
+import shutil
+import sys
+from tempfile import TemporaryFile, mkdtemp
+from time import monotonic
+
+from agents.ci.crb_import import parquet_sha256
+from agents.ci.fix_flow import initial_result
+from agents.ci.locks import directory_lock
+from agents.ci.pilot import _artifact, _timing_stats
+from agents.ci.replay_config import credential_names, validate_config
+from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL
+from agents.ci.task import read_tasks
+from agents.ci.task_runner import credential_cleaner, describe_error, finish_result, run_task, save
+from agents.ci.workspace import _remove_readonly
+from eval.run_gaia import REPO_ROOT, _git_commit, _read_json, _wilson, completed_jobs, existing_result, run_worker
+
+
+def worker_env(config):
+    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR"}
+    if os.name == "nt":
+        allowed.update(("USERPROFILE", "APPDATA"))
+    if config["backend"]["kind"] == "docker":
+        allowed.update(_CLIENT_VARS)
+    allowed.update(credential_names(config))
+    return {**{k: v for k, v in os.environ.items() if k in allowed or k.upper() in allowed},
+            "PYTHONPATH": str(REPO_ROOT), "PYTHONUTF8": "1", "NOEMA_AUTO_SKILL_EVOLUTION": "0"}
+
+
+def _remaining(path, start, timeout):
+    elapsed, since = _read_json(path) if path.exists() else (0, None)
+    now = monotonic()
+    if since is not None:
+        elapsed += now - since
+    return timeout - (now - start - elapsed)
+
+
+def run_one(task, config, root, out, work_root, *, url=None):
+    directory = _artifact(out, "tasks", task.id, "")
+    directory.mkdir(parents=True, exist_ok=True)
+    owned = Path(mkdtemp(prefix="replay-", dir=work_root))
+    start = monotonic()
+    timer = directory / "outer_clock.json"
+    timer.unlink(missing_ok=True)
+    cmd = [sys.executable, "-m", "eval.run_ci_replay", "worker", "--out", str(out), "--import-dir", str(root),
+           "--workspace-root", str(owned), "--task", task.id]
+    if url is not None:
+        cmd += ["--url", url]
+    errors, status, reason = [], "error", ""
+    log = directory / "worker.log"
+    clean = credential_cleaner(config)
+    try:
+        # Only sanitized output may reach the persistent task directory.
+        with TemporaryFile() as output:
+            try:
+                status = run_worker(cmd, cwd=owned, env=worker_env(config), log_path=os.dup(output.fileno()),
+                                    remaining=lambda: _remaining(timer, start, config["task_timeout_seconds"]))
+                result = existing_result(directory)
+                if status == "ok" and result is None:
+                    status = "crash"
+            except Exception as exc:
+                status, reason = "error", describe_error(exc, clean)
+            if status == "ok":
+                log.unlink(missing_ok=True)
+            else:
+                output.seek(0)
+                log.write_bytes(clean(output.read().decode("utf-8", "replace"))[-4000:].encode("utf-8"))
+    finally:
+        if status != "ok" and config["backend"]["kind"] == "docker":
+            try:
+                ids = _control("ps", "-aq", "--filter", f"label={CONTAINER_LABEL}",
+                               "--filter", f"name=^/noema-ci-{owned.name}-")
+                for cid in ids.splitlines():
+                    _remove(cid, discard_anonymous=True)
+            except Exception:
+                errors.append("Worker container cleanup failed.")
+        try:
+            shutil.rmtree(owned, onerror=_remove_readonly)
+        except OSError:
+            errors.append("Worker workspace cleanup failed.")
+    if status != "ok":
+        result = initial_result(task.id, config["arm"], config["repair"]["model"])
+        result["reason"] = reason or f"Worker {status}. See worker.log."
+        return finish_result(result, directory, start, errors)
+    if errors:
+        result["cleanup_errors"].extend(errors)
+        save(directory / "result.json", result)
+    return result
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def replay(config_path, root, out, work_root):
+    root, out, work_root = (Path(p).resolve() for p in (root, out, work_root))
+    config = validate_config(_read_json(config_path))
+    manifest = _artifact(root, "tasks", config["split"], ".jsonl")
+    tasks = sorted(read_tasks(manifest), key=lambda t: (t.failed_at, t.id))
+    if config.get("task_file"):
+        ids = set((Path(config_path).parent / config["task_file"]).read_text(encoding="utf-8").split())
+        tasks = [t for t in tasks if t.id in ids]
+        if ids - {t.id for t in tasks}:
+            raise ValueError("Selected task outside the requested split")
+    task_ids = [t.id for t in tasks]
+    if len(set(task_ids)) != len(tasks) or any(t.split != config["split"] for t in tasks):
+        raise ValueError("Invalid task manifest for the selected split")
+    out.mkdir(parents=True, exist_ok=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+    with directory_lock(out / ".replay.lock"):
+        path = out / "run.json"
+        identity = dict(config=config, manifest_sha256=parquet_sha256(manifest), task_ids=task_ids)
+        record = _read_json(path) if path.exists() else dict(**identity, git_commit=_git_commit(),
+                                                              platform=platform.platform(), started_at=_now())
+        if any(record.get(k) != v for k, v in identity.items()):
+            raise ValueError("Cannot resume a different configuration or dataset in this directory")
+        # Workers resolve configuration paths in the same context as the original invocation.
+        record.setdefault("config_directory", str(Path(config_path).resolve().parent))
+        record.update(ended_at=None, stop_reason="running")
+        save(path, record)
+        results, pending = {}, []
+        for task in tasks:
+            prev = existing_result(_artifact(out, "tasks", task.id, ""))
+            if prev is None:
+                pending.append(task)
+            else:
+                results[task.id] = prev
+        spent = sum(r["usage"]["cost_usd"] for r in results.values())
+        limit = config["total_cost_usd"]
+        reserve = (config["budget"]["cost_usd"] or 0) * 1.25
+
+        def admit(active):
+            return spent < limit and spent + (active + 1) * reserve <= limit
+
+        def execute(task):
+            start = monotonic()
+            try:
+                return run_one(task, config, root, out, work_root)
+            except Exception as exc:
+                directory = _artifact(out, "tasks", task.id, "")
+                directory.mkdir(exist_ok=True, parents=True)
+                result = initial_result(task.id, config["arm"], config["repair"]["model"])
+                result["reason"] = describe_error(exc, credential_cleaner(config))
+                return finish_result(result, directory, start, [])
+
+        for task, future in completed_jobs(pending, config["workers"], execute, admit):
+            result = future.result()
+            results[task.id] = result
+            spent += result["usage"]["cost_usd"]
+        reason = "complete"
+        if len(results) < len(tasks):
+            reason = "cost_limit" if spent >= limit else "insufficient_headroom"
+        record.update(ended_at=_now(), stop_reason=reason, cost_usd=spent, cost_over_limit=spent > limit,
+                      tasks={i: results[i]["verdict"] if i in results else "not_started" for i in task_ids})
+        save(path, record)
+        return record
+
+
+def report(out):
+    record = _read_json(out / "run.json")
+    rows = [r for i in record["task_ids"] if (r := existing_result(_artifact(out, "tasks", i, ""))) is not None]
+    counts = Counter(r["verdict"] for r in rows)
+    n, fixed = len(record["task_ids"]), counts["fixed"]
+    lo, hi = _wilson(fixed, n)
+    lines = ["| Verdict | Tasks |", "|---|---:|"]
+    for v in ("fixed", "rejected", "gave_up", "budget_exceeded", "error"):
+        lines.append(f"| {v} | {counts[v]} |")
+    lines += [f"| Not started | {n - len(rows)} |",
+              f"| Triage blocked | {sum(r['triage_blocked'] for r in rows)} |",
+              f"| Fixed / selected (95% Wilson) | {fixed}/{n} ({100*fixed/n:.2f}%, {100*lo:.2f}–{100*hi:.2f}%) |"
+              if n else "| Fixed / selected (95% Wilson) | — |", "", "| Gate | Fail | Error |", "|---|---:|---:|"]
+    for gate in ("policy", "inner", "review", "outer"):
+        fail, error = (sum(r["gate_counts"][gate][s] for r in rows) for s in ("fail", "error"))
+        lines.append(f"| {gate} | {fail} | {error} |")
+    lines += ["", "| Per completed task | Median | P90 |", "|---|---:|---:|"]
+    for key in ("cost_usd", "model_calls", "rounds", "wall_seconds"):
+        stats = _timing_stats([r.get(key, r["usage"].get(key)) for r in rows])
+        lines.append(f"| {key} | {stats['median']} | {stats['p90']} |" if rows else f"| {key} | — | — |")
+    lines += ["", f"Total cost (USD): {sum(r['usage']['cost_usd'] for r in rows):.6f}"]
+    unknown = sorted({m for r in rows for m in r['unknown_prices']})
+    if unknown:
+        lines.append("Estimated with default pricing: " + ", ".join(unknown))
+    if record["config"]["split"] == "dev":
+        lines += ["", "| Task | Verdict |", "|---|---|", *(f"| {r['task_id']} | {r['verdict']} |" for r in rows)]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="noema ci replay")
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("run", "worker", "report"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--out", type=Path, required=True)
+        if name != "report":
+            sub.add_argument("--import-dir", type=Path, required=True)
+            sub.add_argument("--workspace-root", type=Path, required=True)
+        if name == "run":
+            sub.add_argument("--config", type=Path, required=True)
+        elif name == "worker":
+            sub.add_argument("--task", required=True)
+            sub.add_argument("--url")
+    args = parser.parse_args(argv)
+    if args.action == "worker":
+        record = _read_json(args.out / "run.json")
+        config = validate_config(record["config"])
+        if config["outer"]["kind"] == "github":
+            config["outer"]["forks_plan"] = str(Path(record["config_directory"]) / config["outer"]["forks_plan"])
+        tasks = read_tasks(_artifact(args.import_dir, "tasks", config["split"], ".jsonl"))
+        task = next(t for t in tasks if t.id == args.task)
+        run_task(task, config, _artifact(args.out, "tasks", task.id, ""), args.workspace_root,
+                 import_dir=args.import_dir, url=args.url, container_tag=args.workspace_root.name)
+    else:
+        if args.action == "run":
+            replay(args.config, args.import_dir, args.out, args.workspace_root)
+        markdown = report(args.out)
+        (args.out / "report.md").write_text(markdown, encoding="utf-8")
+        print(markdown, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,182 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from agents.ci import task_runner as runner
+from agents.ci.crb_import import write_log_snapshot
+from agents.ci.fix_state import BUDGET_KEYS
+from agents.ci.github_api import DEFAULT_ORG
+from agents.ci.replay_config import validate_config
+from agents.ci.workspace import WorkspaceError
+from tests.mock_llm import MockLLM
+from tests.test_ci_repair_session import call, finish
+from tests.test_ci_review import blind, compare
+from tests.test_ci_workspace import commit, git, task
+
+
+def configuration():
+    model = dict(model="fixture-model", protocol="anthropic", api_base="http://127.0.0.1:1",
+                 api_key_env="FIXTURE_KEY")
+    return dict(run_name="fixture", arm="no-skill", split="dev", repair=model, review=model.copy(),
+                budget=dict.fromkeys(BUDGET_KEYS) | {"cost_usd": 1}, max_rounds=2, total_cost_usd=5,
+                triage_gate="record", inner=dict(kind="skip", reason="fixture"), backend=dict(kind="none"),
+                outer=dict(kind="none"), workers=2, task_timeout_seconds=60)
+
+
+@pytest.mark.parametrize("section,fields", [
+    (None, tuple(configuration())), ("repair", tuple(configuration()["repair"])),
+    ("review", tuple(configuration()["review"])), ("budget", BUDGET_KEYS), ("inner", ("kind", "reason")),
+    ("backend", ("kind", "image", "network")), ("outer", ("kind", "token_env", "forks_plan")),
+])
+def test_required_fields(section, fields):
+    for key in fields:
+        cfg = configuration()
+        cfg.update(backend=dict(kind="docker", image="example", network="none"),
+                   outer=dict(kind="github", token_env="TEST_TOKEN", forks_plan="plan.json"))
+        validate_config(cfg)
+        del (cfg if section is None else cfg[section])[key]
+        with pytest.raises(ValueError):
+            validate_config(cfg)
+
+
+@pytest.mark.parametrize("updates", [
+    {"unknown": True}, {"review": {}}, {"split": "test"}, {"allow_test": 1}, {"arm": "repo-skill"},
+    {"inner": {"kind": "real", "reason": "test"}}, {"budget": dict.fromkeys(BUDGET_KEYS)},
+    {"workers": False}, {"total_cost_usd": float("inf")}, {"outer": {"kind": "none", "token": "x"}},
+    {"triage": {"model": "x"}}, {"max_rounds": -1},
+    {"repair": configuration()["repair"] | {"api_base": "https://u:pass@example.com"}},
+    {"repair": configuration()["repair"] | {"api_key_env": "sk-fixture"}},
+])
+def test_invalid_config(updates):
+    with pytest.raises(ValueError):
+        validate_config(configuration() | updates)
+
+
+def test_bridge_rejected_and_explicit_test_split_allowed():
+    cfg = configuration() | dict(backend=dict(kind="docker", image="python", network="bridge"))
+    with pytest.raises(ValueError, match=r"network policy is undecided.*network must be 'none'"):
+        validate_config(cfg)
+    cfg["backend"]["network"] = "none"
+    validate_config(cfg | dict(split="test", allow_test=True, triage=None))
+
+
+def local_task(root):
+    repo = root / "upstream"
+    repo.mkdir()
+    git(repo, "init", "--template=", "-b", "main")
+    commit(repo, "parent")
+    record = task(commit(repo, "a.txt"), commit(repo, "future-only"))
+    for name in ("logs", "workflows", "oracle", "tasks"):
+        (root / name).mkdir()
+    write_log_snapshot(root / record.log_snapshot, [("build", "Unclassified log")])
+    return record, repo.as_uri()
+
+
+@pytest.fixture
+def trial(tmp_path, env, monkeypatch):
+    record, url = local_task(tmp_path)
+    key = "task-runner-private-fixture"
+    monkeypatch.setenv("FIXTURE_KEY", key)
+    cfg = configuration()
+    out, work = tmp_path / "out", tmp_path / "work"
+
+    def run():
+        return runner.run_task(record, cfg, out, work, import_dir=tmp_path, url=url)
+
+    return record, cfg, out, work, run, key
+
+
+def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, monkeypatch):
+    record, cfg, out, work, run, key = trial
+    fork = DEFAULT_ORG + "/private-eval-target"
+    plan = tmp_path / "forks.json"
+    runner.save(plan, dict(org=DEFAULT_ORG, forks=[dict(source=record.repo, target=fork,
+                     tasks=[dict(task_id=record.id, repo=record.repo)])]))
+    (tmp_path / "workflows" / "fixture.yml").write_text("jobs: {}", encoding="utf-8")
+    (tmp_path / "oracle" / "fixture.json").write_text("PRIVATE_ORACLE_DIFF", encoding="utf-8")
+    cfg["outer"] = dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN")
+    monkeypatch.setenv("FIXTURE_TOKEN", "private-outer-credential")
+    forbidden = [record.reference_fix_sha, "PRIVATE_ORACLE_DIFF", fork, "EVAL_RUN_CANARY", key, "private-outer-credential"]
+
+    def observe(workspace, base, state, attempt):
+        assert state.directory == out and not out.is_relative_to(workspace)
+        assert work in workspace.parents and (workspace / "a.txt").read_text() == "fixed\n"
+        for path in workspace.rglob("*"):
+            if path.is_file():
+                assert not any(v.encode() in path.read_bytes() for v in forbidden)
+        return dict(status="pass", wait_seconds=1, run=dict(repo=fork, link="EVAL_RUN_CANARY", secret=key))
+
+    monkeypatch.setattr(runner, "make_outer_gate", lambda *a, **kw: observe)
+    script = [
+        call("read_file", file_path="a.txt"), call("run_command", cmd="pwd"),
+        call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
+             expected_scope=["a.txt"]),
+        call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish(), blind(), compare(),
+    ]
+    mock = MockLLM(script).start()
+    try:
+        for role in ("repair", "review"):
+            cfg[role]["api_base"] = mock.anthropic_base
+        result = run()
+        assert result["verdict"] == "fixed", result["reason"]
+        assert result["gates"] == dict(policy="pass", inner="skipped", review="pass", outer="pass")
+        assert result["model_calls"] == len(script) and result["triage"]["category"] == "unknown"
+        assert result["usage"]["cost_usd"] > 0 and result["rounds"] == 1
+        assert result["cleanup_errors"] == [] and list(work.iterdir()) == []
+        assert run() == json.loads((out / "result.json").read_bytes()) == result
+        requests = json.dumps(mock.requests)
+        assert "No execution environment" in requests
+        assert not any(v in requests for v in forbidden)
+        for path in out.rglob("*"):
+            if path.is_file():
+                blocked = forbidden if path.name != "outer_runs.jsonl" else [key, "private-outer-credential"]
+                assert not any(v.encode() in path.read_bytes() for v in blocked), path.name
+        observation = json.loads((out / "outer_runs.jsonl").read_bytes())
+        assert observation["round"] == 1 and observation["run"]["repo"] == fork
+        assert observation["run"]["link"] == "EVAL_RUN_CANARY"
+    finally:
+        mock.stop()
+        mock._server.server_close()
+
+
+def test_enforced_triage_avoids_session(trial, monkeypatch):
+    _, cfg, out, _, run, _ = trial
+    cfg["triage_gate"] = "enforce"
+    session = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(runner, "RepairSession", session)
+    result = run()
+    assert result["triage_blocked"] and result["verdict"] == "gave_up" and "unknown" in result["reason"]
+    assert result["usage"]["cost_usd"] == 0 and not (out / "state.json").exists()
+    session.assert_not_called()
+
+
+def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(trial, monkeypatch):
+    _, cfg, _, work, run, key = trial
+    cfg["backend"] = dict(kind="docker", image="fixture", network="none")
+    docker = Mock()
+    docker.return_value.cleanup.side_effect = RuntimeError(key)
+    monkeypatch.setattr(runner, "DockerBackend", docker)
+    monkeypatch.setattr(runner, "run_fix", lambda **kw: runner.initial_result(kw["task"], kw["arm"], kw["model"],
+                        kw["state"].triage) | dict(verdict="gave_up", reason="fixture"))
+    result = run()
+    assert docker.call_args.kwargs == {"network": "none", "image": "fixture"}
+    docker.return_value.cleanup.assert_called_once_with(docker.return_value.prepare.return_value)
+    assert result["verdict"] == "gave_up" and result["cleanup_errors"] == ["Container cleanup failed."]
+    assert not list(work.iterdir())
+
+
+@pytest.mark.parametrize("checkout", (True, False))
+def test_errors_are_durable_and_sanitized(trial, monkeypatch, checkout):
+    _, _, out, work, run, key = trial
+    exc = WorkspaceError if checkout else RuntimeError
+
+    def fail(*args, **kwargs):
+        raise exc(f"Fixture diagnostic {key} " + "x" * 400)
+
+    monkeypatch.setattr(runner, "checkout_workspace" if checkout else "build_dossier", fail)
+    result = run()
+    assert result["verdict"] == "error" and key not in (out / "result.json").read_text()
+    assert f"test_ci_task_runner.py:{fail.__code__.co_firstlineno + 1}" in result["reason"]
+    assert "Fixture diagnostic [REDACTED]" in result["reason"] and len(result["reason"]) <= 300
+    assert not list(work.iterdir())

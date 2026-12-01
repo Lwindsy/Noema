@@ -68,6 +68,16 @@ def _feedback(gate, facts):
     return render(low)
 
 
+def initial_result(task_id, arm, model, triage=None):
+    return dict(
+        task_id=task_id, arm=arm, model=model, triage=triage, verdict="error",
+        gates=dict.fromkeys(_GATES, "not_run"), gate_reasons={}, policy=dict(reject=[], flag=[]),
+        review=dict(blind=None, consistent_with_hypothesis=None), hypotheses=0, skills_used=[],
+        usage={**_usage(), **{r: _usage() for r in _ROLES}}, turns=0, outer_ci_runs=0,
+        wall_seconds=0.0, outer_wait_seconds=0.0, rounds=0, reason="", patch=None,
+    )
+
+
 class _Flow:
     def __init__(
         self, *, task_id, arm, model, state, session, workspace, base, gates, budget, max_rounds, out, clock
@@ -76,27 +86,7 @@ class _Flow:
         self.gates, self.budget, self.max_rounds, self.out, self.clock = gates, budget, max_rounds, out, clock
         self.start = clock()
         self.trace = out / "trace.jsonl"
-        self.result = dict(
-            task_id=task_id,
-            arm=arm,
-            model=model,
-            triage=state.triage,
-            verdict="error",
-            gates=dict.fromkeys(_GATES, "not_run"),
-            gate_reasons={},
-            policy=dict(reject=[], flag=[]),
-            review=dict(blind=None, consistent_with_hypothesis=None),
-            hypotheses=0,
-            skills_used=[],
-            usage={r: _usage() for r in _ROLES},
-            turns=0,
-            outer_ci_runs=0,
-            wall_seconds=0.0,
-            outer_wait_seconds=0.0,
-            rounds=0,
-            reason="",
-            patch=None,
-        )
+        self.result = initial_result(task_id, arm, model, state.triage)
         self.candidate = None
 
     def _text(self, text):
@@ -390,7 +380,7 @@ class _Flow:
             if stop:
                 return stop
 
-    def finish(self, verdict, reason):
+    def finish(self, verdict, reason, publish):
         r = self.result
         used = self.state.budget_used
         for key in (*_TOKENS, "cost_usd"):
@@ -417,7 +407,8 @@ class _Flow:
             )
         self._event("flow_end", verdict=verdict, reason=reason)
         result = self._safe(r)
-        _write(self.out / "result.json", (_json(result) + "\n").encode())
+        if publish:
+            _write(self.out / "result.json", (_json(result) + "\n").encode())
         return result
 
 
@@ -436,6 +427,7 @@ def run_fix(
     max_rounds,
     out_dir,
     clock=monotonic,
+    publish=True,
 ):
     """Run injected, adapter-bound gates once per submission. FixState lives directly in out_dir."""
     out = Path(out_dir).resolve()
@@ -486,4 +478,4 @@ def run_fix(
                 if interrupted
                 else "The repair flow could not complete.",
             )
-        return flow.finish(verdict, reason)
+        return flow.finish(verdict, reason, publish)

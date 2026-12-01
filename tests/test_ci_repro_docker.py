@@ -331,14 +331,14 @@ def docker_cli(*args):
 
 
 @pytest.fixture
-def live(task, tmp_path, monkeypatch):
+def live(task, tmp_path, monkeypatch, request):
     monkeypatch.setenv("GITHUB_TOKEN", "fake-integration-secret")
     task = replace(task, repo=f"noema-ci-fixture/{uuid4().hex}")
     checkout = tmp_path / "work+\u6d4b\u8bd5"
     checkout.mkdir()
     volume = docker.cache_volume(task.repo)
     assert docker_cli("volume", "inspect", volume).returncode != 0
-    backend = DockerBackend(checkout, network="none")
+    backend = DockerBackend(checkout, network=getattr(request, "param", "none"))
     try:
         with backend.session(task) as env:
             yield backend, env
@@ -362,6 +362,72 @@ def test_live_exec_secret_mount_and_timeout(live):
     assert code == 124 and "started" in output and time.monotonic() - start < 10
     check = 'for f in /proc/[0-9]*/comm; do read -r p < "$f" || continue; [ "$p" = sleep ] && exit 1; done; exit 0'
     assert backend.run(env, check, 10)[0] == 0
+
+
+def test_setup_commands_require_matching_network_state(task, tmp_path, control, monkeypatch):
+    backend = DockerBackend(tmp_path, network="setup")
+    env = backend.prepare(task)
+    create = next(c.args[0] for c in control.call_args_list if c.args[0][1] == "create")
+    assert options(create, "--network") == ["bridge"]
+    execute = Mock(return_value=(0, "ready"))
+    monkeypatch.setattr(backend, "_exec", execute)
+    with pytest.raises(DockerError, match="network declaration"):
+        backend.run(env, "agent command", 2)
+    execute.assert_not_called()
+    assert backend.run(env, "setup", 2, network=True) == (0, "ready")
+    backend.offline(env)
+    assert control.call_args.args[0] == ["docker", "network", "disconnect", "bridge", CID]
+    with pytest.raises(DockerError, match="network declaration"):
+        backend.run(env, "setup", 2, network=True)
+    assert execute.call_count == 1
+    backend.run(env, "agent command", 2)
+    backend.online(env)
+    assert control.call_args.args[0] == ["docker", "network", "connect", "bridge", CID]
+    control.side_effect = subprocess.TimeoutExpired("docker network disconnect", 120)
+    with pytest.raises(DockerError, match="timed out"):
+        backend.offline(env)
+    with pytest.raises(DockerError, match="transition incomplete"):
+        backend.run(env, "agent command", 2)
+    assert execute.call_count == 2
+
+
+@real_docker
+@pytest.mark.parametrize("live", ["setup"], indirect=True)
+def test_live_setup_disconnect_and_reconnect(live):
+    backend, env = live
+    peer = docker_cli("run", "-d", "--rm", "--pull=never", "--network", "bridge", "--label", "noema-ci-test=related",
+                      "--entrypoint", "python", env.image, "-m", "http.server", "8000")
+    peer.check_returncode()
+    cid = peer.stdout.decode().strip()
+    try:
+        address = docker_cli("inspect", "--format", "{{(index .NetworkSettings.Networks \"bridge\").IPAddress}}", cid)
+        address.check_returncode()
+        ip = address.stdout.decode().strip()
+        probe = f"""python - <<'PY'
+import errno, socket, time
+for attempt in range(20):
+    try:
+        with socket.create_connection(('{ip}', 8000), timeout=1):
+            break
+    except ConnectionRefusedError:
+        if attempt == 19:
+            raise
+        time.sleep(0.1)
+    except OSError as exc:
+        if exc.errno == errno.ENETUNREACH:
+            raise SystemExit(7)
+        raise
+PY"""
+        assert backend.run(env, probe, 10, network=True)[0] == 0
+        backend.offline(env)
+        assert backend.run(env, probe, 10)[0] == 7
+        loopback = ("import socket; assert [n for _, n in socket.if_nameindex()] == ['lo']; "
+                    "s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); socket.create_connection(s.getsockname())")
+        assert backend.run(env, f'python -c "{loopback}"', 5)[0] == 0
+        backend.online(env)
+        assert backend.run(env, probe, 10, network=True)[0] == 0
+    finally:
+        docker_cli("rm", "--force", cid).check_returncode()
 
 
 @real_docker

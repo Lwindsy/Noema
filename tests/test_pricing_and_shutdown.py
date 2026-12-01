@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from agents.mcp_client import McpConnection
-from agents.pricing import estimate_cost, price_for
+from agents.pricing import Price, estimate_cost, price_for
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +47,7 @@ def test_unknown_model_falls_back_and_env_override(monkeypatch):
 
 
 def test_cached_tokens_are_discounted():
+    assert price_for("gpt-6-luna") == (Price(0.10, 0.50, 0.1, 1.25), True)
     full, _ = estimate_cost("claude-haiku-5-5", 1_000_000, 0)
     cached, _ = estimate_cost("claude-haiku-5-5", 1_000_000, 0, cache_read_tokens=900_000)
     assert full == pytest.approx(0.10) and cached == pytest.approx(0.019)
