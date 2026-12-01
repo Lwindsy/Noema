@@ -220,11 +220,11 @@ def test_comment_tokenization_and_fallback():
     assert adapter.suppression_count("call(\n# type: ignore\n") == 1
 
 
-def test_skip_follows_the_test_owner_across_moves(repo):
+@pytest.mark.parametrize("mark", ["@pytest.mark.skip\n", "@unittest.skip('later')\n"])
+def test_skip_follows_the_test_owner_across_moves(repo, mark):
     path = "tests/test_cases.py"
     first = "def test_old():\n    assert True\n"
     second = "def test_add():\n    assert 1 + 1 == 2\n"
-    mark = "@pytest.mark.skip\n"
     write(repo, path, mark + first + second)
     base = commit(repo)
     write(repo, path, first + mark + second)
@@ -284,7 +284,29 @@ def test_class_decorator_is_distinct_from_a_helper_method(repo):
     assert "TestSuite" in skip["detail"] and skip["line"] == 1
 
 
-@pytest.mark.parametrize("addition", ["return", "pytest.xfail('reason')", "raise unittest.SkipTest"])
+@pytest.mark.parametrize("directive", [
+    "@pytest.mark.skip", "@mark.skip", "@mark.skipif(True)", "@mark.xfail",
+    "@unittest.skip('later')", "@unittest.skipIf(True, 'later')",
+    "@unittest.skipUnless(False, 'later')", "@unittest.expectedFailure",
+    "pytest.xfail('later')", "pytest.importorskip('dep')",
+    "raise unittest.SkipTest('later')", "self.skipTest('later')", "__test__ = False",
+])
+def test_new_skip_directive_rejects_an_existing_test(repo, directive):
+    source = "class TestSuite:\n    def test_one(self):\n        assert True\n"
+    path = "test_one.py"
+    write(repo, path, source)
+    base = commit(repo)
+    anchor = "    def" if directive.startswith(("@", "__test__")) else "        assert"
+    indent = anchor[:len(anchor) - len(anchor.lstrip())]
+    changed = source.replace(anchor, f"{indent}{directive}\n{anchor}")
+    assert adapter.skip_lines(changed) == [2 if anchor == "    def" else 3]
+    assert adapter.skip_lines(f"# {directive}\nexample = {directive!r}\n") == []
+    write(repo, path, changed)
+    result = check_policy(repo, base, adapter)
+    assert result["verdict"] == "reject" and ("skip-added", path) in rules(result)
+
+
+@pytest.mark.parametrize("addition", ["return", "raise unittest.SkipTest"])
 def test_insertions_in_an_existing_test_are_flagged(repo, addition):
     path = "test_case.py"
     source = "class TestSuite:\n    def test_add(self):\n        assert 1 + 1 == 2\n"
