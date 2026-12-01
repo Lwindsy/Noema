@@ -6,7 +6,7 @@ from pathlib import Path
 
 from agents.agent import Agent
 from agents.pricing import estimate_cost
-from .redact import redact_text
+from .redact import omit_host_paths, redact_text
 
 
 def _json(value):
@@ -28,6 +28,7 @@ class ModelSession:
         limits,
         prompt_cache,
         count_turns,
+        reasoning_effort=None,
     ):
         if protocol not in ("anthropic", "openai") or not model or not api_base:
             raise ValueError("Supply the model, protocol and API endpoint")
@@ -36,6 +37,7 @@ class ModelSession:
             raise ValueError("Supply an API key or a configured credential environment variable")
         self.state, self.clock, self.limits = state, clock, limits
         self.model, self.protocol, self._url = model, protocol, api_base
+        self.reasoning_effort = reasoning_effort
         self.trace_path = Path(trace_path) if trace_path is not None else None
         self.prompt_cache, self._count_turns = prompt_cache, count_turns
         self._calls = 0
@@ -81,7 +83,7 @@ class ModelSession:
         self._charge_time(cost_usd=cost, **({"turns": 1} if self._count_turns else {}))
         self._calls += 1
 
-    def _model_event(self, stop, usage, cost, text, calls):
+    def _model_event(self, stop, usage, cost, text, calls, **fields):
         self._event(
             "model_call",
             number=self._calls,
@@ -94,12 +96,22 @@ class ModelSession:
             stop_reason=stop,
             text=text,
             tool_calls=calls,
+            **fields,
         )
 
-    def _failed_request(self):
+    def _failed_request(self, exc):
         if self._inflight:
             self._bill_call(0.0)
-            self._model_event("error", (0, 0, 0, 0), 0.0, "", [])
+            body = getattr(exc, "body", None)
+            error = body.get("error", body) if isinstance(body, dict) else {}
+            message = error.get("message") if isinstance(error, dict) else None
+            if not isinstance(message, str):
+                message = "Provider returned no diagnostic message." if isinstance(body, dict) else str(exc)
+            message = omit_host_paths(self._clean(message))[:300]
+            kind, status = type(exc).__name__, getattr(exc, "status_code", None)
+            self._model_event("error", (0, 0, 0, 0), 0.0, "", [], error_type=kind, http_status=status, message=message)
+            code = f" (HTTP {status})" if status is not None else ""
+            return f"{kind}{code}: {message}"
 
 
 class UnattendedAgent(Agent):
@@ -110,6 +122,7 @@ class UnattendedAgent(Agent):
             api_key=session._key,
             custom_tools=definitions,
             api_base=session._url if session.protocol == "openai" else None,
+            reasoning_effort=session.reasoning_effort,
             anthropic_base_url=session._url if session.protocol == "anthropic" else None,
             custom_system_prompt=system_prompt,
             is_sub_agent=True,

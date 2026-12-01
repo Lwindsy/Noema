@@ -242,6 +242,9 @@ class LocalEnvironment:
                 return dict(status="fail", reason=prefix + repro["output"][-(4000 - len(prefix)):])
             selection = tuple(sorted(self.adapter.related_tests(changed, work)))
             candidate = self._tests(selection)
+        verification = dict(reproduction=dict(command=self.spec["repro_command"], exit_code=repro["exit_code"]),
+                            files=list(selection))
+        candidate.update(verification)
         if candidate["passed"]:
             return dict(status="pass", test_results=candidate)
         if selection not in self.baselines:
@@ -264,7 +267,8 @@ class LocalEnvironment:
                     for name, r in (("candidate", candidate), ("baseline", original))]
             diagnostics = "\n".join(f"{r['name']} exit {r['exit_code']}: {r['output']}" for r in runs)
             return dict(status="pass" if unavailable else "fail", reason=f"{detail}\n{diagnostics}",
-                        test_results=dict(status="skipped" if unavailable else "incomplete", detail=detail, results=runs))
+                        test_results=dict(status="skipped" if unavailable else "incomplete", detail=detail, results=runs,
+                                          **verification))
         failed = set(candidate["failed"])
         candidate["already_failed"] = sorted(failed.intersection(original["failed"]))
         regressions = sorted(failed.intersection(original["passed_ids"]).difference(candidate["already_failed"]))

@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import platform
@@ -164,6 +165,23 @@ def replay(config_path, root, out, work_root):
         return record
 
 
+def _review_outer_pairs(directory):
+    trace = directory / "trace.jsonl"
+    rounds = {}
+    if trace.is_file():
+        with trace.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    break
+                if event.get("event") == "flow_gate" and event["gate"] in ("review", "outer") and "round" in event:
+                    rounds.setdefault(event["round"], {})[event["gate"]] = event["status"]
+    return [(g["review"], g["outer"]) for g in rounds.values() if "review" in g and "outer" in g]
+
+
 def report(out):
     record = _read_json(out / "run.json")
     rows = [r for i in record["task_ids"] if (r := existing_result(_artifact(out, "tasks", i, ""))) is not None]
@@ -183,6 +201,12 @@ def report(out):
     environments = Counter(r.get("local_env", {}).get("status", "unrecorded") for r in rows)
     lines += ["", "| Local environment | Tasks |", "|---|---:|"]
     lines.extend(f"| {status} | {count} |" for status, count in sorted(environments.items()))
+    pairs = Counter(pair for r in rows for pair in _review_outer_pairs(_artifact(out, "tasks", r["task_id"], "")))
+    lines += ["", "| Review | Outer CI | Candidates |", "|---|---|---:|"]
+    lines.extend(f"| {review} | {outer} | {n} |" for (review, outer), n in sorted(pairs.items()))
+    for role in ("repair", "review"):
+        if effort := record["config"][role].get("reasoning_effort"):
+            lines += ["", f"{role.capitalize()} reasoning effort: {effort}"]
     lines += ["", "| Per completed task | Median | P90 |", "|---|---:|---:|"]
     for key in ("cost_usd", "model_calls", "rounds", "wall_seconds"):
         stats = _timing_stats([r.get(key, r["usage"].get(key)) for r in rows])

@@ -231,6 +231,7 @@ class Agent:
                  permission_mode:str="default",
                  model:str="deepseek-chat",
                  api_base: str | None=None,
+                 reasoning_effort: str | None=None,
                  anthropic_base_url: str | None=None,
                  api_key: str | None=None,
                  thinking: bool=False,
@@ -246,6 +247,7 @@ class Agent:
         self.thinking = thinking
         self.model = model
         self.use_openai = bool(api_base)
+        self._openai_reasoning = {} if reasoning_effort is None else {"reasoning_effort": reasoning_effort}
         self._api_key = api_key
         self._anthropic_base_url = anthropic_base_url
         self.is_sub_agent = is_sub_agent
@@ -448,6 +450,7 @@ class Agent:
             async def _sq_openai(system:str, user_message:str)->str:
                 resp = await client.chat.completions.create(
                     model=model,
+                    **self._openai_reasoning,
                     max_tokens=max(1, int(max_tokens)),
                     messages=[
                         {"role": "system", "content": system},
@@ -2015,6 +2018,7 @@ class Agent:
         async def _do():
             stream = await self._openai_client.chat.completions.create(
                 model=self.model,
+                **self._openai_reasoning,
                 tools=_sanitize_for_utf8(_to_openai_tools(get_active_tool_definitions(self.tools))),
                 messages=_with_runtime_guidance(
                     self._request_messages(_sanitize_for_utf8(self._openai_messages)), self._runtime_guidance, openai_format=True

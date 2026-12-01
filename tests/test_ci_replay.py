@@ -179,6 +179,7 @@ def test_github_wait_excluded_across_completed_and_active_rounds(tmp_path, monke
 def test_report_uses_all_attempts_and_hides_individual_test_results(experiment, monkeypatch):
     cfg, records, _, _, out, _, run = experiment
     cfg.update(split="test", allow_test=True)
+    cfg["repair"].update(protocol="openai", reasoning_effort="none")
     records[:] = [replace(r, split="test") for r in records[:2]]
 
     def one(t, config, root, out, work):
@@ -188,8 +189,11 @@ def test_report_uses_all_attempts_and_hides_individual_test_results(experiment, 
         r["verdict"] = "fixed" if t.id == "sample-1" else "error"
         r["usage"]["cost_usd"] = 0.1 if r["verdict"] == "fixed" else 0.3
         events = [dict(event="session_start", model="unknown", price_known=False),
-                  dict(event="flow_gate", gate="outer", status="fail"),
-                  dict(event="flow_gate", gate="outer", status="error"), dict(event="model_call")]
+                  dict(event="flow_gate", round=1, gate="review", status="fail"),
+                  dict(event="flow_gate", round=1, gate="outer", status="fail"),
+                  dict(event="flow_gate", round=2, gate="review", status="flag"),
+                  dict(event="flow_gate", round=2, gate="outer", status="error"),
+                  dict(event="flow_gate", round=3, gate="review", status="fail"), dict(event="model_call")]
         (directory / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
         return finish_result(r, directory, time.monotonic(), [])
 
@@ -200,3 +204,4 @@ def test_report_uses_all_attempts_and_hides_individual_test_results(experiment, 
     assert "| cost_usd | 0.2 | 0.3 |" in md and "0.400000" in md and "default pricing: unknown" in md
     assert "| model_calls | 1.0 | 1 |" in md and "sample-" not in md
     assert "| Local environment | Tasks |" in md and "| not_started | 2 |" in md
+    assert "| fail | fail | 2 |" in md and "| flag | error | 2 |" in md and "Repair reasoning effort: none" in md

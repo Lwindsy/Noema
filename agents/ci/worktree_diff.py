@@ -74,8 +74,8 @@ def changes(workspace, base):
             yield old, new, content(old_mode, old_oid), content(new_mode, new_oid)
 
 
-def worktree_patch(workspace, base, *, scratch_parent=None):
-    """Return an applicable binary patch and both sides of any renamed paths."""
+def worktree_patch(workspace, base, *, scratch_parent=None, with_stat=False):
+    """Return the patch, its paths and optionally the text-line totals for the same private index."""
     with TemporaryDirectory(prefix="noema-snapshot-", dir=scratch_parent) as tmp:
         tree, git = _index(Path(workspace).resolve(), base, Path(tmp))
         paths = {path for old, new, *_ in _entries(tree, git) for path in (old, new) if path is not None}
@@ -93,4 +93,12 @@ def worktree_patch(workspace, base, *, scratch_parent=None):
             tree,
             "--",
         )
+        if with_stat:
+            added = deleted = 0
+            for row in git("diff", "--cached", "--numstat", "--no-ext-diff", "--no-textconv", "-M", tree, "--").splitlines():
+                plus, minus, _ = row.split(b"\t", 2)
+                if plus != b"-":
+                    added += int(plus)
+                    deleted += int(minus)
+            return patch, sorted(paths), (added, deleted)
         return patch, sorted(paths)

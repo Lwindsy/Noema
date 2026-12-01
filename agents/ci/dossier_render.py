@@ -41,7 +41,8 @@ def _blocks(data):
         yield errors.index(first), "\n\nPrimary error\n", _display(first["message"]) + "\n" + "\n".join(details)
     for number, error in others:
         yield number, f"\n\nError {number + 1}\n", _display(error["message"])
-    for title, key in (("Environment", "env"), ("Affected matrix", "matrix_affected"), ("Changes", "changes")):
+    for title, key in (("Environment", "env"), ("Affected matrix", "matrix_affected"),
+                       ("Background — changes in the commit that triggered the CI failure", "changes")):
         if data[key]:
             yield None, f"\n\n{title}\n", _display(data[key])
     if data["log_tail"]:

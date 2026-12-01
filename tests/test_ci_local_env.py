@@ -252,6 +252,8 @@ def test_incomplete_related_tests_compare_baseline(trial, candidate, original, e
         assert verdict["status"] == expected and KEY not in json.dumps(verdict)
         assert len(verdict["reason"]) <= 4000 and f"candidate exit {candidate[0]}" in verdict["reason"]
         rows = verdict["test_results"]["results"]
+        assert verdict["test_results"]["reproduction"] == dict(command="reproduce-probe", exit_code=0)
+        assert verdict["test_results"]["files"] == ["test_app.py"]
         assert [r["exit_code"] for r in rows] == [candidate[0], original[0]]
         assert ("excluded" if expected == "pass" else "could not complete") in verdict["reason"]
         assert candidate[1].removeprefix("/usr/local/bin/python: ") in verdict["reason"]

@@ -183,7 +183,8 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
                          outer=_outer(task, config, root, out, clean, target))
             result = run_fix(task=task.id, arm=config["arm"], model=config["repair"]["model"], state=state,
                              session=session, workspace=work, base=task.failed_sha, adapter=adapter, gates=gates,
-                             budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False)
+                             budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False,
+                             review_gate=config["review_gate"])
     except Exception as exc:
         result["reason"] = describe_error(exc, clean)
     finally:

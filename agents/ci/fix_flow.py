@@ -6,12 +6,11 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 from time import monotonic
 
 from .fix_state import FixState, MAX_EXCERPT, _write, render_report, scope_findings
 from .locks import directory_lock
-from .redact import redact_text
+from .redact import omit_host_paths, redact_text
 from .worktree_diff import worktree_patch
 
 
@@ -21,7 +20,6 @@ _ROLES = ("repair", "review")
 MAX_REASON = 1000
 MAX_EXCEPTION_MESSAGE = 300
 MAX_FEEDBACK = 4096
-_PATH_IN_LINE = re.compile(r"(?P<tag></[A-Za-z][\w:-]*>)|(?:[A-Za-z]:[\\/]|\\\\|(?<![\w/.~-])/(?!/)).*")
 _INTERRUPTED = "The previous repair run was interrupted."
 
 
@@ -80,13 +78,14 @@ def initial_result(task_id, arm, model, triage=None):
 
 class _Flow:
     def __init__(
-        self, *, task_id, arm, model, state, session, workspace, base, gates, budget, max_rounds, out, clock
+        self, *, task_id, arm, model, state, session, workspace, base, gates, budget, max_rounds, out, clock, review_gate
     ):
         self.state, self.session, self.workspace, self.base = state, session, workspace, base
         self.gates, self.budget, self.max_rounds, self.out, self.clock = gates, budget, max_rounds, out, clock
         self.start = clock()
         self.trace = out / "trace.jsonl"
         self.result = initial_result(task_id, arm, model, state.triage)
+        self.result["review_gate"] = review_gate
         self.candidate = None
 
     def _text(self, text):
@@ -96,7 +95,7 @@ class _Flow:
                 for separator in ("/", "\\"):
                     text = text.replace(spelling + separator, "./")
                 text = text.replace(spelling, "<local>")
-        return _PATH_IN_LINE.sub(lambda m: m["tag"] or "[host path omitted]", text)
+        return omit_host_paths(text)
 
     def _safe(self, value):
         if isinstance(value, str):
@@ -144,6 +143,8 @@ class _Flow:
             r["wall_seconds"] = max(r["wall_seconds"], row.get("wall_seconds", 0))
 
     def _event(self, event, **values):
+        if event == "flow_gate" and values["gate"] == "review":
+            values["review_gate"] = self.result["review_gate"]
         row = dict(event=event, round=self.result["rounds"], wall_seconds=max(0, self.clock() - self.start))
         row.update(self._safe(values))
         with self.trace.open("ab") as stream:
@@ -305,7 +306,7 @@ class _Flow:
             )
             if verdict == "error":
                 return ("error", reason or "The review could not complete."), None
-            if verdict == "reject":
+            if verdict == "reject" and self.result["review_gate"] == "enforce":
                 findings = blind.get("findings", []) if isinstance(blind, dict) else []
                 detail = "\n".join(
                     f"{f['kind']} ({f.get('file') or 'general'}): {f['detail']}" for f in findings
@@ -430,12 +431,15 @@ def run_fix(
     out_dir,
     clock=monotonic,
     publish=True,
+    review_gate="enforce",
 ):
     """Run injected, adapter-bound gates once per submission. FixState lives directly in out_dir."""
     out = Path(out_dir).resolve()
     path = out / "result.json"
     if path.is_file():
         return json.loads(path.read_bytes())
+    if review_gate not in ("enforce", "record"):
+        raise ValueError("Invalid review gate mode")
     if max_rounds is not None and (type(max_rounds) is not int or max_rounds < 0):
         raise ValueError("max_rounds must be a nonnegative integer or None")
     if state.directory != out or out.is_relative_to(Path(workspace).resolve()):
@@ -470,6 +474,7 @@ def run_fix(
             max_rounds=max_rounds,
             out=out,
             clock=clock,
+            review_gate=review_gate,
         )
         try:
             verdict, reason = flow._recover() if interrupted else flow.run()

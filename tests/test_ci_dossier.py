@@ -10,7 +10,7 @@ from agents.ci import cli
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.dossier import build_dossier
 from agents.ci.dossier_render import estimate_tokens, render_dossier
-from agents.ci.redact import redact_text
+from agents.ci.redact import omit_host_paths, redact_text
 from agents.ci.task import Task, write_tasks
 
 
@@ -114,6 +114,13 @@ def test_pure_redaction(kind, credential):
     safe, counts = redact_text(credential)
     assert credential not in safe and f"[REDACTED:{kind}]" in safe
     assert counts == {kind: 1} and redact_text(safe) == (safe, {})
+
+
+def test_public_api_route_and_host_path_in_one_message():
+    assert omit_host_paths("Use /v1/fine_tuning/jobs. See /tmp/private.log") == (
+        "Use /v1/fine_tuning/jobs. See [host path omitted]"
+    )
+    assert omit_host_paths("See /v1/private.log") == "See [host path omitted]"
 
 
 def test_redact_boundaries_metadata_and_context(task):

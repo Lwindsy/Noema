@@ -22,7 +22,7 @@ def configuration():
                  api_key_env="FIXTURE_KEY")
     return dict(run_name="fixture", arm="no-skill", split="dev", repair=model, review=model.copy(),
                 budget=dict.fromkeys(BUDGET_KEYS) | {"cost_usd": 1}, max_rounds=2, total_cost_usd=5,
-                triage_gate="record", inner=dict(kind="skip", reason="fixture"), backend=dict(kind="none"),
+                triage_gate="record", review_gate="enforce", inner=dict(kind="skip", reason="fixture"), backend=dict(kind="none"),
                 outer=dict(kind="none"), workers=2, task_timeout_seconds=60)
 
 
@@ -44,6 +44,8 @@ def test_required_fields(section, fields):
 
 @pytest.mark.parametrize("updates", [
     {"unknown": True}, {"review": {}}, {"split": "test"}, {"allow_test": 1}, {"arm": "repo-skill"},
+    {"review_gate": "ignore"}, {"review": configuration()["review"] | {"reasoning_effort": "none"}},
+    {"repair": configuration()["repair"] | {"protocol": "openai", "reasoning_effort": " "}},
     {"inner": {"kind": "real", "reason": "test"}}, {"budget": dict.fromkeys(BUDGET_KEYS)},
     {"workers": False}, {"total_cost_usd": float("inf")}, {"outer": {"kind": "none", "token": "x"}},
     {"triage": {"model": "x"}}, {"max_rounds": -1},
@@ -53,6 +55,13 @@ def test_required_fields(section, fields):
 def test_invalid_config(updates):
     with pytest.raises(ValueError):
         validate_config(configuration() | updates)
+
+
+def test_openai_roles_accept_explicit_reasoning_effort():
+    cfg = configuration()
+    for role in ("repair", "review"):
+        cfg[role].update(protocol="openai", reasoning_effort="none")
+    assert validate_config(cfg) == cfg
 
 
 @pytest.mark.parametrize("network", ["bridge", "none", "host"])
@@ -154,6 +163,39 @@ def test_enforced_triage_avoids_session(trial, monkeypatch):
     assert result["triage_blocked"] and result["verdict"] == "gave_up" and "unknown" in result["reason"]
     assert result["usage"]["cost_usd"] == 0 and not (out / "state.json").exists()
     session.assert_not_called()
+
+
+@pytest.mark.parametrize("role,protocol", [("repair", "openai"), ("review", "anthropic")])
+def test_model_error_reaches_task_reason(trial, env, role, protocol):
+    _, cfg, out, _, run, key = trial
+    message = ("Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. "
+               "To use function tools, use /v1/responses or set reasoning_effort to 'none'.")
+    script = [call("read_file", file_path="a.txt"),
+              call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
+                   expected_scope=["a.txt"]),
+              call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish()]
+    _, good = env("anthropic", script)
+    class Broken(MockLLM):
+        def _handler(self):
+            class Handler(super()._handler()):
+                def _openai(self, req):
+                    self._json(400, {"error": {"message": message + " " + key}})
+                _anthropic = _openai
+            return Handler
+    bad = Broken([]).start()
+    try:
+        cfg["repair"]["api_base"] = good.anthropic_base
+        cfg[role].update(protocol=protocol, api_base=bad.openai_base if protocol == "openai" else bad.anthropic_base)
+        result = run()
+        assert result["verdict"] == "error" and "HTTP 400" in result["reason"]
+        trace = (out / "trace.jsonl").read_text(encoding="utf-8")
+        event, = [r for r in map(json.loads, trace.splitlines()) if r.get("stop_reason") == "error"]
+        assert event["message"] == message + " [REDACTED]"
+        assert result["reason"] == f"BadRequestError (HTTP 400): {event['message']}"
+        assert key not in json.dumps(result) + trace
+    finally:
+        bad.stop()
+        bad._server.server_close()
 
 
 def test_missing_fork_stops_before_container_and_session(trial, tmp_path, monkeypatch):

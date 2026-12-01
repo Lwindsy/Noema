@@ -167,6 +167,28 @@ def _test_evidence(value, limit):
     return value
 
 
+def _inner_evidence(value, limit):
+    if not isinstance(value, dict) or "reproduction" not in value or "files" not in value:
+        if isinstance(value, dict) and value.get("status") == "skipped" and "reason" in value:
+            return dict(status="Local verification skipped", detail=_test_evidence(value["reason"], limit))
+        return _test_evidence(value, limit)
+    reproduction = value["reproduction"]
+    files = _test_evidence(value["files"], limit)
+    if value.get("status") == "skipped":
+        related = dict(status="unavailable", detail="The baseline could not run these related tests. "
+                       "They provide no evidence for or against the candidate.")
+    elif value.get("passed") and (not files or value["exit_code"] == 5):
+        related = dict(status="no tests collected" if files else "no related files selected")
+    else:
+        related = _test_evidence(value, limit)
+        related.setdefault("status", "passed" if value.get("passed") else "failed")
+        for key in ("already_failed", "unconfirmed"):
+            if key in value:
+                related[key] = _test_evidence(value[key], limit)
+    return dict(reproduction=dict(command=_test_evidence(reproduction["command"], limit), exit_code=reproduction["exit_code"]),
+                related_tests=dict(files=files, **related))
+
+
 class _ReviewAgent(UnattendedAgent):
     """Consume one model response per chat, including malformed tool submissions."""
 
@@ -214,7 +236,7 @@ class _Review(ModelSession):
         super()._event(event, stage=self.stage, **fields)
 
     async def evaluate(self, workspace, base, policy, test_results, result):
-        patch, paths = worktree_patch(workspace, base, scratch_parent=self.state.directory)
+        patch, paths, (added, deleted) = worktree_patch(workspace, base, scratch_parent=self.state.directory, with_stat=True)
         root = workspace.resolve()
         state_dir = self.state.directory
         trace = self.trace_path.resolve() if self.trace_path else None
@@ -237,6 +259,7 @@ class _Review(ModelSession):
         clipped = len(diff) > self.limits.diff_chars
         if clipped:
             diff = diff[: self.limits.diff_chars] + "\n[Diff truncated: only part of the change is visible.]"
+        coverage = "Only the beginning of the candidate diff follows." if clipped else "The complete candidate diff follows."
         flags = [
             {k: f.get(k) for k in ("rule", "severity", "file", "line", "detail")}
             for f in policy["findings"]
@@ -245,12 +268,13 @@ class _Review(ModelSession):
         prompt = (
             "Blind review evidence\n\nFailure dossier\n"
             + render_dossier(self.state.dossier, self.limits.dossier_tokens)
+            + f"\n\nCandidate scope — changed files {_json(paths)} (+{added} / -{deleted} text lines). {coverage}"
             + "\n\nProposed diff\n"
             + diff
             + "\n\nFlagged policy findings\n"
             + _json(flags)
             + "\n\nInner test results\n"
-            + _json(_test_evidence(test_results, self.limits.test_excerpt_chars))
+            + _json(_inner_evidence(test_results, self.limits.test_excerpt_chars))
         )
         agent = _ReviewAgent(self, SYSTEM_PROMPT, [_definition("blind", self.limits)])
         try:
@@ -313,6 +337,7 @@ def review(
     api_base,
     api_key=None,
     api_key_env=None,
+    reasoning_effort=None,
     trace_path=None,
     limits=None,
     clock=monotonic,
@@ -336,6 +361,7 @@ def review(
             api_base=api_base,
             api_key=api_key,
             api_key_env=api_key_env,
+            reasoning_effort=reasoning_effort,
             trace_path=trace_path,
             clock=clock,
             limits=limits or ReviewLimits(),
@@ -356,6 +382,7 @@ def review(
             model=model,
             protocol=protocol,
             price_known=session._price_known,
+            reasoning_effort=reasoning_effort,
             limits=asdict(session.limits),
         )
         if state.review_blind is not None:
@@ -364,11 +391,11 @@ def review(
         else:
             try:
                 asyncio.run(session.evaluate(Path(workspace), base, policy, test_results, result))
-            except Exception:
-                session._failed_request()
+            except Exception as exc:
+                reason = session._failed_request(exc) or "The review could not complete its model or evidence operation."
                 result.update(
                     verdict="error",
-                    reasons=["The review could not complete its model or evidence operation."],
+                    reasons=[reason],
                 )
             session._charge_time()
         result.update(cost_usd=state.budget_used["cost_usd"] - start_cost, model_calls=session._calls)

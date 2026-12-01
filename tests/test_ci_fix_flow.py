@@ -97,7 +97,7 @@ class FixtureFlow:
         self.now += 30
         return self.take("outer", dict(status="pass", reason="", wait_seconds=30))
 
-    def invoke(self, *, rounds=4, **limits):
+    def invoke(self, *, rounds=4, review_gate="enforce", **limits):
         return run_fix(
             task=SimpleNamespace(id="demo"),
             arm="no-skill",
@@ -110,6 +110,7 @@ class FixtureFlow:
             gates=self.gates,
             budget=Budget(dict(dict.fromkeys(BUDGET_KEYS), **limits)),
             max_rounds=rounds,
+            review_gate=review_gate,
             out_dir=self.out,
             clock=lambda: self.now,
         )
@@ -142,6 +143,26 @@ def fail(gate, signature="fixture-sig"):
         test_results=None,
         wait_seconds=30,
     )
+
+
+@pytest.mark.parametrize("mode,outer_status,verdict", [
+    ("enforce", "pass", "rejected"), ("record", "pass", "fixed"), ("record", "fail", "rejected"),
+    ("record", "infra", "error"),
+])
+def test_review_rejection_enforcement(flow, mode, outer_status, verdict):
+    flow.results = dict(review=[fail("review")], outer=[dict(status=outer_status, reason="fixture", wait_seconds=0)])
+    result = flow.invoke(rounds=1, review_gate=mode)
+    assert result["review_gate"] == mode and result["gates"]["review"] == "fail"
+    assert result["verdict"] == verdict and ("outer" in flow.calls) == (mode == "record")
+    rows = [json.loads(line) for line in (flow.out / "trace.jsonl").read_text().splitlines()]
+    event, = [r for r in rows if r.get("gate") == "review" and r["event"] == "flow_gate"]
+    assert event["review_gate"] == mode and event["reason"] == "facts from review"
+
+
+def test_record_mode_stops_on_review_infrastructure_error(flow):
+    flow.results["review"] = [dict(verdict="error", reasons=["review unavailable"])]
+    result = flow.invoke(review_gate="record")
+    assert result["verdict"] == result["gates"]["review"] == "error" and "outer" not in flow.calls
 
 
 def test_fixed_artifacts_timing_and_idempotence(flow):
