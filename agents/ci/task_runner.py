@@ -155,7 +155,7 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
             state = (FixState.load(out) if (out / "state.json").exists()
                      else FixState.create(out, task.id, dossier, diagnosis))
             adapter = get_adapter(task.language, repo=work)
-            local.prepare(task, work, root, adapter, container_tag)
+            local.prepare(task, work, root, adapter, container_tag, dossier=dossier)
             save(out / "local_env.json", local.record)
             trace = out / "trace.jsonl"
             budget = Budget(config["budget"])

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from itertools import repeat
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -8,6 +9,7 @@ import pytest
 
 from agents.ci import local_env as local
 from agents.ci.adapters import get_adapter
+from agents.ci.dossier import build_dossier
 from agents.ci.replay_config import validate_config
 from agents.ci.repro import Env
 from agents.ci.repro.docker import DEFAULT_IMAGE, cache_volume
@@ -20,6 +22,9 @@ from tests.test_ci_workspace import git, task
 KEY = "private-local-fixture-key"
 INNER = dict(kind="local", setup_timeout_seconds=45, command_timeout_seconds=15)
 NODE = "test_app.py::test_value"
+LINT = "app.py:3:1: F401 'os' imported but unused"
+ARCHIVED = "core.py:4:1: F821 undefined name 'x'\n" + LINT
+OFFLINE_PIP = "ERROR: Could not find a version that satisfies the requirement ci-probe"
 
 
 def local_config():
@@ -45,6 +50,7 @@ class Backend:
         self.install = self.current_test = 0
         self.base_test = "PASSED " + NODE
         self.repro = [1, 1]
+        self.diagnostics = repeat(LINT)
 
     def prepare(self, task):
         return Env(task.id, "fixture-container", self.work, self.options["image"])
@@ -65,7 +71,7 @@ class Backend:
                 raise self.install
             return self.install, KEY
         if "reproduce-probe" in cmd:
-            return self.repro.pop(0), "diagnostic " + "x" * 4100 + " " + KEY
+            return self.repro.pop(0), next(self.diagnostics) + "\n" + "x" * 4100 + " " + KEY
         if "-rfEp" in cmd:
             assert (self.work / "app.py").read_text() == "bad" and not (self.work / "agent.bin").exists()
             (self.work / "baseline-output").touch()
@@ -99,7 +105,12 @@ def trial(tmp_path, monkeypatch):
                 repro_command="reproduce-probe", repro_env={}, repro_working_directory=None, pypi_wayback=None)
     adapter.env_spec.return_value = spec
     monkeypatch.setattr(local, "locate_failure", lambda *_: {})
-    yield env, backend, spec, work, base, lambda: env.prepare(record, work, tmp_path, adapter)
+
+    def prepare(log=ARCHIVED):
+        dossier = build_dossier(record, [("build", log)])
+        env.prepare(record, work, tmp_path, adapter, dossier=dossier)
+
+    yield env, backend, spec, work, base, prepare
     env.close()
 
 
@@ -125,6 +136,28 @@ def test_prepare_states_and_prompt(trial, status):
         assert "cd -- 'pkg dir'" in cmd and "'CHECK=a b'" in cmd and connected and timeout == 45
         assert len(env.record["reproduction"]) == (0 if status == "setup_failed" else 2)
         assert all(not online and seconds == 15 for _, seconds, online in backend.calls[1:])
+
+
+@pytest.mark.parametrize("log,diagnostics,codes,matches,status", [
+    (ARCHIVED, [LINT, LINT], [1, 1], [True, True], "reproduced"),
+    (ARCHIVED, [OFFLINE_PIP, OFFLINE_PIP], [1, 1], [False, False], "not_reproduced"),
+    (ARCHIVED, [LINT, OFFLINE_PIP], [1, 1], [True, False], "not_reproduced"),
+    ("", [LINT, LINT], [1, 1], [False, False], "not_reproduced"),
+    (ARCHIVED, [LINT, LINT], [1, 124], [True, True], "not_reproduced"),
+])
+def test_reproduction_matches_dossier_on_both_runs(trial, log, diagnostics, codes, matches, status):
+    env, backend, _, work, base, prepare = trial
+    backend.diagnostics, backend.repro = iter(diagnostics), codes.copy()
+    prepare(log)
+    runs = env.record["reproduction"]
+    assert [r["exit_code"] for r in runs] == codes
+    assert [r["signature_matched"] for r in runs] == matches
+    assert all(LINT not in r["output"] and OFFLINE_PIP not in r["output"] for r in runs)
+    assert env.record["status"] == status
+    if not all(matches):
+        assert ("did not match" if log else "no error signature") in env.record["notes"][-1]
+    if status == "not_reproduced":
+        assert env.gate(work, base, None)["status"] == "skipped"
 
 
 @pytest.mark.parametrize("install", [0, 1, RuntimeError("setup " + KEY)])
@@ -242,9 +275,12 @@ def test_live_local_setup_reproduction_and_gate(tmp_path):
     env = local.LocalEnvironment(cfg, credential_cleaner(cfg))
     volume = cache_volume(record.repo)
     try:
-        env.prepare(record, work, tmp_path, get_adapter("python"))
+        ci_log = ('Traceback (most recent call last):\n  File "/ci/check.py", line 2, in <module>\n'
+                  '    assert ci_probe.value == 1\nAssertionError')
+        env.prepare(record, work, tmp_path, get_adapter("python"), dossier=build_dossier(record, [("build", ci_log)]))
         assert env.record["image"] == DEFAULT_IMAGE and env.record["status"] == "reproduced", env.record
         assert [r["exit_code"] for r in env.record["reproduction"]] == [1, 1]
+        assert all(r["signature_matched"] for r in env.record["reproduction"])
         assert all("AssertionError" in r["output"] for r in env.record["reproduction"])
         assert env.backend.run(env.env, "ls /sys/class/net", 5, network=False) == (0, "lo\n")
         script.write_text("import ci_probe\nassert ci_probe.value == 42\n")

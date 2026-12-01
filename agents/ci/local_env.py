@@ -13,6 +13,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .job_identity import locate_failure
+from .logclean import clean_log
 from .pilot import _artifact
 from .redact import clean_fields
 from .repair_tools import ToolLimits
@@ -99,7 +100,7 @@ class LocalEnvironment:
         status = "none" if self.options["kind"] == "none" else "not_started"
         self.record = dict(status=status, image=None, blockers=[], notes=[], setup=[], reproduction=[], used_proxy=False)
 
-    def prepare(self, task, work, root, adapter, container_tag=None):
+    def prepare(self, task, work, root, adapter, container_tag=None, *, dossier):
         self.adapter = adapter
         if self.options["kind"] == "none":
             return
@@ -145,25 +146,37 @@ class LocalEnvironment:
         self.base_view = Path(self.snapshot.name) / "base"
         shutil.copytree(work, self.base_view, symlinks=True)
         self.repro = self._command(self.spec["repro_command"], self.spec["repro_env"], self.spec["repro_working_directory"])
+        signatures = {e["signature"] for e in dossier["errors"] if e.get("signature")}
+        runs = self.record["reproduction"]
         for _ in range(2):
             with _view(work, self.base_view):
-                self.record["reproduction"].append(self._observe(self.repro, network=False))
-        reproduced = all(r["exit_code"] not in (None, 0, TIMEOUT_EXIT) for r in self.record["reproduction"])
+                runs.append(self._observe(self.repro, network=False, signatures=signatures))
+        reproduced = all(r["signature_matched"] and r["exit_code"] not in (None, 0, TIMEOUT_EXIT) for r in runs)
         self.record["status"] = "reproduced" if reproduced else "not_reproduced"
+        if not signatures:
+            self.record["notes"].append("The dossier contains no error signature to compare.")
+        elif not all(r["signature_matched"] for r in runs):
+            self.record["notes"].append("At least one local run did not match a dossier error signature.")
 
     def _command(self, script, overrides, directory):
         variables = {**self.spec["env"], **overrides}
         command = shlex.join(["env", "--", *(f"{k}={v}" for k, v in variables.items()), "/bin/sh", "-ec", script])
         return f"cd -- {shlex.quote(directory)} && {command}" if directory else command
 
-    def _observe(self, cmd, *, network):
+    def _observe(self, cmd, *, network, signatures=None):
         start = monotonic()
         timeout = self.inner["setup_timeout_seconds" if network else "command_timeout_seconds"]
         try:
             code, output = self.backend.run(self.env, cmd, timeout, network=network)
         except Exception as exc:
             code, output = None, str(exc)
-        return dict(exit_code=code, seconds=monotonic() - start, output=self.clean(output)[-4000:])
+        seconds = monotonic() - start
+        output = self.clean(output)
+        observation = dict(exit_code=code, seconds=seconds, output=output[-4000:])
+        if signatures is not None:
+            errors = self.adapter.extract_errors(clean_log(output)) if signatures and code is not None else []
+            observation["signature_matched"] = any(error["signature"] in signatures for error in errors)
+        return observation
 
     def prompt(self):
         status = self.record["status"]
