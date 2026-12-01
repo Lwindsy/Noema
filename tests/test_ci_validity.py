@@ -8,8 +8,9 @@ from unittest.mock import Mock
 import pytest
 
 from agents.ci import cli, outer_loop, pilot, validity
-from agents.ci.github_api import GitHubAPI
+from agents.ci.github_api import APIError, GitHubAPI
 from agents.ci.task import Task, write_tasks
+from agents.ci.workspace import WorkspaceError
 
 
 @pytest.fixture
@@ -26,7 +27,14 @@ def task():
 
 
 def _job(name, conclusion, step=None, status="completed"):
-    return dict(name=name, status=status, conclusion=conclusion, failed_step=step)
+    return dict(name=name, status=status, conclusion=conclusion, failed_step=step,
+                failed_steps=[step] if step else [])
+
+
+def _run(run_id, status="completed", conclusion="success", **fields):
+    data = dict(id=run_id, status=status, conclusion=conclusion, head_sha="c" * 40, event="push",
+                path=".github/workflows/ci.yml", html_url=f"https://github.com/noema-ci-eval/project/actions/runs/{run_id}")
+    return {**data, **fields}
 
 
 def test_baseline_accepts_one_named_failure_and_handles_missing_steps(task):
@@ -36,9 +44,53 @@ def test_baseline_accepts_one_named_failure_and_handles_missing_steps(task):
     assert set(validity._baseline_jobs(task, jobs, complete=True).values()) == {"fails_elsewhere", "reproduced"}
     jobs = [_job("Test (ubuntu-24.04)", "failure", "Setup"), _job("Test (ubuntu-latest)", "failure", "Tests")]
     assert validity._baseline_jobs(task, jobs, complete=False) == {
-        "Test (ubuntu-latest)": "reproduced", "Other": "unknown",
+        "Test (ubuntu-latest)": "ambiguous", "Other": "unknown",
     }
     assert validity._baseline_jobs(task, [], complete=True)["Other"] == "missing"
+
+
+def test_baseline_uses_all_actual_failures_and_excludes_timed_out_jobs(task):
+    name = "Test (ubuntu-24.04)"
+    both = dict(_job(name, "failure", "Setup"), failed_steps=["Setup", "Tests"])
+    timed_out = _job(name, "timed_out", "Tests")
+    renamed = _job(name, "failure", "Renamed tests")
+    for jobs, expected in (([both], "reproduced"), ([timed_out], "timed_out"), ([renamed], "fails_elsewhere"),
+                           ([], "missing")):
+        assert validity._baseline_jobs(task, jobs, complete=True)["Test (ubuntu-latest)"] == expected
+
+
+def test_baseline_refuses_colliding_matrix_values_and_workflow_jobs(task):
+    original = {"job_name": "Test (ubuntu-latest)", "steps": ["Tests"]}
+    other = {"job_name": "Test (ubuntu-24.04)", "steps": ["Tests"]}
+    today = [_job(other["job_name"], "success"), _job(other["job_name"], "failure", "Tests")]
+    states = validity._baseline_jobs(replace(task, failed_jobs=[original, other]), today, complete=True)
+    assert set(states.values()) == {"ambiguous"}
+    for workflow in (
+        "jobs:\n  Test:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, ubuntu-24.04]\n",
+        "jobs:\n  a:\n    name: Test (ubuntu-latest)\n  b:\n    name: Test (ubuntu-24.04)\n",
+    ):
+        states = validity._baseline_jobs(replace(task, failed_jobs=[original]), today[1:], complete=True,
+                                         workflow=workflow)
+        assert states[original["job_name"]] == "ambiguous"
+    assert validity._baseline_jobs(replace(task, failed_jobs=[]), today, complete=True) == {}
+
+
+def test_baseline_distinguishes_job_definitions_by_matrix_values(task):
+    raw = """jobs:
+  a:
+    name: ${{ matrix.label }}
+    strategy:
+      matrix:
+        label: [Test A]
+  b:
+    name: ${{ matrix.label }}
+    strategy:
+      matrix:
+        label: [Test B]
+"""
+    original = replace(task, failed_jobs=[{"job_name": "Test A", "steps": ["Tests"]}])
+    assert validity._baseline_jobs(original, [_job("Test A", "failure", "Tests")], complete=True,
+                                   workflow=raw) == {"Test A": "reproduced"}
 
 
 @pytest.mark.parametrize(("baseline", "fix", "reproduced", "expected"), [
@@ -56,14 +108,15 @@ def test_validity_categories(baseline, fix, reproduced, expected):
     assert validity.classify({"verdict": baseline}, {"verdict": fix}, reproduced) == expected
 
 
-@pytest.mark.parametrize(("conclusion", "job_conclusion", "expected"), [
-    ("failure", "failure", "failed"),
-    ("success", "skipped", "passed"),
-    ("success", "neutral", "failed"),
-    ("neutral", "success", "failed"),
-    ("cancelled", "cancelled", "infra"),
+@pytest.mark.parametrize(("arm", "conclusion", "job_conclusion", "expected"), [
+    ("fix", "failure", "failure", "failed"),
+    ("fix", "success", "skipped", "passed"),
+    ("fix", "success", "neutral", "failed"),
+    ("baseline", "success", "neutral", "passed"),
+    ("fix", "neutral", "success", "failed"),
+    ("fix", "cancelled", "cancelled", "infra"),
 ])
-def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatch, conclusion, job_conclusion, expected):
+def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatch, arm, conclusion, job_conclusion, expected):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     monkeypatch.setattr(outer_loop, "_git", Mock())
@@ -82,11 +135,10 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
         if "/jobs" in path:
             return {"jobs": [dict(
                 name="Test (ubuntu-24.04)", status="completed", conclusion=job_conclusion,
-                steps=[dict(name="Tests", number=2, conclusion="failure")], labels=["ubuntu-24.04"],
+                steps=[dict(name="Tests", number=2, conclusion="failure"),
+                       dict(name="Teardown", number=3, conclusion="timed_out")], labels=["ubuntu-24.04"],
             )]}
-        run = dict(id=100, status="completed" if now[0] else "in_progress",
-                   conclusion=conclusion if now[0] else None,
-                   html_url="https://github.com/noema-ci-eval/project/actions/runs/100")
+        run = _run(100, "completed" if now[0] else "in_progress", conclusion if now[0] else None)
         return {"workflow_runs": [run]} if "?" in path else run
 
     def sleep(seconds):
@@ -95,14 +147,18 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
     api.request.side_effect = request
     result = outer_loop.run_outer_loop(
         task, workspace, "unused", "noema-ci-eval/project", "run-1", token="mock-token", api=api,
-        validity=dict(save_push=Mock(), checkpoint=saved, set_queued=Mock(), after_push=cleaned),
+        validity=dict(save_push=Mock(), checkpoint=saved, set_queued=Mock(), after_push=cleaned, arm=arm),
         clock=lambda: now[0], sleep=sleep,
     )
     assert result["verdict"] == expected
     assert result["jobs"][0]["failed_step"] == "Tests"
+    assert result["jobs"][0]["failed_steps"] == ["Tests"]
     saved.assert_called_once_with([100])
-    assert ("GET", "/repos/noema-ci-eval/project/actions/runs/100") in calls
+    assert sum("head_sha=" in path for _, path in calls) >= 3
     assert all(method == "GET" for method, _ in calls)
+    if arm == "baseline" and job_conclusion == "neutral":
+        states = validity._baseline_jobs(task, result["jobs"], complete=True)
+        assert validity.classify(result, {"verdict": "passed"}, "reproduced" in states.values()) == "baseline_passed"
 
 
 def test_queued_and_running_workflows_have_no_local_deadline(monkeypatch):
@@ -112,13 +168,13 @@ def test_queued_and_running_workflows_have_no_local_deadline(monkeypatch):
     def sleep(seconds):
         now[0] += seconds
 
-    def pages(_api, endpoint, key, deadline):
+    def pages(_api, endpoint, key, deadline, **_):
         if key == "jobs":
             return [dict(name="Test", status=state(), conclusion="success" if now[0] >= 20000 else None)]
         return [run()]
 
     def run():
-        return dict(id=100, status=state(), conclusion="success" if now[0] >= 20000 else None)
+        return _run(100, state(), "success" if now[0] >= 20000 else None)
 
     def state():
         return "queued" if now[0] < 12000 else "in_progress" if now[0] < 20000 else "completed"
@@ -128,7 +184,7 @@ def test_queued_and_running_workflows_have_no_local_deadline(monkeypatch):
     result = outer_loop.observe_commit(
         "noema-ci-eval/project", "c" * 40, token="mock-token", api=api,
         clock=lambda: now[0], sleep=sleep, interval=30, first_wait=600,
-        validity=dict(checkpoint=Mock(), set_queued=Mock()),
+        validity=dict(checkpoint=Mock(), set_queued=Mock(), arm="fix", workflow_path=".github/workflows/ci.yml"),
     )
     assert result["verdict"] == "passed" and result["queued_seconds"] >= 12000
     assert result["polls"] < 200
@@ -138,17 +194,133 @@ def test_observe_saved_run_does_not_push(task, monkeypatch):
     api = Mock()
     publish = Mock(side_effect=AssertionError("unexpected push"))
     monkeypatch.setattr(outer_loop, "_publish", publish)
-    api.request.side_effect = [
-        dict(id=100, status="completed", conclusion="success", head_sha="c" * 40),
-        {"jobs": [dict(name="Test", status="completed", conclusion="success")]},
-    ]
+    def request(method, path, **_):
+        assert method == "GET"
+        if "head_sha=" in path:
+            return {"workflow_runs": []}
+        if "/jobs" in path:
+            return {"jobs": [_job("Test", "success")]}
+        assert path.endswith("/100")
+        return _run(100)
+    api.request.side_effect = request
     result = outer_loop.run_outer_loop(
         task, None, None, "noema-ci-eval/project", "saved", token="mock-token", api=api,
-        validity=dict(resume_sha="c" * 40, push_started=0, run_ids=[100], set_queued=Mock()),
+        validity=dict(resume_sha="c" * 40, push_started=0, run_ids=[100], set_queued=Mock(), arm="fix"),
+        sleep=lambda _: None,
     )
     publish.assert_not_called()
     assert result["verdict"] == "passed"
-    assert api.request.call_args_list[0].args == ("GET", "/repos/noema-ci-eval/project/actions/runs/100")
+    assert any(call.args == ("GET", "/repos/noema-ci-eval/project/actions/runs/100")
+               for call in api.request.call_args_list)
+
+
+@pytest.mark.parametrize("missing_jobs", [False, True])
+def test_validity_observes_late_target_run_and_requires_jobs_for_each_run(missing_jobs):
+    now = [0]
+    updates = Mock()
+    api = Mock()
+
+    def request(method, path, **_):
+        assert method == "GET"
+        if "head_sha=" in path:
+            unrelated = [_run(3, path=".github/workflows/noise.yml"), _run(4, event="pull_request"),
+                         _run(5, head_sha="d" * 40)]
+            target = [_run(1, "in_progress", None)] if not now[0] else [_run(1), _run(2, conclusion="failure")]
+            return {"workflow_runs": [*unrelated, *target]}
+        if "/runs/1/jobs" in path:
+            return {"jobs": [_job("Test", "success")]}
+        assert "/runs/2/jobs" in path
+        return {"jobs": [] if missing_jobs else [_job("Test", "failure", "Tests")]}
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    api.request.side_effect = request
+    result = outer_loop.observe_commit(
+        "noema-ci-eval/project", "c" * 40, token="mock-token", api=api, clock=lambda: now[0], sleep=sleep,
+        validity=dict(arm="fix", workflow_path=".github/workflows/ci.yml", checkpoint=updates, set_queued=Mock()),
+    )
+    assert result["verdict"] == ("api_error" if missing_jobs else "failed")
+    assert [r["id"] for r in result["workflow_runs"]] == [1, 2]
+    assert [call.args[0] for call in updates.call_args_list] == [[1], [1, 2]]
+
+
+@pytest.mark.parametrize("first", ["undelivered", "published_after_error", "ended_infra"])
+def test_checkpoint_retries_only_after_confirming_publication(task, tmp_path, monkeypatch, first):
+    now = [0]
+    pushes = []
+    checkouts = Mock(return_value=None)
+    checkpoint = tmp_path / "attempt.json"
+    monkeypatch.setattr(validity, "_checkout", checkouts)
+    monkeypatch.setattr(validity.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(outer_loop, "_git", Mock())
+    monkeypatch.setattr(outer_loop, "_candidate", lambda *a: ("c" if not pushes else "d") * 40)
+
+    def push(_scratch, _target, sha, branch, _token, validity_mode):
+        assert validity_mode
+        state = json.loads(checkpoint.read_text(encoding="utf-8"))
+        assert (state["publication"], state["sha"], state["branch"]) == ("pending", sha, branch)
+        pushes.append(branch)
+        return "transport" if len(pushes) == 1 and first != "ended_infra" else None
+
+    def request(method, path, **_):
+        assert method == "GET"
+        if "/git/ref/" in path:
+            if first == "undelivered":
+                raise APIError(404, path)
+            return {"object": {"sha": "c" * 40}}
+        if "/jobs" in path:
+            return {"jobs": [_job("Test", "success")]}
+        if "head_sha=" in path:
+            sha = "d" * 40 if len(pushes) == 2 else "c" * 40
+            terminal = "cancelled" if first == "ended_infra" and len(pushes) == 1 else "success"
+            return {"workflow_runs": [_run(len(pushes), conclusion=terminal, head_sha=sha)]}
+        return {"full_name": "noema-ci-eval/project"}
+
+    def observe(*args, **kwargs):
+        return outer_loop.run_outer_loop(*args, **kwargs, clock=lambda: now[0], sleep=validity.time.sleep)
+
+    monkeypatch.setattr(outer_loop, "_push", push)
+    monkeypatch.setattr(validity, "run_outer_loop", observe)
+    api = Mock()
+    api.request.side_effect = request
+    arm = validity._run_arm(
+        task, "noema-ci-eval/project", tmp_path, checkpoint, "fix", validity.Lock(), validity._QueueAdmission(8),
+        "mock-token", api, "noema-ci-eval", {"interval": 1}, 10, 1, "workflow",
+    )
+    assert arm["verdict"] == "passed"
+    assert len(set(pushes)) == checkouts.call_count == (1 if first == "published_after_error" else 2)
+    if first == "undelivered":
+        assert sum("/git/ref/" in call.args[1] for call in api.request.call_args_list) == 2
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["publication"] == "published"
+
+
+def test_fork_and_checkout_transport_errors_are_retryable(task, tmp_path, monkeypatch):
+    api = Mock()
+    api.request.side_effect = [APIError(503, "/repos/upstream/project"),
+                               {"fork": False, "full_name": task.repo},
+                               {"fork": True, "source": {"full_name": task.repo}}]
+    monkeypatch.setattr(validity.time, "sleep", Mock())
+    assert validity._retry_fork_lookup(task, {}, api, "eval", 1, 1) == ("eval/project", None)
+    assert api.request.call_count == 3
+
+    checkout = Mock(side_effect=[WorkspaceError("git fetch exited 128: Could not resolve host"), None])
+    monkeypatch.setattr(validity, "checkout_workspace", checkout)
+    run = Mock(return_value={"verdict": "passed", "jobs": []})
+    monkeypatch.setattr(validity, "run_outer_loop", run)
+    arm = validity._run_arm(
+        task, "eval/project", tmp_path, tmp_path / "state.json", "baseline", validity.Lock(),
+        validity._QueueAdmission(8), "mock-token", api, "eval", {"interval": 1}, 10, 1, "workflow",
+    )
+    assert arm["verdict"] == "passed" and checkout.call_count == 2 and run.call_count == 1
+    assert arm["retried_runs"][0]["reason"] == "checkout_transport"
+
+
+def test_legacy_checkpoint_confirms_branch_by_task_prefix_and_sha(task):
+    api = Mock()
+    api.request.return_value = [dict(ref=f"refs/heads/noema-eval/{task.id}/old-baseline", object={"sha": "c" * 40})]
+    assert validity._confirm_push(dict(target="eval/project", sha="c" * 40), task, api, 1) == "published"
+    api.request.assert_called_once_with("GET", f"/repos/eval/project/git/matching-refs/heads/noema-eval/{task.id}")
 
 
 def test_quota_reads_headers_from_real_client_and_preserves_reserve():
@@ -264,3 +436,41 @@ def test_validity_cli_runs_both_arms_with_explicit_test_access_and_resumes(task,
     report = json.loads((output / "validity.json").read_text(encoding="utf-8"))
     assert report["counts"]["test"]["baseline_passed"] == 1
     assert report["counts"]["dev"]["pending"] == 1
+
+    row.pop("judgment_version")
+    (results / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    stale = work / ("e" * 32)
+    stale.mkdir()
+    unrelated = work / ("f" * 32)
+    unrelated.mkdir()
+    for arm, run_id in (("baseline", 20), ("fix", 21)):
+        path = results / ".checkpoints" / f"{task.id}-{arm}.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state.update(sha="c" * 40, push_started=0, run_ids=[run_id])
+        state["result"].pop("judgment_version")
+        if arm == "baseline":
+            state["owned_checkout"] = {"root": str(work.resolve()), "id": stale.name}
+        path.write_text(json.dumps(state), encoding="utf-8")
+    keep = tmp_path / "approved.txt"
+    keep.write_text(task.id, encoding="utf-8")
+    resume = [*args, "--allow-test-reference", "--rejudge"]
+    assert cli.main([*resume, "--keep-reviewed", str(keep)]) == 0
+    observed = []
+
+    def observe(_task, workspace, _workflow, _target, _attempt, *, validity, **_):
+        assert workspace is None and validity["resume_sha"] == "c" * 40
+        observed.extend(validity["run_ids"])
+        baseline = validity["arm"] == "baseline"
+        return dict(verdict="failed" if baseline else "passed", jobs=[
+            _job("Test (ubuntu-24.04)", "failure", "Tests") if baseline else _job("Test", "success"),
+        ])
+
+    monkeypatch.setattr(validity, "run_outer_loop", observe)
+    assert cli.main(resume) == 0 and observed == [20, 21]
+    assert not stale.exists() and unrelated.exists()
+    latest = json.loads((results / "results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert (latest["rejudged_from"], latest["category"]) == ("baseline_passed", "usable")
+    assert cli.main(resume) == 0 and observed == [20, 21]
+    assert cli.main(["validity", "report", "--import-dir", str(root), "--results-dir", str(results),
+                     "--out", str(output)]) == 0
+    assert "`test-item` from `baseline_passed` to `usable`" in (output / "STATUS.md").read_text(encoding="utf-8")

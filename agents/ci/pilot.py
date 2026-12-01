@@ -1008,26 +1008,24 @@ def reattach(results_dir, *, verdicts=None, workers=4, interval=30, token_env=EV
     return path
 
 
-def _job_comparison(originals, arm, mapping, *, validity=False, complete=True):
+def _mapped_job_name(name, mapping):
+    if not mapping:
+        return name
+    pattern = "|".join(re.escape(key) for key in sorted(mapping, key=len, reverse=True))
+    return re.sub(r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])",
+                  lambda match: mapping[match[0].casefold()], name, flags=re.I)
+
+
+def _job_comparison(originals, arm, mapping):
     states = {}
     jobs = arm.get("jobs") if arm else None
     named_jobs = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
-    unmatched = "unknown" if not complete or jobs is None or len(named_jobs) != len(jobs) else "missing"
+    unmatched = "unknown" if jobs is None or len(named_jobs) != len(jobs) else "missing"
     for original in originals:
         name = original["job_name"]
-        expected = name
-        if mapping:
-            pattern = "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
-            expected = re.sub(
-                r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])",
-                lambda m: mapping[m[0].casefold()],
-                name,
-                flags=re.I,
-            )
+        expected = _mapped_job_name(name, mapping)
         matches = [j for j in named_jobs if j["name"] == expected]
-        if validity and expected != name:
-            matches.extend(j for j in named_jobs if j["name"] == name)
-        elif not matches and expected != name:
+        if not matches and expected != name:
             matches = [j for j in named_jobs if j["name"] == name]
         if not matches:
             states[name] = unmatched
@@ -1041,18 +1039,13 @@ def _job_comparison(originals, arm, mapping, *, validity=False, complete=True):
                 outcomes.add("passes")
             elif conclusion in {"failure", "timed_out"}:
                 step = job.get("failed_step")
-                if validity and not original["steps"]:
-                    outcomes.add("reproduced")
-                elif step and step != "[REDACTED]" and original["steps"]:
+                if step and step != "[REDACTED]" and original["steps"]:
                     outcomes.add("reproduced" if step in original["steps"] else "fails_elsewhere")
                 else:
                     outcomes.add("unknown")
             else:
                 outcomes.add("unknown")
-        if validity and "reproduced" in outcomes:
-            states[name] = "reproduced"
-        else:
-            states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"
+        states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"
     return states
 
 

@@ -8,16 +8,18 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 from threading import Condition, Lock
 import time
 from uuid import uuid4
 
 from . import pilot
-from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, GitHubAPI, component, repository, role_token
-from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, run_outer_loop
+from .eval_forks import _network, _state
+from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, APIError, GitHubAPI, component, repository, role_token
+from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, _runner_fields, run_outer_loop
 from .task import read_tasks
-from .workspace import CHECKOUT_TIMEOUT, WorkspaceTimeoutError, checkout_workspace
+from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, _transport_error, checkout_workspace
 
 
 CATEGORIES = (
@@ -26,6 +28,7 @@ CATEGORIES = (
 )
 RETRYABLE = {"api_error", "infra", "timeout", "no_signal", "error"}
 LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
+JUDGMENT_VERSION = 2
 
 
 class _SharedQuota:
@@ -85,11 +88,72 @@ class _QueueAdmission:
                 self.changed.notify_all()
 
 
-def _baseline_jobs(task, jobs, *, complete):
-    # One matching failed job is sufficient, including when its siblings pass or are cancelled.
-    return pilot._job_comparison(
-        task.failed_jobs, {"jobs": jobs}, DEFAULT_RUNNER_MAP, validity=True, complete=complete
-    )
+def _ambiguous_job_names(names, workflow):
+    definitions = {}
+    for path, _, value in _runner_fields(workflow):
+        if len(path) >= 3 and path[0] == "jobs":
+            definitions.setdefault(path[1], []).append((path[2:], value))
+    patterns = []
+    for key, fields in definitions.items():
+        display = next((value for path, value in fields if path == ("name",)), None)
+        matrix = {}
+        for path, value in fields:
+            if len(path) > 2 and path[:2] == ("strategy", "matrix") and path[2] != "exclude":
+                dimension = path[3:] if path[2] == "include" else path[2:]
+                matrix.setdefault(dimension, set()).add(value)
+        collapsed = {new.casefold() for old, new in DEFAULT_RUNNER_MAP.items() if any(
+            {old, new.casefold()} <= {v.casefold() for v in values} for values in matrix.values()
+        )}
+        if display is None:
+            pattern = re.escape(key) + (r"(?: \(.*\))?" if matrix else "")
+        else:
+            normalized = pilot._mapped_job_name(display, DEFAULT_RUNNER_MAP)
+            parts = re.split(r"(\$\{\{.*?\}\})", normalized)
+            pattern = re.escape(parts[0])
+            for expression, literal in zip(parts[1::2], parts[2::2], strict=True):
+                ref = re.fullmatch(r"\$\{\{\s*matrix\.([\w.-]+)\s*\}\}", expression)
+                values = matrix.get(tuple(ref[1].split(".")), ()) if ref else ()
+                choices = {pilot._mapped_job_name(value, DEFAULT_RUNNER_MAP) for value in values}
+                # Unknown expressions describe a possible name and cannot rule out a collision.
+                pattern += ("(?:" + "|".join(map(re.escape, sorted(choices))) + ")"
+                            if choices and all(re.fullmatch(r"[\w .-]+", value) for value in choices) else ".*")
+                pattern += re.escape(literal)
+        implicit_collision = display is not None and "${{" not in display and any(len(v) > 1 for v in matrix.values())
+        patterns.append((re.compile(pattern), collapsed, implicit_collision))
+    collisions = set()
+    for name in names:
+        candidates = [(collapsed, implicit) for pattern, collapsed, implicit in patterns if pattern.fullmatch(name)]
+        if len(candidates) > 1 or any(implicit or any(value in name.casefold() for value in collapsed)
+                                      for collapsed, implicit in candidates):
+            collisions.add(name)
+    return collisions
+
+
+def _baseline_jobs(task, jobs, *, complete, workflow=""):
+    originals = [(job, pilot._mapped_job_name(job["job_name"], DEFAULT_RUNNER_MAP)) for job in task.failed_jobs]
+    counts = Counter(expected for _, expected in originals)
+    collisions = _ambiguous_job_names(counts, workflow)
+    actual = [job for job in jobs or [] if job["name"] != "[REDACTED]"]
+    states = {}
+    for original, expected in originals:
+        name = original["job_name"]
+        matches = [job for job in actual if job["name"] in {name, expected}]
+        if counts[expected] > 1 or expected in collisions or len(matches) > 1:
+            outcome = "ambiguous"
+        elif not matches:
+            outcome = "missing" if complete and jobs is not None and len(actual) == len(jobs) else "unknown"
+        else:
+            job = matches[0]
+            conclusion = job.get("conclusion") if job.get("status") == "completed" else None
+            steps = set(job.get("failed_steps") or ()) - {"[REDACTED]"}
+            outcome = {"success": "passes", "timed_out": "timed_out"}.get(conclusion, "unknown")
+            if conclusion == "failure":
+                if not original["steps"] or steps.intersection(original["steps"]):
+                    outcome = "reproduced"
+                elif steps:
+                    outcome = "fails_elsewhere"
+        states[name] = outcome
+    return states
 
 
 def classify(baseline: dict, fix: dict, reproduced: bool) -> str:
@@ -119,43 +183,127 @@ def _arm_record(result, attempts, elapsed):
     ) if key in result}
     record["runs"] = [dict(id=r["id"], conclusion=r["conclusion"], url=r["html_url"])
                       for r in result.get("workflow_runs", [])]
-    record.update(attempts=attempts, elapsed_seconds=round(elapsed, 2))
+    record.update(attempts=attempts, elapsed_seconds=round(elapsed, 2), judgment_version=JUDGMENT_VERSION)
     record["jobs"] = None if result.get("jobs") is None else [
-        {key: job.get(key) for key in ("name", "status", "conclusion", "failed_step")}
+        {key: job.get(key) for key in ("id", "run_id", "name", "status", "conclusion", "failed_step", "failed_steps")}
         for job in result["jobs"]
     ]
     return record
 
 
-def _run_arm(task, target, root, work, path, label, lock, queue, token, api, org, polling, checkout_timeout, retries):
+def _delete_checkout(work, identifier):
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise ValueError("Invalid owned checkout identifier")
+    owned = work / identifier
+    if owned.is_symlink() or owned.resolve().parent != work:
+        raise ValueError("Owned checkout is outside the validity workspace")
+    if owned.exists():
+        shutil.rmtree(owned, onerror=pilot._remove_readonly if os.name == "nt" else None)
+
+
+def _confirm_push(state, task, api, delay):
+    branch = state.get("branch")
+    prefix = f"noema-eval/{component(task.id)}/"
+    if branch is not None:
+        if not branch.startswith(prefix):
+            raise ValueError("Invalid branch in validity checkpoint")
+        component(branch.removeprefix(prefix))
+    endpoint = f"/repos/{state['target']}"
+    for read in range(2):
+        if branch is None:
+            # Older versions recorded the commit before publishing but omitted its branch.
+            refs = api.request("GET", f"{endpoint}/git/matching-refs/heads/{prefix.rstrip('/')}")
+            if any(ref["ref"].startswith(f"refs/heads/{prefix}") and ref["object"]["sha"] == state["sha"]
+                   for ref in refs):
+                return "published"
+        else:
+            try:
+                data = api.request("GET", f"{endpoint}/git/ref/heads/{branch}")
+            except APIError as exc:
+                if exc.status != 404:
+                    raise
+            else:
+                return "published" if data["object"]["sha"] == state["sha"] else "rejected"
+        if read == 0:
+            api.request("GET", endpoint)
+            time.sleep(delay)
+    return "retry"
+
+
+def _retry_published(result, publication):
+    reason = result.get("reason") or ""
+    return (result["verdict"] == "infra" and (reason.startswith("github_") or reason == "run_missing")) or (
+        publication == "published" and result["verdict"] == "no_signal"
+    )
+
+
+def _run_arm(task, target, work, path, label, lock, queue, token, api, org, polling, checkout_timeout, retries,
+             workflow, *, rejudge=False):
     started = time.monotonic()
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"target": target}
     if state["target"] != target:
         raise ValueError("Saved workflow run belongs to a different fork")
-    saved = state.get("result")
-    if saved and saved["verdict"] not in RETRYABLE:
-        return saved
-    workflow = None
-    try:
-        if not state.get("sha"):
-            workflow = pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
-    except (OSError, ValueError):
-        return _arm_record(dict(verdict="checkout_failed", reason="workflow_snapshot"), 0, 0)
-
-    def save_push(sha, start):
-        state.update(sha=sha, push_started=start, run_ids=[])
+    if (owned := state.get("owned_checkout")) and owned["root"] == str(work):
+        _delete_checkout(work, owned["id"])
+        state.pop("owned_checkout")
         _atomic_json(path, state)
+    saved = state.get("result")
+    recheck_checkout = saved and saved["verdict"] == "checkout_failed" and saved.get("reason") == "other"
+    old_observation = saved and state.get("sha") and saved.get("judgment_version", 1) < JUDGMENT_VERSION
+    refresh = old_observation or (rejudge and (state.get("sha") or recheck_checkout))
+    if saved and saved["verdict"] not in RETRYABLE and not refresh:
+        return saved
+    publication = state.setdefault("publication", "published" if state.get("run_ids") else "legacy")
+    if rejudge and state.get("sha") and publication in {"retry", "rejected"}:
+        state["publication"] = "published" if state.get("run_ids") else "legacy"
+
+    def save_push(sha, start, branch):
+        state.update(sha=sha, push_started=start, branch=branch, run_ids=[], publication="pending")
+        _atomic_json(path, state)
+
+    def finish_push(reason):
+        if reason != "transport":
+            state["publication"] = "rejected" if reason else "published"
+            _atomic_json(path, state)
 
     def checkpoint(run_ids):
         state["run_ids"] = run_ids
+        if run_ids:
+            state["publication"] = "published"
+        _atomic_json(path, state)
+
+    def save_checkout(identifier):
+        if identifier is None:
+            state.pop("owned_checkout", None)
+        else:
+            state["owned_checkout"] = {"root": str(work), "id": identifier}
         _atomic_json(path, state)
 
     earlier = []
     for attempt in range(1, retries + 2):
-        options = dict(resume_sha=state.get("sha"), push_started=state.get("push_started"),
-                       run_ids=state.get("run_ids", ()), save_push=save_push, checkpoint=checkpoint)
-        result = _attempt_arm(task, target, work, label, lock, queue, token, api, org,
-                              polling, checkout_timeout, workflow, options)
+        result = None
+        if state["publication"] == "pending" or (state["publication"] == "legacy" and state.get("sha")):
+            try:
+                state["publication"] = _confirm_push(state, task, api, polling["interval"])
+                _atomic_json(path, state)
+            except (APIError, OSError, ValueError, KeyError):
+                result = dict(verdict="api_error", reason="push_unconfirmed")
+            if state["publication"] == "rejected":
+                result = dict(verdict="push_rejected", reason="branch_mismatch")
+        publication = state["publication"]
+        if result is None:
+            if publication in {"retry", "rejected"}:
+                for key in ("sha", "push_started", "branch", "run_ids"):
+                    state.pop(key, None)
+                _atomic_json(path, state)
+            options = dict(resume_sha=state.get("sha"), push_started=state.get("push_started"),
+                           run_ids=state.get("run_ids", ()), save_push=save_push, finish_push=finish_push,
+                           checkpoint=checkpoint, save_checkout=save_checkout, arm=label)
+            result = _attempt_arm(task, target, work, label, lock, queue, token, api, org,
+                                  polling, checkout_timeout, workflow, options)
+        if _retry_published(result, state["publication"]):
+            state["publication"] = "retry"
+            _atomic_json(path, state)
         if result["verdict"] not in RETRYABLE or attempt > retries:
             break
         earlier.append({key: result[key] for key in (
@@ -179,10 +327,8 @@ def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
     def remove_workspace():
         nonlocal owned
         if owned is not None:
-            if os.name == "nt":
-                shutil.rmtree(owned, onerror=pilot._remove_readonly)
-            else:
-                shutil.rmtree(owned)
+            _delete_checkout(work, owned.name)
+            options["save_checkout"](None)
             owned = None
 
     try:
@@ -190,6 +336,7 @@ def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
             checkout = None
             if not options["resume_sha"]:
                 workspace = work / attempt
+                options["save_checkout"](attempt)
                 workspace.mkdir()
                 owned = workspace
                 checkout = owned / "checkout"
@@ -217,6 +364,10 @@ def _checkout(task, checkout, label, timeout):
         checkout_workspace(task, checkout, timeout=timeout)
     except WorkspaceTimeoutError:
         return dict(verdict="timeout", reason="checkout_timeout")
+    except WorkspaceError as exc:
+        if _transport_error(str(exc)):
+            return dict(verdict="api_error", reason="checkout_transport")
+        return dict(verdict="checkout_failed", reason=pilot._checkout_error(exc)["reason"])
     except (ValueError, OSError, RuntimeError) as exc:
         return dict(verdict="checkout_failed", reason=pilot._checkout_error(exc)["reason"])
     if label == "fix":
@@ -240,6 +391,22 @@ def _targets(plan, org):
                 raise ValueError("Duplicate fork mapping")
             targets[item["task_id"]] = (item["repo"], target, fork["state"])
     return targets
+
+
+def _retry_fork_lookup(task, sources, api, org, retries, delay):
+    for attempt in range(retries + 1):
+        try:
+            source = _network(api.request("GET", f"/repos/{repository(task.repo)}"))
+            target = sources.get(source.casefold(), f"{org}/{source.split('/')[1]}")
+            return (target, None) if _state(api, target, source) == "ready" else (None, "fork_mapping")
+        except APIError as exc:
+            if exc.status in {404, 410}:
+                return None, "fork_mapping"
+        except (OSError, KeyError, ValueError):
+            pass
+        if attempt < retries:
+            time.sleep(delay)
+    return None, "fork_lookup"
 
 
 def _tasks(root, split, task_file=None):
@@ -280,8 +447,14 @@ def run(args) -> None:
         raise ValueError("Timeouts and intervals must be finite and positive")
     root = args.import_dir.resolve()
     tasks = _tasks(root, args.split, args.task_file)
+    approved = set()
+    if args.keep_reviewed is not None:
+        if not args.rejudge:
+            raise ValueError("--keep-reviewed requires --rejudge")
+        approved = {task.id for task in _tasks(root, args.split, args.keep_reviewed)}
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     targets = _targets(plan, args.org)
+    sources = {f["source"].casefold(): f["target"] for f in plan["forks"] if f.get("source") and f["state"] == "ready"}
     unavailable = {item["task_id"]: item["reason"] for item in plan.get("unavailable", [])}
     locks = {target.casefold(): Lock() for _, target, _ in targets.values()}
     queue = _QueueAdmission(args.max_queued)
@@ -307,8 +480,12 @@ def run(args) -> None:
         pilot._cohort(path, tasks)
         checkpoints = results / ".checkpoints"
         checkpoints.mkdir(exist_ok=True)
+        rejudge = {
+            task_id for task_id, row in prior.items()
+            if args.rejudge and task_id not in approved and row.get("judgment_version", 1) < JUDGMENT_VERSION
+        }
         pending = [t for t in tasks if t.id not in prior or (
-            args.retry_infra and prior[t.id]["category"] == "infra"
+            t.id in rejudge or (args.retry_infra and prior[t.id]["category"] == "infra")
         )][:args.limit]
         completed = 0
 
@@ -325,10 +502,13 @@ def run(args) -> None:
                 progress()
             started = time.monotonic()
             try:
-                row = _evaluate(task, targets, unavailable, locks, queue, work, root, checkpoints,
-                                token, api, args, polling)
+                row = _evaluate(task, targets, sources, unavailable, locks, queue, work, root, checkpoints,
+                                token, api, args, polling, rejudge=task.id in rejudge)
                 row.update(task_id=task.id, split=task.split,
+                           judgment_version=JUDGMENT_VERSION,
                            elapsed_seconds=round(time.monotonic() - started, 2))
+                if task.id in rejudge or prior.get(task.id, {}).get("rejudged_from") is not None:
+                    row["rejudged_from"] = prior[task.id].get("rejudged_from", prior[task.id]["category"])
                 with write_lock:
                     pilot._append_row(path, pilot._safe(row, token))
                     completed += 1
@@ -347,28 +527,42 @@ def run(args) -> None:
             pool.shutdown(cancel_futures=True)
 
 
-def _evaluate(task, targets, unavailable, locks, queue, work, root, checkpoints, token, api, args, polling):
+def _evaluate(task, targets, sources, unavailable, locks, queue, work, root, checkpoints, token, api, args, polling,
+              *, rejudge=False):
     mapping = targets.get(task.id)
     if not mapping or mapping[0].casefold() != task.repo.casefold() or mapping[2] != "ready":
         reason = unavailable.get(task.id, "")
         transient = reason.startswith("GitHub request failed (") and not reason.startswith(
             ("GitHub request failed (404)", "GitHub request failed (410)")
         )
-        if transient:
-            # A fresh fork plan is needed to retry lookup errors; don't classify these as deleted repositories.
-            return dict(category="infra", reason="fork_lookup", baseline=None, fix=None)
-        return dict(category="not_runnable", reason="fork_mapping", baseline=None, fix=None)
-    target = mapping[1]
+        target, reason = (_retry_fork_lookup(task, sources, api, args.org, args.retries, polling["interval"])
+                          if transient else (None, "fork_mapping"))
+        if target is None:
+            return dict(category="infra" if reason == "fork_lookup" else "not_runnable", reason=reason,
+                        baseline=None, fix=None)
+    else:
+        target = mapping[1]
+    try:
+        workflow = pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+    except (OSError, ValueError):
+        return dict(category="not_runnable", reason="workflow_snapshot", baseline=None, fix=None)
+    lock = locks.setdefault(target.casefold(), Lock())
     baseline, fix = (
-        _run_arm(task, target, root, work, checkpoints / f"{task.id}-{label}.json", label,
-                 locks[target.casefold()], queue, token, api, args.org, polling, args.checkout_timeout, args.retries)
+        _run_arm(task, target, work, checkpoints / f"{task.id}-{label}.json", label,
+                 lock, queue, token, api, args.org, polling, args.checkout_timeout, args.retries,
+                 workflow, rejudge=rejudge)
         for label in ("baseline", "fix")
     )
-    states = _baseline_jobs(task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"})
+    states = _baseline_jobs(task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"}, workflow=workflow)
     reproduced = "reproduced" in states.values()
-    return dict(category=classify(baseline, fix, reproduced), baseline_reproduced=reproduced,
-                baseline_jobs=[dict(name=name, outcome=outcome) for name, outcome in states.items()],
-                baseline=baseline, fix=fix)
+    row = dict(category=classify(baseline, fix, reproduced), baseline_reproduced=reproduced,
+               baseline_jobs=[dict(name=name, outcome=outcome) for name, outcome in states.items()],
+               baseline=baseline, fix=fix)
+    if not task.failed_jobs:
+        row["baseline_diagnostic"] = "no_original_failed_jobs"
+    elif not reproduced and "ambiguous" in states.values():
+        row["baseline_diagnostic"] = "ambiguous_job_identity"
+    return row
 
 
 def _utc_now():
@@ -412,9 +606,13 @@ def report(args) -> None:
         values = [str(counts.get(c, 0)) for c in (*CATEGORIES, "pending")]
         lines.append(f"| {split} | {total - counts.get('pending', 0)}/{total} | " + " | ".join(values) + " |")
     lines.extend(["", f"Running tasks {sum(row['running'] for row in progress)}. Estimated remaining time {eta}.",
-                  "Infrastructure observations: " + (", ".join(f"{reason} ({n})" for reason, n in issues.items()) or "none") + ".",
+                  "Infrastructure observations were " + (", ".join(f"{reason} ({n})" for reason, n in issues.items()) or "none") + ".",
                   "A task is usable when at least one original failed job reproduces at its recorded step "
                   "(or fails when no step was recorded) and the repair workflow succeeds with every job successful or skipped."])
+    rejudged = [row for row in data if "rejudged_from" in row]
+    if rejudged:
+        lines.extend(["", f"## Rejudged results ({len(rejudged)})", ""])
+        lines.extend(f"- `{row['task_id']}` from `{row['rejudged_from']}` to `{row['category']}`" for row in rejudged)
     tmp = output / "STATUS.tmp"
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     tmp.replace(output / "STATUS.md")
@@ -439,6 +637,8 @@ def register_cli(commands) -> None:
     runner.add_argument("--max-queued", type=int, default=4)
     runner.add_argument("--retries", type=int, default=1)
     runner.add_argument("--retry-infra", action="store_true")
+    runner.add_argument("--rejudge", action="store_true", help="Re-evaluate earlier judgments using the saved runs first")
+    runner.add_argument("--keep-reviewed", type=Path, help="Retain existing judgments for these reviewed task IDs")
     runner.add_argument("--checkout-timeout", type=float, default=CHECKOUT_TIMEOUT)
     runner.add_argument("--poll-interval", type=float, default=30)
     runner.add_argument("--first-wait", type=float, default=600, help="Seconds to allow a pushed run to appear")

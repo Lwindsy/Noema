@@ -24,7 +24,7 @@ from .github_api import (
     repository,
     role_token,
 )
-from .workspace import WorkspaceError, _git, _remove_readonly
+from .workspace import WorkspaceError, _git, _remove_readonly, _transport_error
 
 
 _ON = re.compile(r"""^(?:on|'on'|"on")[ \t]*:(?=[ \t\r\n#]|$)""")
@@ -412,7 +412,7 @@ def _remote_url(target):
     return f"https://github.com/{target}.git"
 
 
-def _push(scratch, target, sha, branch, token):
+def _push(scratch, target, sha, branch, token, validity=False):
     # The advertised old OID is also checked by receive-pack at ref update time.
     hook = scratch / ".git/hooks/pre-push"
     hook.parent.mkdir(exist_ok=True)
@@ -465,11 +465,7 @@ def _push(scratch, target, sha, branch, token):
         return "branch_exists"
     if "authentication failed" in output or "permission denied" in output or "returned error: 403" in output:
         return "authorization"
-    if re.search(
-        r"could not resolve|failed to connect|connection (?:reset|timed out)|"
-        r"returned error: (?:408|429|5\d\d)|early eof|remote end hung up",
-        output,
-    ):
+    if validity and _transport_error(output):
         return "transport"
     return "remote_rejected"
 
@@ -534,7 +530,7 @@ def validate_polling(interval, timeout, first_wait, detach_after):
         raise ValueError("Invalid polling limits")
 
 
-def _pages(api, endpoint, key, deadline):
+def _pages(api, endpoint, key, deadline, *, require_complete=False):
     rows = []
     page = 1
     while True:
@@ -551,6 +547,10 @@ def _pages(api, endpoint, key, deadline):
         rows.extend(batch)
         total = data.get("total_count")
         if not batch or (len(rows) >= total if total is not None else len(batch) < 100):
+            if require_complete:
+                ids = [row["id"] for row in rows if isinstance(row.get("id"), int)]
+                if (total is not None and len(rows) != total) or len(ids) != len(set(ids)):
+                    raise APIError(0, endpoint)
             return rows
         page += 1
 
@@ -579,14 +579,42 @@ def _read_run(api, target, run_id, deadline):
     return run
 
 
-def _read_jobs(api, target, run_id, deadline):
-    return _pages(api, f"/repos/{target}/actions/runs/{int(run_id)}/jobs", "jobs", deadline)
+def _read_jobs(api, target, run_id, deadline, *, require_complete=False):
+    endpoint = f"/repos/{target}/actions/runs/{int(run_id)}/jobs"
+    if require_complete:
+        return _pages(api, endpoint, "jobs", deadline, require_complete=True)
+    return _pages(api, endpoint, "jobs", deadline)
 
 
-def _validity_snapshot(api, target, runs, clock, deadline, state):
+def _validity_runs(api, target, sha, workflow_path, seen, deadline):
+    def matches(run):
+        return (run.get("head_sha") == sha and run.get("event") == "push"
+                and run.get("path", "").split("@", 1)[0] == workflow_path)
+
+    endpoint = f"/repos/{target}/actions/runs?head_sha={sha}&event=push"
+    listed = _pages(api, endpoint, "workflow_runs", deadline, require_complete=True)
+    runs = {str(run["id"]): run for run in listed if matches(run)}
+    missing = set()
+    for run_id in sorted(seen - runs.keys()):
+        try:
+            run = _read_run(api, target, run_id, deadline)
+        except APIError as exc:
+            if exc.status != 404:
+                raise
+            missing.add(run_id)
+            continue
+        if matches(run):
+            runs[run_id] = run
+    return list(runs.values()), missing
+
+
+def _validity_snapshot(api, target, runs, missing, clock, deadline, state):
+    confirmed_missing = missing & state.get("missing", set())
+    state["missing"] = missing
     if not runs:
-        return None, None
-    jobs = [job for run in runs for job in _read_jobs(api, target, run["id"], deadline)]
+        return ("infra", "run_missing") if confirmed_missing else (None, None)
+    by_run = {run["id"]: _read_jobs(api, target, run["id"], deadline, require_complete=True) for run in runs}
+    jobs = [dict(job, run_id=run_id) for run_id, group in by_run.items() for job in group]
     state["jobs"] = jobs
     unfinished = [job for job in jobs if job["status"] != "completed"]
     completed = all(run["status"] == "completed" for run in runs)
@@ -597,17 +625,25 @@ def _validity_snapshot(api, target, runs, clock, deadline, state):
     if jobs or completed:
         state["set_queued"](sum(job["status"] != "in_progress" for job in unfinished))
     if not completed:
+        state.pop("terminal_ids", None)
+        state.pop("completed_since", None)
         return None, None
+    ids = frozenset(by_run)
+    if state.get("terminal_ids") != ids:
+        state.update(terminal_ids=ids, completed_since=clock())
+        return None, None
+    if missing:
+        return ("infra", "run_missing") if confirmed_missing == missing else (None, None)
     reason = _infra_reason(runs)
     if reason:
         return "infra", reason
     green = all(run["conclusion"] == "success" for run in runs)
-    if not jobs or unfinished:
-        state.setdefault("completed_since", clock())
+    if any(not group for group in by_run.values()) or unfinished:
         if clock() - state["completed_since"] < 120:
             return None, None
-        return ("api_error", "incomplete_jobs") if green or unfinished else ("failed", "no_jobs")
-    green = green and all(job["conclusion"] in {"success", "skipped"} for job in jobs)
+        return "api_error", "incomplete_jobs"
+    if state["arm"] == "fix":
+        green = green and all(job["conclusion"] in {"success", "skipped"} for job in jobs)
     return ("passed" if green else "failed"), None
 
 
@@ -664,13 +700,14 @@ def _observe(
         limit = None
         confirming = False
         try:
-            if validity is not None and seen:
-                confirming = True
-                current = [_read_run(api, target, run_id, request_deadline()) for run_id in sorted(seen)]
+            if validity is not None:
+                current, missing = _validity_runs(api, target, sha, validity["workflow_path"], seen, request_deadline())
+                ids = {str(r["id"]) for r in current} | missing
+                if ids != seen:
+                    validity["checkpoint"](sorted(map(int, ids)))
+                    seen = ids
             else:
                 endpoint = f"/repos/{target}/actions/runs?head_sha={sha}"
-                if validity is not None:
-                    endpoint += "&event=push"
                 try:
                     current = _pages(api, endpoint, "workflow_runs", request_deadline())
                 except APIError as exc:
@@ -683,8 +720,6 @@ def _observe(
                 for run_id in sorted(missing):
                     confirming = True
                     current.append(_read_run(api, target, run_id, request_deadline()))
-                if validity is not None and ids:
-                    validity["checkpoint"](sorted(map(int, ids)))
             confirming = False
             if reattach and not current and not seen:
                 if empty_once:
@@ -694,8 +729,6 @@ def _observe(
                 sleep(interval)
                 idle_since = clock()
                 continue
-            if validity is not None and any(r.get("head_sha", sha) != sha for r in current):
-                raise ValueError("Run does not match the saved candidate")
             runs = current
             active = any(r["status"] in _ACTIVE for r in runs)
             if active:
@@ -710,14 +743,14 @@ def _observe(
                     request_deadline(),
                 )
             else:
-                verdict, reason = _validity_snapshot(api, target, runs, clock, request_deadline(), validity)
+                verdict, reason = _validity_snapshot(api, target, runs, missing, clock, request_deadline(), validity)
                 if runs and first is None:
                     first = _stamp(clock())
             outage = None
             observed_empty = not (seen or first or runs or checks)
             if checks and first is None:
                 first = _stamp(clock())
-            if validity is None or not runs:
+            if validity is None or (not runs and not missing and not verdict):
                 verdict = check_verdict(
                     checks,
                     clock() - started,
@@ -729,8 +762,10 @@ def _observe(
             if verdict:
                 if verdict == "infra" and validity is None:
                     reason = _infra_reason([*runs, *checks])
+                if verdict == "no_signal" and validity is not None:
+                    reason = "run_not_found"
                 break
-            if not (runs or checks) and first is None:
+            if not (runs or checks) and first is None and (validity is None or not missing):
                 limit = started + first_wait
             if active and detach_after:
                 limit = started + detach_after
@@ -794,9 +829,11 @@ def _publish(task, workspace, workflow, target, run_id, branch, token, mapping, 
         sha = _candidate(scratch, workspace, task, workflow, run_id, mapping, runner_stats, validity is not None)
         with push_lock if push_lock is not None else nullcontext():
             start = clock()
+            push_args = (scratch, target, sha, branch, token)
             if validity is not None:
-                validity["save_push"](sha, start)
-            reason = _push(scratch, target, sha, branch, token)
+                validity["save_push"](sha, start, branch)
+                push_args += (True,)
+            reason = _push(*push_args)
             deepened, deepen_seconds = False, 0
             if reason == "shallow_history" and deepen_on_rejection:
                 begin_fetch = clock()
@@ -805,7 +842,9 @@ def _publish(task, workspace, workflow, target, run_id, branch, token, mapping, 
                 except (WorkspaceError, OSError, ValueError):
                     deepened = False
                 deepen_seconds = clock() - begin_fetch
-                reason = _push(scratch, target, sha, branch, token) if deepened else "deepen_failed"
+                reason = _push(*push_args) if deepened else "deepen_failed"
+            if validity is not None and validity.get("finish_push") is not None:
+                validity["finish_push"](reason)
         return sha, start, reason, deepened, deepen_seconds
     finally:
         if os.name == "nt":
@@ -857,6 +896,8 @@ def run_outer_loop(
     mapping = normalize_runner_map(DEFAULT_RUNNER_MAP if runner_map is None else runner_map)
     runner_stats = Counter()
     previous_runs = ()
+    if validity is not None:
+        validity = dict(validity, workflow_path=_workflow_path(task.workflow_path))
     if validity is not None and validity.get("resume_sha"):
         sha, start = validity["resume_sha"], validity["push_started"]
         previous_runs = tuple(dict(id=run_id, status="queued") for run_id in validity.get("run_ids", ()))
@@ -988,7 +1029,7 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
             key=lambda s: s.get("number", math.inf),
             default={},
         )
-        return dict(
+        record = dict(
             name=safe(job["name"]),
             status=safe(job["status"]),
             conclusion=safe(job.get("conclusion")),
@@ -999,6 +1040,12 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
             started_at=safe(job.get("started_at")),
             completed_at=safe(job.get("completed_at")),
         )
+        if validity is not None:
+            record.update(id=job.get("id"), run_id=job.get("run_id"), failed_steps=[
+                safe(step["name"]) for step in job.get("steps", [])
+                if step.get("conclusion") == "failure" and isinstance(step.get("name"), str)
+            ])
+        return record
 
     if validity is not None:
         if validity.get("jobs") is not None:
