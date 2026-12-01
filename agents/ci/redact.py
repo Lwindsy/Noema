@@ -24,6 +24,16 @@ def redact_pem_blocks(text: str) -> tuple[str, int]:
     return _PEM.subn("[REDACTED:pem]", text)
 
 
+def clean_fields(value, clean):
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, list):
+        return [clean_fields(v, clean) for v in value]
+    if isinstance(value, dict):
+        return {clean(k): clean_fields(v, clean) for k, v in value.items()}
+    return value
+
+
 def redact_text(text: str) -> tuple[str, dict[str, int]]:
     """Return sanitized text and substitution counts by credential kind."""
     counts = Counter()

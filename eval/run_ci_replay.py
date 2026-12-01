@@ -115,6 +115,7 @@ def replay(config_path, root, out, work_root):
     out.mkdir(parents=True, exist_ok=True)
     work_root.mkdir(parents=True, exist_ok=True)
     with directory_lock(out / ".replay.lock"):
+        (out / "tasks").mkdir(exist_ok=True)
         path = out / "run.json"
         identity = dict(config=config, manifest_sha256=parquet_sha256(manifest), task_ids=task_ids)
         record = _read_json(path) if path.exists() else dict(**identity, git_commit=_git_commit(),
@@ -179,6 +180,9 @@ def report(out):
     for gate in ("policy", "inner", "review", "outer"):
         fail, error = (sum(r["gate_counts"][gate][s] for r in rows) for s in ("fail", "error"))
         lines.append(f"| {gate} | {fail} | {error} |")
+    environments = Counter(r.get("local_env", {}).get("status", "unrecorded") for r in rows)
+    lines += ["", "| Local environment | Tasks |", "|---|---:|"]
+    lines.extend(f"| {status} | {count} |" for status, count in sorted(environments.items()))
     lines += ["", "| Per completed task | Median | P90 |", "|---|---:|---:|"]
     for key in ("cost_usd", "model_calls", "rounds", "wall_seconds"):
         stats = _timing_stats([r.get(key, r["usage"].get(key)) for r in rows])

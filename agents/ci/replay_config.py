@@ -59,16 +59,22 @@ def validate_config(data):
         raise ValueError("The test split requires allow_test: true")
     if data["budget"]["cost_usd"] is None and data["workers"] != 1:
         raise ValueError("Unlimited task cost requires one worker")
-    _fields(data["inner"], dict(kind=lambda x: x == "skip", reason=_text))
+    local = data["inner"].get("kind") == "local"
+    if local:
+        _fields(data["inner"], dict(kind=lambda x: x == "local", setup_timeout_seconds=positive,
+                                    command_timeout_seconds=positive))
+        if data["backend"].get("kind") != "docker":
+            raise ValueError("The local inner gate requires a Docker backend")
+    else:
+        _fields(data["inner"], dict(kind=lambda x: x == "skip", reason=_text))
     for key in ("backend", "outer"):
         section = data[key]
         if section.get("kind") == "none":
             _fields(section, dict(kind=lambda x: x == "none"))
         elif key == "backend":
-            if section.get("network") == "bridge":
-                raise ValueError("Container network policy is undecided, so backend.network must be 'none'.")
-            _fields(section, dict(kind=lambda x: x == "docker", image=_text, network=lambda x: x == "none"),
-                    dict(cpus=positive, memory=lambda x: _text(x) and re.fullmatch(r"[1-9]\d*[bkmg]?", x, re.I),
+            image = {} if local else dict(image=_text)
+            _fields(section, dict(kind=lambda x: x == "docker", network=lambda x: x == "setup", **image),
+                    dict(image=_text, cpus=positive, memory=lambda x: _text(x) and re.fullmatch(r"[1-9]\d*[bkmg]?", x, re.I),
                          pids_limit=lambda x: count(x) and x > 0, max_output_bytes=count, pull_timeout=positive))
         else:
             _fields(section, dict(kind=lambda x: x == "github", forks_plan=_text,

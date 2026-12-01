@@ -233,6 +233,7 @@ class RepairTools:
         env,
         *,
         test_runner=None,
+        clean_output=None,
         skill_lookup=None,
         limits=None,
         clock=monotonic,
@@ -242,6 +243,7 @@ class RepairTools:
             raise ValueError("Expected a workspace directory")
         self.state, self.backend, self.env = state, backend, env
         self.test_runner, self.skill_lookup = test_runner, skill_lookup
+        self.clean_output = clean_output
         self.limits = limits if limits is not None else ToolLimits()
         self._clock = clock
         self.finished = None
@@ -253,6 +255,7 @@ class RepairTools:
             d["name"]: d
             for d in _DEFS
             if not (d["name"] == "run_tests" and test_runner is None)
+            and not (d["name"] == "run_command" and backend is None)
             and not (d["name"] == "query_skill" and skill_lookup is None)
         }
 
@@ -292,6 +295,8 @@ class RepairTools:
             ok = True
         except Exception as exc:
             result = f"Error: {self._error_detail(exc, name, input)}"
+            if self.clean_output:
+                result = self.clean_output(result)[:4000]
         self.calls.append(
             dict(
                 name=name if isinstance(name, str) else "<invalid>",
@@ -660,6 +665,8 @@ class RepairTools:
         code, output = self.backend.run(
             self.env, cmd, min(timeout or self.limits.default_timeout, self.limits.max_timeout)
         )
+        if self.clean_output:
+            output = self.clean_output(output)[-4000:]
         return dict(exit_code=code, output=_bounded_output(output, self.limits.max_output_bytes))
 
     def _run_tests(self, selection):

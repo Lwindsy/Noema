@@ -199,3 +199,4 @@ def test_report_uses_all_attempts_and_hides_individual_test_results(experiment, 
     assert "1/2 (50.00%, 9.45–90.55%)" in md and "| outer | 2 | 2 |" in md
     assert "| cost_usd | 0.2 | 0.3 |" in md and "0.400000" in md and "default pricing: unknown" in md
     assert "| model_calls | 1.0 | 1 |" in md and "sample-" not in md
+    assert "| Local environment | Tasks |" in md and "| not_started | 2 |" in md

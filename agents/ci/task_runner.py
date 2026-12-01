@@ -1,7 +1,6 @@
 """Assemble the isolated checkout, repair session and gates for one replay task."""
 
 from collections import Counter
-from dataclasses import replace
 from functools import partial
 import json
 import os
@@ -19,14 +18,14 @@ from .eval_forks import _validated
 from .fix_flow import initial_result, run_fix
 from .fix_state import Budget, FixState, _write
 from .github_api import DEFAULT_ORG, credential_forms
+from .local_env import LocalEnvironment
 from .outer_gate import make_outer_gate
 from .pilot import _artifact
 from .policy import check_policy
-from .redact import redact_text
+from .redact import clean_fields, redact_text
 from .repair_session import RepairSession
 from .repair_tools import RepairTools
 from .replay_config import credential_names, validate_config
-from .repro import DockerBackend
 from .review import review
 from .triage import route, triage
 from .workspace import _remove_readonly, checkout_workspace
@@ -49,32 +48,25 @@ def credential_cleaner(config):
 
 
 def describe_error(exc, clean):
-    frame, = extract_tb(exc.__traceback__, limit=-1)
-    return clean(f"{type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}: {exc}")[:300]
+    frames = extract_tb(exc.__traceback__, limit=-1)
+    location = f" at {Path(frames[0].filename).name}:{frames[0].lineno}" if frames else ""
+    return clean(f"{type(exc).__name__}{location}: {exc}")[:300]
 
 
-class NoExecution:
-    def run(self, env, cmd, timeout):
-        return 1, "No execution environment is available."
-
-
-def _clean_fields(value, clean):
-    if isinstance(value, str):
-        return clean(value)
-    if isinstance(value, list):
-        return [_clean_fields(v, clean) for v in value]
-    if isinstance(value, dict):
-        return {clean(k): _clean_fields(v, clean) for k, v in value.items()}
-    return value
-
-
-def _outer(task, config, root, out, clean):
-    options = config["outer"].copy()
-    if options.pop("kind") == "none":
-        return lambda *_: dict(status="infra", reason="No outer CI configured.", wait_seconds=0)
-    plan = json.loads(Path(options.pop("forks_plan")).read_bytes())
-    target, = [f["target"] for f in _validated(plan, DEFAULT_ORG)
+def _fork_target(task, plan_path):
+    plan = json.loads(Path(plan_path).read_bytes())
+    targets = [f["target"] for f in _validated(plan, DEFAULT_ORG)
                if any(t["task_id"] == task.id and t["repo"] == task.repo for t in f["tasks"])]
+    if not targets:
+        return None
+    target, = targets
+    return target
+
+
+def _outer(task, config, root, out, clean, target):
+    if target is None:
+        return lambda *_: dict(status="infra", reason="No outer CI configured.", wait_seconds=0)
+    options = {k: v for k, v in config["outer"].items() if k not in ("kind", "forks_plan")}
     workflow = _artifact(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
     gate = make_outer_gate(task, target, workflow, arm=config["arm"], **options)
     elapsed = 0.0
@@ -87,7 +79,7 @@ def _outer(task, config, root, out, clean):
             response = gate(work, base, state, attempt)
             run = response.pop("run")
             with (out / "outer_runs.jsonl").open("a", encoding="utf-8") as records:
-                records.write(json.dumps(dict(round=attempt, run=_clean_fields(run, clean))) + "\n")
+                records.write(json.dumps(dict(round=attempt, run=clean_fields(run, clean))) + "\n")
             return response
         except Exception:
             return dict(status="infra", reason="Outer CI observation failed.", wait_seconds=monotonic() - start)
@@ -99,6 +91,12 @@ def _outer(task, config, root, out, clean):
 
 
 def finish_result(result, out, start, cleanup):
+    local_path = out / "local_env.json"
+    if not local_path.is_file():
+        save(local_path, dict(status="not_started", image=None, blockers=[], notes=[], setup=[],
+                              reproduction=[], used_proxy=False))
+    local = json.loads(local_path.read_bytes())
+    result["local_env"] = {key: local[key] for key in ("status", "blockers")}
     calls, unknown, gates = 0, set(), Counter()
     trace = out / "trace.jsonl"
     if trace.exists():
@@ -145,16 +143,23 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
     result = initial_result(task.id, config["arm"], config["repair"]["model"])
     clean = credential_cleaner(config)
     start, cleanup = monotonic(), []
-    work = env = None
-    backend = NoExecution()
+    work = None
+    local = LocalEnvironment(config, clean)
+    save(out / "local_env.json", local.record)
     try:
+        target = None
+        if config["outer"]["kind"] == "github":
+            target = _fork_target(task, config["outer"]["forks_plan"])
+            if target is None:
+                result["reason"] = "No evaluation fork configured for this task."
+                return finish_result(result, out, start, cleanup)
         Path(workspace_root).mkdir(parents=True, exist_ok=True)
         work = Path(mkdtemp(dir=workspace_root)).resolve()
         checkout_workspace(task, work, url=url, branch=f"noema/fix-{uuid4().hex}")
         if task.log_snapshot != f"logs/{task.id}.txt" or task.split != config["split"]:
             raise ValueError("Invalid snapshot or split")
         segments = read_log_snapshot(_artifact(root, "logs", task.id, ".txt"))
-        dossier = _clean_fields(build_dossier(task, segments, work), clean)
+        dossier = clean_fields(build_dossier(task, segments, work), clean)
         diagnosis = triage(dossier, read_tests=read_tests if config.get("triage") else None)
         result["triage"] = diagnosis
         if config["triage_gate"] == "enforce" and route(diagnosis["category"], online=False) != "repair":
@@ -163,29 +168,30 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
         else:
             state = (FixState.load(out) if (out / "state.json").exists()
                      else FixState.create(out, task.id, dossier, diagnosis))
-            if config["backend"]["kind"] == "docker":
-                backend = DockerBackend(work, **{k: v for k, v in config["backend"].items() if k != "kind"})
-                env = backend.prepare(replace(task, id=container_tag or task.id))
+            adapter = get_adapter(task.language, repo=work)
+            local.prepare(task, work, root, adapter, container_tag, dossier=dossier)
+            save(out / "local_env.json", local.record)
             trace = out / "trace.jsonl"
             budget = Budget(config["budget"])
-            adapter = get_adapter(task.language, repo=work)
+            tools = RepairTools(work, state, local.backend, local.env, test_runner=local.tests if local.env else None,
+                                clean_output=clean)
             session = RepairSession(state=state, workspace=work, base=task.failed_sha, budget=budget,
-                                    tools=RepairTools(work, state, backend, env), trace_path=trace, **config["repair"])
+                                    tools=tools, local_environment=local.prompt(), trace_path=trace, **config["repair"])
             gates = dict(policy=partial(check_policy, adapter=adapter),
-                         inner=lambda *_: dict(status="skipped", reason=config["inner"]["reason"]),
+                         inner=local.gate,
                          review=partial(review, trace_path=trace, **config["review"]),
-                         outer=_outer(task, config, root, out, clean))
+                         outer=_outer(task, config, root, out, clean, target))
             result = run_fix(task=task.id, arm=config["arm"], model=config["repair"]["model"], state=state,
                              session=session, workspace=work, base=task.failed_sha, adapter=adapter, gates=gates,
                              budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False)
     except Exception as exc:
         result["reason"] = describe_error(exc, clean)
     finally:
-        if env is not None:
-            try:
-                backend.cleanup(env)
-            except Exception:
-                cleanup.append("Container cleanup failed.")
+        try:
+            local.close()
+        except Exception:
+            cleanup.append("Container cleanup failed.")
+        save(out / "local_env.json", local.record)
         if work is not None:
             try:
                 shutil.rmtree(work, onerror=_remove_readonly)
