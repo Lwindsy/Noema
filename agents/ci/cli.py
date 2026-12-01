@@ -12,25 +12,27 @@ from .task import read_tasks
 from . import eval_forks, pilot
 from .adapters import get_adapter
 from .policy import check_policy
+from .triage import route, triage
 
 
-def _show_dossier(args):
+def _load_dossier(args, *, dev_only=False):
     root = args.import_dir.resolve()
-    for split in ("dev", "test"):
+    for split in (("dev",) if dev_only else ("dev", "test")):
         manifest = root / "tasks" / f"{split}.jsonl"
         if not manifest.exists():
             continue
         for task in read_tasks(manifest):
             if task.id == args.task:
-                path = (root / task.log_snapshot).resolve()
+                if dev_only and (task.split != "dev" or task.log_snapshot != f"logs/{task.id}.txt"):
+                    raise ValueError("Expected a development task and its own log snapshot")
+                path = (pilot._artifact(root, "logs", task.id, ".txt") if dev_only
+                        else (root / task.log_snapshot).resolve())
                 if path.parent != root / "logs":
                     raise ValueError("Expected a snapshot in the import's logs directory")
-                data = build_dossier(task, read_log_snapshot(path), args.workspace, max_tokens=args.max_tokens)
-                if args.json:
-                    print(json.dumps(data, ensure_ascii=False, indent=2))
-                else:
-                    sys.stdout.write(render_dossier(data, args.max_tokens))
-                return 0
+                return build_dossier(task, read_log_snapshot(path), args.workspace,
+                                     max_tokens=getattr(args, "max_tokens", DEFAULT_MAX_TOKENS))
+    if dev_only:
+        raise ValueError(f"Task outside the development manifest: {args.task}")
     raise ValueError(f"Task not found: {args.task}")
 
 
@@ -54,6 +56,10 @@ def main(argv: list[str]) -> int:
     dossier.add_argument("--workspace", type=Path)
     dossier.add_argument("--json", action="store_true")
     dossier.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    classify = commands.add_parser("triage", help="Triage a development CI failure using offline rules")
+    classify.add_argument("--task", required=True)
+    classify.add_argument("--import-dir", type=Path, required=True)
+    classify.add_argument("--workspace", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "policy":
@@ -68,7 +74,16 @@ def main(argv: list[str]) -> int:
         if args.command == "pilot":
             return pilot.run_cli(args)
         if args.command == "dossier":
-            return _show_dossier(args)
+            data = _load_dossier(args)
+            if args.json:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                sys.stdout.write(render_dossier(data, args.max_tokens))
+            return 0
+        if args.command == "triage":
+            result = triage(_load_dossier(args, dev_only=True))
+            print(json.dumps(dict(result, route=route(result["category"], online=False)), ensure_ascii=False, indent=2))
+            return 0
         path = args.parquet or cached_parquet(args.cache)
         stats = import_rows(parquet_rows(path), args.out, parquet_sha256(path))
     except (OSError, ValueError, RuntimeError) as exc:
