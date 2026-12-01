@@ -156,12 +156,29 @@ def test_enforced_triage_avoids_session(trial, monkeypatch):
     session.assert_not_called()
 
 
-@pytest.mark.parametrize("mapped", [False, True])
-def test_failed_proxy_install_reaches_repair_and_review(trial, tmp_path, env, monkeypatch, mapped):
+def test_missing_fork_stops_before_container_and_session(trial, tmp_path, monkeypatch):
+    task, cfg, out, _, run, _ = trial
+    plan = tmp_path / "forks.json"
+    runner.save(plan, dict(org=DEFAULT_ORG, forks=[dict(source=task.repo, target=DEFAULT_ORG + "/fixture",
+                     tasks=[dict(task_id="other-task", repo=task.repo)])]))
+    cfg.update(backend=dict(kind="docker", network="setup", image="fixture"),
+               outer=dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN"))
+    docker, session = Mock(side_effect=AssertionError), Mock(side_effect=AssertionError)
+    monkeypatch.setattr(local_env, "DockerBackend", docker)
+    monkeypatch.setattr(runner, "RepairSession", session)
+    result = run()
+    assert result["verdict"] == "error" and result["reason"] == "No evaluation fork configured for this task."
+    assert result["model_calls"] == 0 and result["usage"]["cost_usd"] == 0
+    assert result == json.loads((out / "result.json").read_bytes())
+    docker.assert_not_called()
+    session.assert_not_called()
+
+
+def test_failed_proxy_install_reaches_repair_and_review(trial, tmp_path, env, monkeypatch):
     task, cfg, out, _, run, _ = trial
     plan = tmp_path / "forks.json"
     fork = dict(source=task.repo, target=DEFAULT_ORG + "/fixture", tasks=[dict(task_id=task.id, repo=task.repo)])
-    runner.save(plan, dict(org=DEFAULT_ORG, forks=[fork] if mapped else []))
+    runner.save(plan, dict(org=DEFAULT_ORG, forks=[fork]))
     outer = Mock(return_value=dict(status="pass", wait_seconds=0, run={}))
     monkeypatch.setattr(runner, "make_outer_gate", lambda *a, **kw: outer)
     cfg.update(backend=dict(kind="docker", network="setup"),
@@ -189,11 +206,10 @@ def test_failed_proxy_install_reaches_repair_and_review(trial, tmp_path, env, mo
     assert [c[0] for c in backend.method_calls] == ["prepare", "run", "offline", "run", "cleanup"]
     requests = json.dumps(mock.requests)
     assert "not fully installed" in requests and "offline command completed" in requests
-    assert result["gates"] == dict(policy="pass", inner="skipped", review="pass", outer="pass" if mapped else "error")
+    assert result["gates"] == dict(policy="pass", inner="skipped", review="pass", outer="pass")
     assert result["gate_reasons"]["inner"] == "Workflow setup failed."
-    assert result["verdict"] == ("fixed" if mapped else "error") and outer.call_count == int(mapped)
-    if not mapped:
-        assert "No evaluation fork" in result["reason"]
+    assert result["verdict"] == "fixed"
+    outer.assert_called_once()
 
 
 def test_describe_error_without_traceback(monkeypatch):

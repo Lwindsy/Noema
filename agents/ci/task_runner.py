@@ -53,16 +53,20 @@ def describe_error(exc, clean):
     return clean(f"{type(exc).__name__}{location}: {exc}")[:300]
 
 
-def _outer(task, config, root, out, clean):
-    options = config["outer"].copy()
-    if options.pop("kind") == "none":
-        return lambda *_: dict(status="infra", reason="No outer CI configured.", wait_seconds=0)
-    plan = json.loads(Path(options.pop("forks_plan")).read_bytes())
+def _fork_target(task, plan_path):
+    plan = json.loads(Path(plan_path).read_bytes())
     targets = [f["target"] for f in _validated(plan, DEFAULT_ORG)
                if any(t["task_id"] == task.id and t["repo"] == task.repo for t in f["tasks"])]
     if not targets:
-        return lambda *_: dict(status="infra", reason="No evaluation fork configured for this task.", wait_seconds=0)
+        return None
     target, = targets
+    return target
+
+
+def _outer(task, config, root, out, clean, target):
+    if target is None:
+        return lambda *_: dict(status="infra", reason="No outer CI configured.", wait_seconds=0)
+    options = {k: v for k, v in config["outer"].items() if k not in ("kind", "forks_plan")}
     workflow = _artifact(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
     gate = make_outer_gate(task, target, workflow, arm=config["arm"], **options)
     elapsed = 0.0
@@ -143,6 +147,12 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
     local = LocalEnvironment(config, clean)
     save(out / "local_env.json", local.record)
     try:
+        target = None
+        if config["outer"]["kind"] == "github":
+            target = _fork_target(task, config["outer"]["forks_plan"])
+            if target is None:
+                result["reason"] = "No evaluation fork configured for this task."
+                return finish_result(result, out, start, cleanup)
         Path(workspace_root).mkdir(parents=True, exist_ok=True)
         work = Path(mkdtemp(dir=workspace_root)).resolve()
         checkout_workspace(task, work, url=url, branch=f"noema/fix-{uuid4().hex}")
@@ -170,7 +180,7 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
             gates = dict(policy=partial(check_policy, adapter=adapter),
                          inner=local.gate,
                          review=partial(review, trace_path=trace, **config["review"]),
-                         outer=_outer(task, config, root, out, clean))
+                         outer=_outer(task, config, root, out, clean, target))
             result = run_fix(task=task.id, arm=config["arm"], model=config["repair"]["model"], state=state,
                              session=session, workspace=work, base=task.failed_sha, adapter=adapter, gates=gates,
                              budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False)
