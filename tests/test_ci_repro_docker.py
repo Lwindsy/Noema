@@ -441,14 +441,7 @@ def test_live_posix_ownership_and_offline_install(live):
     created.write_bytes(b"changed")
     created.unlink()
     created.parent.rmdir()
-    files = {"ci_probe.py": "value = 42\n",
-             "ci_probe-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: ci-probe\nVersion: 1.0\n",
-             "ci_probe-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
-    record = "ci_probe-1.0.dist-info/RECORD"
-    files[record] = "".join(f"{name},,\n" for name in [*files, record])
-    with zipfile.ZipFile(env.checkout / "ci_probe-1.0-py3-none-any.whl", "w") as wheel:
-        for name, body in files.items():
-            wheel.writestr(name, body)
+    make_probe_wheel(env.checkout)
     command = ('set -e; test "$USER" = noema; test "$LOGNAME" = noema; test -w "$HOME"; test -w "$PIP_CACHE_DIR"; '
                'mkdir created; echo one > created/item; '
                'python -m pip install --disable-pip-version-check --no-index --no-deps --target=installed ./*.whl; '
@@ -460,3 +453,14 @@ def test_live_posix_ownership_and_offline_install(live):
     item.write_bytes(b"changed")
     item.unlink()
     item.parent.rmdir()
+
+
+def make_probe_wheel(checkout):
+    files = {"ci_probe.py": "value = 42\n",
+             "ci_probe-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: ci-probe\nVersion: 1.0\n",
+             "ci_probe-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
+    record = "ci_probe-1.0.dist-info/RECORD"
+    files[record] = "".join(f"{name},,\n" for name in [*files, record])
+    with zipfile.ZipFile(checkout / "ci_probe-1.0-py3-none-any.whl", "w") as wheel:
+        for name, body in files.items():
+            wheel.writestr(name, body)

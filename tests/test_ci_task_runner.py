@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from agents.ci import task_runner as runner
+from agents.ci import local_env
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_state import BUDGET_KEYS
 from agents.ci.github_api import DEFAULT_ORG
@@ -32,7 +33,7 @@ def configuration():
 def test_required_fields(section, fields):
     for key in fields:
         cfg = configuration()
-        cfg.update(backend=dict(kind="docker", image="example", network="none"),
+        cfg.update(backend=dict(kind="docker", image="example", network="setup"),
                    outer=dict(kind="github", token_env="TEST_TOKEN", forks_plan="plan.json"))
         validate_config(cfg)
         del (cfg if section is None else cfg[section])[key]
@@ -53,11 +54,12 @@ def test_invalid_config(updates):
         validate_config(configuration() | updates)
 
 
-def test_bridge_rejected_and_explicit_test_split_allowed():
-    cfg = configuration() | dict(backend=dict(kind="docker", image="python", network="bridge"))
-    with pytest.raises(ValueError, match=r"network policy is undecided.*network must be 'none'"):
+@pytest.mark.parametrize("network", ["bridge", "none", "host"])
+def test_invalid_network_rejected_and_explicit_test_split_allowed(network):
+    cfg = configuration() | dict(backend=dict(kind="docker", image="python", network=network))
+    with pytest.raises(ValueError, match="network"):
         validate_config(cfg)
-    cfg["backend"]["network"] = "none"
+    cfg["backend"]["network"] = "setup"
     validate_config(cfg | dict(split="test", allow_test=True, triage=None))
 
 
@@ -109,7 +111,7 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
 
     monkeypatch.setattr(runner, "make_outer_gate", lambda *a, **kw: observe)
     script = [
-        call("read_file", file_path="a.txt"), call("run_command", cmd="pwd"),
+        call("read_file", file_path="a.txt"),
         call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
              expected_scope=["a.txt"]),
         call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish(), blind(), compare(),
@@ -126,7 +128,9 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
         assert result["cleanup_errors"] == [] and list(work.iterdir()) == []
         assert run() == json.loads((out / "result.json").read_bytes()) == result
         requests = json.dumps(mock.requests)
-        assert "No execution environment" in requests
+        assert "There is no local execution environment" in requests
+        assert all("run_command" not in {tool["name"] for tool in req["tools"]} for req in mock.requests)
+        assert result["local_env"] == {"status": "none", "blockers": []}
         assert not any(v in requests for v in forbidden)
         for path in out.rglob("*"):
             if path.is_file():
@@ -152,15 +156,31 @@ def test_enforced_triage_avoids_session(trial, monkeypatch):
 
 
 def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(trial, monkeypatch):
-    _, cfg, _, work, run, key = trial
-    cfg["backend"] = dict(kind="docker", image="fixture", network="none")
+    _, cfg, out, work, run, key = trial
+    cfg["backend"] = dict(kind="docker", image="fixture", network="setup")
     docker = Mock()
     docker.return_value.cleanup.side_effect = RuntimeError(key)
-    monkeypatch.setattr(runner, "DockerBackend", docker)
-    monkeypatch.setattr(runner, "run_fix", lambda **kw: runner.initial_result(kw["task"], kw["arm"], kw["model"],
-                        kw["state"].triage) | dict(verdict="gave_up", reason="fixture"))
+    monkeypatch.setattr(local_env, "DockerBackend", docker)
+    docker.return_value.run.side_effect = [(0, key), (1, "FAILED test_a.py::test_a - AssertionError: " + key)]
+
+    def repair(session, **kw):
+        docker.return_value.offline.assert_called_once()
+        docker.return_value.run.assert_not_called()
+        assert "not fully installed" in session.local_environment
+        assert kw["gates"]["inner"](None, None, None) == dict(status="skipped", reason=cfg["inner"]["reason"])
+        tools = session.tools
+        assert json.loads(tools.execute("run_command", {"cmd": "pwd"}))["output"] == "[REDACTED]"
+        tests = json.loads(tools.execute("run_tests", {"selection": ["test_a.py"]}))
+        assert tests["failed"] == ["test_a.py::test_a"] and key not in json.dumps(tests)
+        assert docker.return_value.run.call_args.kwargs == {"network": False}
+        return runner.initial_result(kw["task"], kw["arm"], kw["model"], kw["state"].triage) | dict(verdict="gave_up")
+
+    monkeypatch.setattr(runner, "run_fix", repair)
     result = run()
-    assert docker.call_args.kwargs == {"network": "none", "image": "fixture"}
+    assert docker.call_args.kwargs == {"network": "setup", "image": "fixture"}
+    docker.return_value.offline.assert_called_once_with(docker.return_value.prepare.return_value)
+    assert result["local_env"]["status"] == "skipped"
+    assert json.loads((out / "local_env.json").read_bytes())["reason"] == cfg["inner"]["reason"]
     docker.return_value.cleanup.assert_called_once_with(docker.return_value.prepare.return_value)
     assert result["verdict"] == "gave_up" and result["cleanup_errors"] == ["Container cleanup failed."]
     assert not list(work.iterdir())

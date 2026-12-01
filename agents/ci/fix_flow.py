@@ -267,10 +267,12 @@ class _Flow:
             gate = "inner"
             inner = self._timed(lambda: self._gate(gate, self.workspace, self.base, self.state))
             status = inner["status"]
-            if status not in ("pass", "fail", "skipped"):
+            if status not in ("pass", "fail", "skipped", "error"):
                 raise ValueError("Invalid inner verdict")
             reason = inner.get("reason") or ""
             self._event("flow_gate", gate=gate, status=status, reason=reason)
+            if status == "error":
+                return ("error", reason or "The inner gate could not complete."), None
             if status == "fail":
                 return self._failure(gate, reason, inner.get("excerpt") or "", inner.get("signature"))
             tests = dict(status="skipped", reason=reason) if status == "skipped" else inner["test_results"]

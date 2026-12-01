@@ -525,17 +525,28 @@ class PythonAdapter(LanguageAdapter):
     env_spec = staticmethod(env_spec)
     related_tests = staticmethod(related_tests)
 
-    def run_tests(self, selection):
+    @staticmethod
+    def is_dependency_file(path):
+        name = Path(path).name.lower()
+        return (name.startswith(("requirements", "constraints")) and name.endswith((".txt", ".in"))
+                or name.startswith("pipfile") or name in {"pyproject.toml", "setup.py", "setup.cfg",
+                    "poetry.lock", "uv.lock", "pdm.lock", "environment.yml", "environment.yaml"})
+
+    def run_tests(self, selection, *, report_passes=False):
         if not selection:
             return None
-        return shlex.join(["python", "-m", "pytest", "-q", "--tb=short", "--color=no", "-rfE", "--", *selection])
+        report = "-rfEp" if report_passes else "-rfE"
+        return shlex.join(["python", "-m", "pytest", "-q", "--tb=short", "--color=no", report, "--", *selection])
 
-    def parse_test_results(self, exit_code, output):
+    def parse_test_results(self, exit_code, output, *, report_passes=False):
         lines = output.rstrip().splitlines()
         failed = []
         errors = self.extract_errors(output, failed_nodeids=failed)
-        return dict(passed=exit_code in (0, 5), failed=failed, errors=errors,
-                    summary=lines[-1] if lines else f"pytest exited with code {exit_code}")
+        result = dict(passed=exit_code in (0, 5), failed=failed, errors=errors,
+                      summary=lines[-1] if lines else f"pytest exited with code {exit_code}")
+        if report_passes:
+            result["passed_ids"] = [s.removeprefix("PASSED ") for s in lines if s.startswith("PASSED ")]
+        return result
 
     is_test_file = staticmethod(python_policy.is_test_file)
     is_collected_test_file = staticmethod(python_policy.is_collected_test_file)
