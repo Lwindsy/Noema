@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agents.ci import cli, outer_loop, pilot, validity
+from agents.ci import cli, eval_forks, outer_loop, pilot, validity
 from agents.ci.github_api import APIError, GitHubAPI
 from agents.ci.task import Task, write_tasks
 from agents.ci.workspace import WorkspaceError
@@ -93,6 +93,41 @@ def test_baseline_distinguishes_job_definitions_by_matrix_values(task):
                                    workflow=raw) == {"Test A": "reproduced"}
 
 
+def test_baseline_does_not_expand_enumerable_jit_target_to_any_job(task, tmp_path):
+    raw = """jobs:
+  interpreter:
+    name: Interpreter (Debug)
+  jit:
+    name: ${{ matrix.target }} (${{ matrix.debug && 'Debug' || 'Release' }})
+    strategy:
+      matrix:
+        target: [x86_64-apple-darwin/clang, aarch64-unknown-linux-gnu/gcc]
+        debug: [true, false]
+"""
+    original = replace(task, failed_jobs=[{"job_name": "Interpreter (Debug)", "steps": ["Tests"]}])
+    baseline = dict(verdict="failed", jobs=[_job("Interpreter (Debug)", "failure", "Tests")])
+    states = validity._baseline_jobs(original, baseline["jobs"], complete=True, workflow=raw)
+    assert states == {"Interpreter (Debug)": "reproduced"}
+    assert validity.classify(baseline, {"verdict": "passed"}, "reproduced" in states.values()) == "usable"
+    workflow_root = tmp_path / "workflows"
+    workflow_root.mkdir()
+    (workflow_root / f"{task.id}.yml").write_text(raw, encoding="utf-8")
+    old = dict(judgment_version=2, baseline=baseline,
+               baseline_jobs=[dict(name="Interpreter (Debug)", outcome="ambiguous")])
+    assert validity._needs_rejudge(tmp_path, original, old, {}, {})
+    old["baseline_jobs"][0]["outcome"] = "reproduced"
+    assert not validity._needs_rejudge(tmp_path, original, old, {}, {})
+
+
+@pytest.mark.parametrize("name", ["Test", "Test suite"])
+def test_baseline_catches_name_collision_with_folded_yaml_scalar(task, name):
+    folded = "\n      ".join(name.split(" "))
+    raw = f"jobs:\n  a:\n    name: {name}\n  b:\n    name: >-\n      {folded}\n    runs-on: ubuntu-latest\n"
+    original = replace(task, failed_jobs=[{"job_name": name, "steps": ["Tests"]}])
+    assert validity._baseline_jobs(original, [_job(name, "failure", "Tests")], complete=True,
+                                   workflow=raw) == {name: "ambiguous"}
+
+
 @pytest.mark.parametrize(("baseline", "fix", "reproduced", "expected"), [
     ("failed", "passed", True, "usable"),
     ("failed", "passed", False, "baseline_other_failure"),
@@ -135,7 +170,8 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
         if "/jobs" in path:
             return {"jobs": [dict(
                 name="Test (ubuntu-24.04)", status="completed", conclusion=job_conclusion,
-                steps=[dict(name="Tests", number=2, conclusion="failure"),
+                steps=[dict(name="Setup", number=1, conclusion="failure"),
+                       dict(name="Tests", number=2, conclusion="failure"),
                        dict(name="Teardown", number=3, conclusion="timed_out")], labels=["ubuntu-24.04"],
             )]}
         run = _run(100, "completed" if now[0] else "in_progress", conclusion if now[0] else None)
@@ -151,8 +187,10 @@ def test_observe_validity_waits_for_terminal_workflow(task, tmp_path, monkeypatc
         clock=lambda: now[0], sleep=sleep,
     )
     assert result["verdict"] == expected
-    assert result["jobs"][0]["failed_step"] == "Tests"
-    assert result["jobs"][0]["failed_steps"] == ["Tests"]
+    assert result["jobs"][0]["failed_step"] == "Setup"
+    assert result["jobs"][0]["failed_steps"] == ["Setup", "Tests"]
+    if job_conclusion == "failure":
+        assert validity._baseline_jobs(task, result["jobs"], complete=True)["Test (ubuntu-latest)"] == "reproduced"
     saved.assert_called_once_with([100])
     assert sum("head_sha=" in path for _, path in calls) >= 3
     assert all(method == "GET" for method, _ in calls)
@@ -314,6 +352,31 @@ def test_fork_and_checkout_transport_errors_are_retryable(task, tmp_path, monkey
     )
     assert arm["verdict"] == "passed" and checkout.call_count == 2 and run.call_count == 1
     assert arm["retried_runs"][0]["reason"] == "checkout_transport"
+
+
+def test_renamed_fork_keeps_allocated_target_through_planning_and_retry(task):
+    first = replace(task, id="first", repo="owner-a/project")
+    desired = replace(task, id="desired", repo="owner-b/project")
+    api = Mock()
+    api.request.side_effect = [
+        {"fork": False, "full_name": first.repo}, {"fork": False, "full_name": desired.repo},
+        {"fork": True, "source": {"full_name": first.repo}}, APIError(503, "/repos/eval/owner-b-project"),
+    ]
+    plan = eval_forks.plan_forks([first, desired], api, "eval")
+    item, = plan["unavailable"]
+    assert (item["task_id"], item["source"], item["target"]) == ("desired", desired.repo, "eval/owner-b-project")
+    api.reset_mock()
+    api.request.side_effect = [
+        {"fork": False, "full_name": desired.repo}, {"fork": True, "source": {"full_name": desired.repo}},
+    ]
+    assert validity._retry_fork_lookup(desired, {}, api, "eval", 1, 1, allocation=item) == ("eval/owner-b-project", None)
+    assert [call.args[1] for call in api.request.call_args_list] == ["/repos/owner-b/project", "/repos/eval/owner-b-project"]
+
+    api.request.side_effect = [
+        {"fork": False, "full_name": desired.repo}, {"fork": True, "source": {"full_name": first.repo}},
+        {"fork": True, "source": {"full_name": desired.repo}},
+    ]
+    assert validity._retry_fork_lookup(desired, {}, api, "eval", 1, 1) == ("eval/owner-b-project", None)
 
 
 def test_legacy_checkpoint_confirms_branch_by_task_prefix_and_sha(task):

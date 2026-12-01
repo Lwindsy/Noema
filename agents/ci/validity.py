@@ -28,7 +28,7 @@ CATEGORIES = (
 )
 RETRYABLE = {"api_error", "infra", "timeout", "no_signal", "error"}
 LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
-JUDGMENT_VERSION = 2
+JUDGMENT_VERSION = 3
 
 
 class _SharedQuota:
@@ -90,17 +90,24 @@ class _QueueAdmission:
 
 def _ambiguous_job_names(names, workflow):
     definitions = {}
-    for path, _, value in _runner_fields(workflow):
+    for path, offset, value in _runner_fields(workflow, block_job_names=True):
         if len(path) >= 3 and path[0] == "jobs":
-            definitions.setdefault(path[1], []).append((path[2:], value))
+            quoted = offset > 0 and workflow[offset - 1] in "'\""
+            opaque = "${{" in value or (not quoted and value.startswith(("*", "&", "!", ">", "|")))
+            definitions.setdefault(path[1], []).append((path[2:], value, opaque))
     patterns = []
     for key, fields in definitions.items():
-        display = next((value for path, value in fields if path == ("name",)), None)
+        display = next((value for path, value, _ in fields if path == ("name",)), None)
         matrix = {}
-        for path, value in fields:
+        opaque_dimensions = set()
+        for path, value, opaque in fields:
             if len(path) > 2 and path[:2] == ("strategy", "matrix") and path[2] != "exclude":
                 dimension = path[3:] if path[2] == "include" else path[2:]
                 matrix.setdefault(dimension, set()).add(value)
+                if opaque:
+                    opaque_dimensions.add(dimension)
+            elif path == ("strategy", "matrix"):
+                opaque_dimensions.add(())
         collapsed = {new.casefold() for old, new in DEFAULT_RUNNER_MAP.items() if any(
             {old, new.casefold()} <= {v.casefold() for v in values} for values in matrix.values()
         )}
@@ -112,11 +119,15 @@ def _ambiguous_job_names(names, workflow):
             pattern = re.escape(parts[0])
             for expression, literal in zip(parts[1::2], parts[2::2], strict=True):
                 ref = re.fullmatch(r"\$\{\{\s*matrix\.([\w.-]+)\s*\}\}", expression)
-                values = matrix.get(tuple(ref[1].split(".")), ()) if ref else ()
+                dimension = tuple(ref[1].split(".")) if ref else None
+                proven = dimension is not None and not any(
+                    dimension[:len(opaque)] == opaque for opaque in opaque_dimensions
+                )
+                values = matrix.get(dimension, ()) if proven else ()
                 choices = {pilot._mapped_job_name(value, DEFAULT_RUNNER_MAP) for value in values}
                 # Unknown expressions describe a possible name and cannot rule out a collision.
                 pattern += ("(?:" + "|".join(map(re.escape, sorted(choices))) + ")"
-                            if choices and all(re.fullmatch(r"[\w .-]+", value) for value in choices) else ".*")
+                            if choices else ".*")
                 pattern += re.escape(literal)
         implicit_collision = display is not None and "${{" not in display and any(len(v) > 1 for v in matrix.values())
         patterns.append((re.compile(pattern), collapsed, implicit_collision))
@@ -395,12 +406,28 @@ def _targets(plan, org):
     return targets
 
 
-def _retry_fork_lookup(task, sources, api, org, retries, delay):
+def _retry_fork_lookup(task, sources, api, org, retries, delay, *, allocation=None):
+    allocated_target = None
+    if allocation and allocation.get("target"):
+        allocated_target = repository(allocation["target"])
+        if allocated_target.split("/")[0].casefold() != org.casefold():
+            raise ValueError("Allocated fork target outside the evaluation organisation")
     for attempt in range(retries + 1):
         try:
             source = _network(api.request("GET", f"/repos/{repository(task.repo)}"))
-            target = sources.get(source.casefold(), f"{org}/{source.split('/')[1]}")
-            return (target, None) if _state(api, target, source) == "ready" else (None, "fork_mapping")
+            owner, name = source.split("/")
+            if allocated_target:
+                if source.casefold() != repository(allocation["source"]).casefold():
+                    return None, "fork_mapping"
+                candidates = [allocated_target]
+            elif source.casefold() in sources:
+                candidates = [sources[source.casefold()]]
+            else:
+                candidates = [f"{org}/{name}", f"{org}/{owner}-{name}"]
+            for target in candidates:
+                if _state(api, target, source) == "ready":
+                    return target, None
+            return None, "fork_mapping"
         except APIError as exc:
             if exc.status in {404, 410}:
                 return None, "fork_mapping"
@@ -409,6 +436,40 @@ def _retry_fork_lookup(task, sources, api, org, retries, delay):
         if attempt < retries:
             time.sleep(delay)
     return None, "fork_lookup"
+
+
+def _workflow_snapshot(root, task):
+    return pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+
+
+def _transient_fork_lookup(item):
+    reason = item.get("reason", "")
+    return reason.startswith("GitHub request failed (") and not reason.startswith(
+        ("GitHub request failed (404)", "GitHub request failed (410)")
+    )
+
+
+def _needs_rejudge(root, task, row, targets, unavailable):
+    version = row.get("judgment_version", 1)
+    if version >= JUDGMENT_VERSION:
+        return False
+    if version < 2:
+        return True
+    baseline = row.get("baseline")
+    if baseline is None:
+        if row.get("reason") not in {"fork_lookup", "fork_mapping"}:
+            return False
+        allocation = unavailable.get(task.id, {})
+        return (targets.get(task.id, (None, None, None))[2] == "ready"
+                or bool(allocation.get("target")) or _transient_fork_lookup(allocation))
+    try:
+        workflow = _workflow_snapshot(root, task)
+    except (OSError, ValueError):
+        return False
+    previous = {job["name"]: job["outcome"] for job in row.get("baseline_jobs", [])}
+    current = _baseline_jobs(task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"},
+                             workflow=workflow)
+    return previous != current
 
 
 def _tasks(root, split, task_file=None):
@@ -457,7 +518,7 @@ def run(args) -> None:
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     targets = _targets(plan, args.org)
     sources = {f["source"].casefold(): f["target"] for f in plan["forks"] if f.get("source") and f["state"] == "ready"}
-    unavailable = {item["task_id"]: item["reason"] for item in plan.get("unavailable", [])}
+    unavailable = {item["task_id"]: item for item in plan.get("unavailable", [])}
     locks = {target.casefold(): Lock() for _, target, _ in targets.values()}
     queue = _QueueAdmission(args.max_queued)
     work = pilot._work_root(root, args.workspace_root)
@@ -483,8 +544,8 @@ def run(args) -> None:
         checkpoints = results / ".checkpoints"
         checkpoints.mkdir(exist_ok=True)
         rejudge = {
-            task_id for task_id, row in prior.items()
-            if args.rejudge and task_id not in approved and row.get("judgment_version", 1) < JUDGMENT_VERSION
+            task.id for task in tasks if args.rejudge and task.id in prior and task.id not in approved
+            and _needs_rejudge(root, task, prior[task.id], targets, unavailable)
         }
         pending = [t for t in tasks if t.id not in prior or (
             t.id in rejudge or (args.retry_infra and prior[t.id]["category"] == "infra")
@@ -533,19 +594,17 @@ def _evaluate(task, targets, sources, unavailable, locks, queue, work, root, che
               *, rejudge=False):
     mapping = targets.get(task.id)
     if not mapping or mapping[0].casefold() != task.repo.casefold() or mapping[2] != "ready":
-        reason = unavailable.get(task.id, "")
-        transient = reason.startswith("GitHub request failed (") and not reason.startswith(
-            ("GitHub request failed (404)", "GitHub request failed (410)")
-        )
-        target, reason = (_retry_fork_lookup(task, sources, api, args.org, args.retries, polling["interval"])
-                          if transient else (None, "fork_mapping"))
+        allocation = unavailable.get(task.id, {})
+        target, reason = (_retry_fork_lookup(task, sources, api, args.org, args.retries, polling["interval"],
+                                             allocation=allocation)
+                          if _transient_fork_lookup(allocation) else (None, "fork_mapping"))
         if target is None:
             return dict(category="infra" if reason == "fork_lookup" else "not_runnable", reason=reason,
                         baseline=None, fix=None)
     else:
         target = mapping[1]
     try:
-        workflow = pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+        workflow = _workflow_snapshot(root, task)
     except (OSError, ValueError):
         return dict(category="not_runnable", reason="workflow_snapshot", baseline=None, fix=None)
     lock = locks.setdefault(target.casefold(), Lock())
