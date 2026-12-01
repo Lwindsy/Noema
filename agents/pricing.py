@@ -30,8 +30,8 @@ MODEL_PRICES: dict[str, Price] = {
     "claude-haiku-5-5": Price(0.10, 0.50, 0.1),
     # Base rates checked 2026-12-01: https://developers.openai.com/api/docs/pricing
     # Above 272K input tokens, input/cache rates double and output is 1.5x.
-    # This experiment budgets cache writes at the input rate.
-    "gpt-6-luna": Price(0.10, 0.50, 0.1, 1.0),
+    # Cache writes cost 1.25x the uncached input rate: https://developers.openai.com/api/docs/models/gpt-6-luna
+    "gpt-6-luna": Price(0.10, 0.50, 0.1),
     "claude-opus-5": Price(5, 25, 0.1),
     "claude-sonnet-5": Price(2, 10, 0.1),
     "claude-opus-4-8": Price(5, 25, 0.1),
