@@ -33,6 +33,14 @@ class WorkspaceTimeoutError(WorkspaceError):
     """A Git command exceeded the configured time limit."""
 
 
+def _transport_error(output):
+    return bool(re.search(
+        r"could not resolve|failed to connect|connection (?:reset|timed out)|"
+        r"returned error: (?:408|429|5\d\d)|early eof|remote end hung up|"
+        r"could not read from remote|rpc failed|tls.*(?:error|closed)", output, re.I,
+    ))
+
+
 class HostFidelityError(WorkspaceError):
     """The host cannot represent the tree; reasons contain kinds and bounded example paths."""
 
