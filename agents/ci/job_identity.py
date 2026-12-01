@@ -220,7 +220,7 @@ def _job_matches(names, parsed):
     return result
 
 
-def render_value(value, matrix, env):
+def render_value(value, matrix, env, *, runner_os=None):
     """Substitute known values, leaving unresolved expressions available for diagnostics."""
     def replace(match):
         expression = match[0][3:-2].strip()
@@ -230,6 +230,8 @@ def render_value(value, matrix, env):
             resolved = _scalar(_lookup(scope, key, _UNKNOWN))
         elif expression.casefold() == "secrets.github_token":
             return ""
+        elif expression.casefold() == "runner.os" and runner_os is not None:
+            return runner_os
         else:
             resolved = _scalar(_render(expression, matrix))
         return match[0] if resolved is _UNKNOWN else resolved
@@ -243,7 +245,7 @@ def _step_index(steps, recorded, matrix, env):
         command = str(step.get("run") or step.get("uses") or "").strip()
         default = "Run " + command.split("\n", 1)[0]
         label = step.get("name", default)
-        names.append({str(label).strip(), render_value(label, matrix, env).strip()})
+        names.append({str(label).strip(), render_value(label, matrix, env, runner_os="Linux").strip()})
     for name in recorded:
         hits = [i for i, labels in enumerate(names) if name.strip() in labels]
         if len(hits) == 1:

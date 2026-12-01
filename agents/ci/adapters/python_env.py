@@ -6,11 +6,24 @@ from ..job_identity import _EXPRESSION, render_value
 from ..repro.docker import DEFAULT_IMAGE
 
 
+def _wayback_url(service):
+    if not isinstance(service, dict) or not re.fullmatch(
+        r"ghcr\.io/waleko/pypi-wayback(?::[\w][\w.-]{0,127})?", str(service.get("image", "")), re.ASCII
+    ):
+        return None
+    ports = service.get("ports")
+    if isinstance(ports, list) and len(ports) == 1:
+        port = re.fullmatch(r"([0-9]{1,5}):8080", str(ports[0]))
+        if port and 0 < int(port[1]) <= 65535:
+            return f"http://localhost:{port[1]}"
+    return None
+
+
 def env_spec(workflow, repo):
     """Describe the archived steps through the failure without executing them."""
     blockers = list(workflow["blockers"])
     spec = dict(image=DEFAULT_IMAGE, setup=[], env={}, repro_command="", repro_env={},
-                repro_working_directory=None, blockers=blockers, notes=[])
+                repro_working_directory=None, pypi_wayback=None, blockers=blockers, notes=[])
     if blockers:
         return spec
     job, matrix = workflow["job"], workflow["matrix"]
@@ -26,7 +39,7 @@ def env_spec(workflow, repo):
             return [resolve(v, env) for v in value]
         for expression in _EXPRESSION.findall(str(value)):
             blockers.extend(f"secret: {s}" for s in private_secrets(expression))
-        text = render_value(value, matrix, env)
+        text = render_value(value, matrix, env, runner_os="Linux")
         for expression in _EXPRESSION.findall(text):
             if not private_secrets(expression) and not version:
                 blockers.append(f"unresolved expression: {expression}")
@@ -34,7 +47,11 @@ def env_spec(workflow, repo):
 
     if "container" in job:
         blockers.append("job container")
-    for service in job.get("services", {}):
+    for service, definition in job.get("services", {}).items():
+        if service == "pypi_wayback":
+            spec["pypi_wayback"] = _wayback_url(definition)
+            if spec["pypi_wayback"] is not None:
+                continue
         blockers.append(f"service: {service}")
     for key in ("services", "container"):
         if key in job:

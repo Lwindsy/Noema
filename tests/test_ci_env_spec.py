@@ -47,7 +47,7 @@ jobs:
             {"name": "Run pip check", "run": "pip check", "working_directory": None, "env": {}},
         ],
         "repro_command": "pytest -q", "repro_env": {"FLAGS": "-q"}, "repro_working_directory": "tests",
-        "blockers": [], "notes": [],
+        "pypi_wayback": None, "blockers": [], "notes": [],
     }
 
 
@@ -83,6 +83,7 @@ jobs:
     ("steps: [{name: Other, run: pytest}]", "Test", ["step not located"]),
     ("steps: [{name: Test, run: one}, {name: Test, run: two}]", "Test", ["step not located"]),
     ("runs-on: macos-latest", "Test", ["Linux runner not identified"]),
+    ("runs-on: '${{ runner.os }}'", "Test", ["Linux runner not identified"]),
     ("container: python:3.11", "Test", ["job container"]),
     ("services: {pypi_wayback: {}, postgres: {}}", "Test", ["service: pypi_wayback", "service: postgres"]),
     ("env: {TOKEN: '${{ secrets.PRIVATE }}'}", "Test", ["secret: PRIVATE"]),
@@ -101,6 +102,7 @@ def test_blockers(definition, step, blockers):
     workflow = "jobs:\n  build:\n" + indent("\n".join(fields), "    ")
     spec = derive(workflow, step=step)
     assert spec["blockers"] == blockers
+    assert spec["pypi_wayback"] is None
     assert spec["repro_env"] == {} and spec["repro_working_directory"] is None
     assert isinstance(spec["repro_command"], str)
 
@@ -113,3 +115,35 @@ def test_default_image_has_note(version):
     spec = derive(workflow)
     assert spec["image"] == DEFAULT_IMAGE and spec["notes"] and not spec["blockers"]
     assert spec["repro_env"] == {"TOKEN": ""} and spec["repro_working_directory"] is None
+
+
+@pytest.mark.parametrize(("name", "image", "ports", "url"), [
+    ("pypi_wayback", "ghcr.io/waleko/pypi-wayback", ["8629:8080"], "http://localhost:8629"),
+    ("pypi_wayback", "ghcr.io/waleko/pypi-wayback:v2", ["9100:8080"], "http://localhost:9100"),
+    ("mirror", "ghcr.io/waleko/pypi-wayback", ["8629:8080"], None),
+    ("pypi_wayback", "ghcr.io/waleko/pypi-wayback-other", ["8629:8080"], None),
+    ("pypi_wayback", "ghcr.io/waleko/pypi-wayback", ["8629:8081"], None),
+    ("pypi_wayback", "ghcr.io/waleko/pypi-wayback", ["8629:8080", "8630:8080"], None),
+    ("pypi_wayback", "ghcr.io/waleko/pypi-wayback", [8080], None),
+])
+def test_wayback_service(name, image, ports, url):
+    workflow = ("jobs:\n  build:\n    runs-on: ubuntu-latest\n    services:\n"
+                f"      {name}: {{image: '{image}', ports: {json.dumps(ports)}}}\n"
+                "      postgres: {image: postgres}\n    steps: [{name: Test, run: pytest}]")
+    spec = derive(workflow)
+    assert spec["pypi_wayback"] == url
+    assert spec["blockers"] == (["service: postgres"] if url else [f"service: {name}", "service: postgres"])
+
+
+def test_linux_runner_os_in_step_names_and_commands():
+    spec = derive("""
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test ${{ runner.os }}
+        run: echo ${{ runner.os }} ${{ runner.arch }} ${{ github.workspace }}
+""", step="Test Linux")
+    assert spec["repro_command"] == "echo Linux ${{ runner.arch }} ${{ github.workspace }}"
+    assert spec["blockers"] == ["unresolved expression: ${{ runner.arch }}",
+                                "unresolved expression: ${{ github.workspace }}"]
