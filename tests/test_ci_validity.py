@@ -61,18 +61,25 @@ def test_duplicate_runtime_names_are_ambiguous_without_yaml(task):
 
 
 @pytest.mark.usefixtures("yaml_parser")
-def test_proven_duplicate_names_across_triggers_remain_ambiguous(task):
-    workflow = """jobs:
-  historical:
-    if: github.event_name == 'pull_request'
-    name: Test
-  replay:
-    if: github.event_name == 'push'
-    name: Test
+@pytest.mark.parametrize("dynamic", [(), ("historical",), ("historical", "replay")])
+def test_proven_duplicate_names_across_triggers_remain_ambiguous(task, dynamic):
+    dynamic_matrix = """    strategy:
+      matrix: ${{ fromJSON('{"case":[1]}') }}
 """
+    definitions = []
+    for key, event in (("historical", "pull_request"), ("replay", "push")):
+        definition = f"  {key}:\n    if: github.event_name == '{event}'\n    name: Test\n"
+        if key in dynamic:
+            definition += dynamic_matrix
+        definitions.append(definition)
+    workflow = "jobs:\n" + "".join(definitions)
     original = replace(task, failed_jobs=[{"job_name": "Test", "steps": ["Tests"]}])
     assert validity._baseline_jobs(original, [_job("Test", "failure", "Tests")], complete=True,
                                    workflow=workflow) == {"Test": "ambiguous"}
+    if dynamic:
+        assert job_name_candidates(["Test (1)"], workflow) == {
+            "Test (1)": [(key, "possible") for key in dynamic],
+        }
 
 
 @pytest.mark.usefixtures("yaml_parser")

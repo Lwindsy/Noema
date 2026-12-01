@@ -184,7 +184,12 @@ def job_name_candidates(names, workflow):
                 pattern = _default_pattern(label, original, matrix) if matrix is not None else None
                 uncertain = pattern is None
                 if uncertain:
-                    pattern = literal + r"(?: \([\s\S]*\))?"
+                    if display is not None and label:
+                        # Matrix expansion may be unknown even when the declared name is fixed.
+                        patterns.append((re.compile(literal), False))
+                        pattern = literal + r" \([\s\S]*\)"
+                    else:
+                        pattern = literal + r"(?: \([\s\S]*\))?"
                 elif display is not None:
                     pattern = "(?:" + literal + "|" + pattern + ")"
             else:
