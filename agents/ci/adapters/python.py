@@ -22,10 +22,9 @@ _RULES = (
 )
 _SKIPS = (
     *(("pytest", ".", "mark", ".", name) for name in ("skip", "skipif", "xfail")),
-    *(("@", "mark", ".", name) for name in ("skip", "skipif", "xfail")),
+    *(("mark", ".", name) for name in ("skip", "skipif", "xfail")),
     *(("pytest", ".", name, "(") for name in ("skip", "xfail", "importorskip")),
-    *(("@", "unittest", ".", name) for name in ("skip", "skipIf", "skipUnless", "expectedFailure")),
-    ("raise", "unittest", ".", "SkipTest", "("),
+    *(("unittest", ".", name) for name in ("skip", "skipIf", "skipUnless", "expectedFailure", "SkipTest")),
     ("self", ".", "skipTest", "("),
     ("__test__", "=", "False"),
 )
@@ -107,7 +106,7 @@ def _skip_matches(source, patterns):
         for pattern in patterns:
             if tuple(tokens[index:index + len(pattern)]) != pattern:
                 continue
-            if index and tokens[index - 1] == "." and token in {"pytest", "self", "__test__"}:
+            if index and tokens[index - 1] == "." and token in {"pytest", "mark", "unittest", "self", "__test__"}:
                 continue
             yield "".join(pattern), line
 

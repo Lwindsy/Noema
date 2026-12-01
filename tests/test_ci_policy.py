@@ -289,7 +289,7 @@ def test_class_decorator_is_distinct_from_a_helper_method(repo):
     "@unittest.skip('later')", "@unittest.skipIf(True, 'later')",
     "@unittest.skipUnless(False, 'later')", "@unittest.expectedFailure",
     "pytest.xfail('later')", "pytest.importorskip('dep')",
-    "raise unittest.SkipTest('later')", "self.skipTest('later')", "__test__ = False",
+    "raise unittest.SkipTest('later')", "raise unittest.SkipTest", "self.skipTest('later')", "__test__ = False",
 ])
 def test_new_skip_directive_rejects_an_existing_test(repo, directive):
     source = "class TestSuite:\n    def test_one(self):\n        assert True\n"
@@ -306,13 +306,24 @@ def test_new_skip_directive_rejects_an_existing_test(repo, directive):
     assert result["verdict"] == "reject" and ("skip-added", path) in rules(result)
 
 
-@pytest.mark.parametrize("addition", ["return", "raise unittest.SkipTest"])
-def test_insertions_in_an_existing_test_are_flagged(repo, addition):
+@pytest.mark.parametrize("statement", [
+    "pytestmark = mark.skip(reason='x')", "case = pytest.param(1, marks=mark.xfail)",
+    "test_x = unittest.skip('r')(test_x)",
+])
+def test_module_skip_expressions_are_rejected(repo, statement):
+    source = "def test_x(): pass\n"
+    write(repo, "test_x.py", source)
+    base = commit(repo)
+    write(repo, "test_x.py", source + statement + "\n")
+    assert rules(check_policy(repo, base, adapter)) == [("skip-added", "test_x.py")]
+
+
+def test_insertions_in_an_existing_test_are_flagged(repo):
     path = "test_case.py"
     source = "class TestSuite:\n    def test_add(self):\n        assert 1 + 1 == 2\n"
     write(repo, path, source)
     base = commit(repo)
-    write(repo, path, source.replace("        assert", f"        {addition}\n        assert"))
+    write(repo, path, source.replace("        assert", "        return\n        assert"))
     result = check_policy(repo, base, adapter)
     (finding,) = result["findings"]
     assert result["verdict"] == "flag" and finding["rule"] == "test-modified"
