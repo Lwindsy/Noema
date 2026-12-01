@@ -240,10 +240,64 @@ def test_flags_and_skipped_tests_reach_review(flow):
 def test_gate_infrastructure_is_terminal(flow, gate, response):
     flow.results[gate] = [response]
     r = flow.invoke()
-    assert r["verdict"] == "error" and r["gates"][gate] == "fail" and not flow.feedback
+    assert r["verdict"] == "error" and r["gates"][gate] == "error" and not flow.feedback
     assert r["reason"] == ("Review unavailable" if gate == "review" else "runner disconnected")
     assert ("outer" in flow.calls) == (gate == "outer") and not flow.state.attempts
     assert (flow.out / "report.md").exists() and not (flow.out / "patch.diff").exists()
+    events = [json.loads(line) for line in (flow.out / "trace.jsonl").read_bytes().splitlines()]
+    assert [e["status"] for e in events if e["event"] == "flow_gate" and e["gate"] == gate] == ["error"]
+
+
+@pytest.mark.parametrize("gate", ["policy", "inner", "review", "outer"])
+def test_gate_exception_detail_only_in_trace(flow, gate):
+    secret = "ghp_" + "fixturecredential" * 3
+
+    def broken(*args, **kwargs):
+        raise RuntimeError(f"Trace-only detail {secret} {flow.repo}/item " + "x" * 400)
+
+    flow.gates[gate] = broken
+    result = flow.invoke()
+    assert result["verdict"] == result["gates"][gate] == "error"
+    assert "RuntimeError" in result["reason"] == result["gate_reasons"][gate]
+    assert "Trace-only detail" not in (flow.out / "result.json").read_text(encoding="utf-8")
+    events = [json.loads(line) for line in (flow.out / "trace.jsonl").read_bytes().splitlines()]
+    (event,) = [e for e in events if e["event"] == "flow_gate" and e["gate"] == gate]
+    assert event["status"] == "error" and event["error_type"] == "RuntimeError"
+    assert event["reason"] == result["reason"]
+    assert event["message"].startswith("Trace-only detail [REDACTED:github]")
+    assert (
+        len(event["message"]) == 300
+        and secret not in event["message"]
+        and str(flow.repo) not in event["message"]
+    )
+    assert not flow.state.attempts and not flow.feedback
+
+
+@pytest.mark.parametrize("after_attempt", [False, True])
+def test_recovery_keeps_gate_error_and_does_not_project_trace_message(flow, monkeypatch, after_attempt):
+    def broken(*args):
+        raise OSError("Private trace detail")
+
+    if after_attempt:
+        flow.results["outer"] = [fail("outer")]
+        monkeypatch.setattr(flow.state, "repeated_failure", broken)
+    else:
+        flow.gates["outer"] = broken
+    write = fix_flow._write
+
+    def interrupt(path, content):
+        if path.name == "result.json":
+            raise KeyboardInterrupt
+        write(path, content)
+
+    with monkeypatch.context() as m:
+        m.setattr(fix_flow, "_write", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            flow.invoke()
+    result = flow.invoke()
+    assert result["verdict"] == result["gates"]["outer"] == "error" and result["outer_ci_runs"] == 1
+    assert "OSError" in result["gate_reasons"]["outer"]
+    assert "interrupted" in result["reason"] and "Private trace detail" not in json.dumps(result)
 
 
 def test_empty_candidate(flow):

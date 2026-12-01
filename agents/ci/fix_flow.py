@@ -19,6 +19,7 @@ _GATES = ("policy", "inner", "review", "outer")
 _TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 _ROLES = ("repair", "review")
 MAX_REASON = 1000
+MAX_EXCEPTION_MESSAGE = 300
 MAX_FEEDBACK = 4096
 _PATH_IN_LINE = re.compile(r"(?P<tag></[A-Za-z][\w:-]*>)|(?:[A-Za-z]:[\\/]|\\\\|(?<![\w/.~-])/(?!/)).*")
 _INTERRUPTED = "The previous repair run was interrupted."
@@ -195,7 +196,7 @@ class _Flow:
         blind = self.state.review_blind
         if attempts and self.result["rounds"] == len(attempts):
             last = attempts[-1]
-            if last["gate_failed"]:
+            if last["gate_failed"] and self.result["gates"][last["gate_failed"]] != "error":
                 self.result["gates"][last["gate_failed"]] = "fail"
             if blind is None:
                 blind = last.get("review_blind")
@@ -305,7 +306,7 @@ class _Flow:
             self._event(
                 "flow_gate",
                 gate=gate,
-                status="fail" if verdict in ("reject", "error") else verdict,
+                status="fail" if verdict == "reject" else verdict,
                 reason=reason,
                 review=summary,
                 usage=self._returned_usage(review),
@@ -340,7 +341,7 @@ class _Flow:
             self._event(
                 "flow_gate",
                 gate=gate,
-                status="pass" if status == "pass" else "fail",
+                status="error" if status == "infra" else status,
                 reason=reason,
                 wait_seconds=wait,
             )
@@ -353,9 +354,17 @@ class _Flow:
             self.state.record_attempt(self.workspace, self.base, None, "", None)
             self.state.confirm_hypothesis()
             return ("fixed", "All required gates accepted the candidate."), None
-        except Exception:
-            reason = f"The {gate} gate or its evidence could not be completed."
-            self._event("flow_gate", gate=gate, status="fail", reason=reason)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            reason = f"The {gate} gate or its evidence could not be completed ({error_type})."
+            self._event(
+                "flow_gate",
+                gate=gate,
+                status="error",
+                reason=reason,
+                error_type=error_type,
+                message=self._text(str(exc))[:MAX_EXCEPTION_MESSAGE],
+            )
             return ("error", reason), None
 
     def run(self):
