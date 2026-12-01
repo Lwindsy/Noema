@@ -10,6 +10,7 @@ import tokenize
 
 from .base import LanguageAdapter
 from . import python_policy
+from .python_env import env_spec
 from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
 from ..signature import SignatureRule, failure_signature
 
@@ -514,6 +515,7 @@ def _same_pytest_failure(summary: _Hit, detail: _Hit) -> bool:
 
 
 class PythonAdapter(LanguageAdapter):
+    env_spec = staticmethod(env_spec)
     is_test_file = staticmethod(python_policy.is_test_file)
     is_collected_test_file = staticmethod(python_policy.is_collected_test_file)
     test_ids = staticmethod(python_policy.test_ids)

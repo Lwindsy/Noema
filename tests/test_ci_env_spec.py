@@ -1,0 +1,110 @@
+import json
+from textwrap import indent
+from types import SimpleNamespace
+
+import pytest
+
+from agents.ci.adapters import get_adapter
+from agents.ci.job_identity import locate_failure
+from agents.ci.repro.docker import DEFAULT_IMAGE
+
+
+pytest.importorskip("yaml")
+adapter = get_adapter("python")
+
+
+def derive(workflow, job="build", step="Test", failed_jobs=()):
+    task = SimpleNamespace(job_name=job, step_name=step, failed_jobs=failed_jobs)
+    return adapter.env_spec(locate_failure(task, workflow), None)
+
+
+def test_setup_order_and_scoped_environment():
+    spec = derive("""
+env: {PACKAGE: base, KEEP: keep}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env: {PACKAGE: project, ALSO: "${{ env.KEEP }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12.1'}
+      - name: Install
+        run: pip install ${{ env.PACKAGE }}
+        working-directory: subdir
+        env: {PACKAGE: extras}
+      - run: pip check
+      - name: Test
+        run: pytest ${{ env.FLAGS }}
+        env: {FLAGS: -q}
+        working-directory: tests
+      - uses: project/later@v1
+""")
+    assert json.loads(json.dumps(spec)) == {
+        "image": "python:3.12.1", "env": {"PACKAGE": "project", "KEEP": "keep", "ALSO": "keep"},
+        "setup": [
+            {"name": "Install", "run": "pip install extras", "working_directory": "subdir", "env": {"PACKAGE": "extras"}},
+            {"name": "Run pip check", "run": "pip check", "working_directory": None, "env": {}},
+        ],
+        "repro_command": "pytest -q", "repro_env": {"FLAGS": "-q"}, "repro_working_directory": "tests",
+        "blockers": [], "notes": [],
+    }
+
+
+def test_first_locatable_linux_matrix_job_and_default_step_name():
+    workflow = """
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: [3.10, '3.11']
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '${{ matrix.python }}'}
+      - run: |
+          pytest -q
+          echo ${{ matrix.python }}
+"""
+    def failure(variant, step):
+        return {"job_name": f"build ({variant})", "steps": [step]}
+
+    spec = derive(workflow, failed_jobs=[failure("windows-latest, 3.10", "Run pytest -q"),
+                                        failure("ubuntu-latest, 3.11", "unknown"),
+                                        failure("ubuntu-latest, 3.10", "Run pytest -q")])
+    assert (spec["image"], spec["repro_command"], spec["blockers"]) == ("python:3.10", "pytest -q\necho 3.10\n", [])
+
+
+@pytest.mark.parametrize(("definition", "step", "blockers"), [
+    ("name: Other", "Test", ["job not located"]),
+    ("strategy: {matrix: {n: [1, 2]}}\nname: build", "Test", ["job not located"]),
+    ("steps: [{name: Other, run: pytest}]", "Test", ["step not located"]),
+    ("steps: [{name: Test, run: one}, {name: Test, run: two}]", "Test", ["step not located"]),
+    ("runs-on: macos-latest", "Test", ["Linux runner not identified"]),
+    ("container: python:3.11", "Test", ["job container"]),
+    ("services: {pypi_wayback: {}, postgres: {}}", "Test", ["service: pypi_wayback", "service: postgres"]),
+    ("env: {TOKEN: '${{ secrets.PRIVATE }}'}", "Test", ["secret: PRIVATE"]),
+    ("steps: [{uses: tool/check@v1}]", "Run tool/check@v1", ["failed action: tool/check@v1"]),
+    ("steps: [{uses: ./setup}, {name: Test, run: pytest}]", "Test", ["setup action: ./setup"]),
+    ("steps: [{run: 'echo ${{ env.MISSING }}'}, {name: Test, run: pytest}]", "Test",
+     ["unresolved expression: ${{ env.MISSING }}"]),
+    ("steps: [{name: Test, run: pytest, if: success()}]", "Test", ["conditional step"]),
+])
+def test_blockers(definition, step, blockers):
+    fields = [definition]
+    if "steps:" not in definition:
+        fields.append("steps: [{name: Test, run: pytest}]")
+    if "runs-on:" not in definition:
+        fields.append("runs-on: ubuntu-latest")
+    workflow = "jobs:\n  build:\n" + indent("\n".join(fields), "    ")
+    assert derive(workflow, step=step)["blockers"] == blockers
+
+
+@pytest.mark.parametrize("version", [None, "3.x", "${{ inputs.python }}"])
+def test_default_image_has_note(version):
+    setup = f"      - uses: actions/setup-python@v5\n        with: {{python-version: '{version}'}}\n" if version else ""
+    workflow = ("jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n" + setup
+                + "      - name: Test\n        run: pytest\n        env: {TOKEN: '${{ secrets.GITHUB_TOKEN }}'}")
+    spec = derive(workflow)
+    assert spec["image"] == DEFAULT_IMAGE and spec["notes"] and not spec["blockers"]

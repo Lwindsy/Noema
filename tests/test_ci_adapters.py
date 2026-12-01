@@ -152,7 +152,7 @@ def test_ruff_fix_marker_identifies_tool_and_is_removed_from_message():
     assert first["signature"] == second["signature"]
 
 
-@pytest.mark.parametrize(("method", "args"), [("env_spec", ({}, None)), ("related_tests", ([],)), ("run_tests", ([],))])
+@pytest.mark.parametrize(("method", "args"), [("related_tests", ([],)), ("run_tests", ([],))])
 def test_repair_layer_reports_unimplemented(method, args):
     with pytest.raises(NotImplementedError):
         getattr(adapter, method)(*args)
