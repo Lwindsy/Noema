@@ -37,6 +37,16 @@ def test_price_lookup_uses_longest_prefix(model, expected):
     assert known and (price.input, price.output) == expected
 
 
+@pytest.mark.parametrize("model, snapshot, expected", [
+    ("gpt-5-nano", "2025-08-07", Price(0.05, 0.40, 0.1, 1.0)),
+    ("gpt-4o-mini", "2024-07-18", Price(0.15, 0.60, 0.5, 1.0)),
+    ("gpt-5.4-nano", "2026-03-17", Price(0.20, 1.25, 0.1, 1.0)),
+])
+def test_candidate_prices_match_alias_and_snapshot(model, snapshot, expected):
+    assert price_for(model) == (expected, True)
+    assert price_for(f"{model}-{snapshot}") == (expected, True)
+
+
 def test_unknown_model_falls_back_and_env_override(monkeypatch):
     price, known = price_for("deepseek-v4-pro")
     assert not known and (price.input, price.output) == (3, 15)

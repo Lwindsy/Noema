@@ -32,6 +32,15 @@ MODEL_PRICES: dict[str, Price] = {
     # Above 272K input tokens, input/cache rates double and output is 1.5x.
     # Cache writes cost 1.25x the uncached input rate: https://developers.openai.com/api/docs/models/gpt-6-luna
     "gpt-6-luna": Price(0.10, 0.50, 0.1),
+    # Standard rates checked 2026-12-01: https://developers.openai.com/api/docs/pricing
+    # Cache writes use the standard input rate for these models: https://developers.openai.com/api/docs/guides/prompt-caching
+    # https://developers.openai.com/api/docs/models/gpt-5-nano
+    "gpt-5-nano": Price(0.05, 0.40, 0.1, 1.0),
+    # https://developers.openai.com/api/docs/models/gpt-4o-mini
+    # CI uses only text models, and this prefix also matches separately priced variants such as gpt-4o-mini-tts.
+    "gpt-4o-mini": Price(0.15, 0.60, 0.5, 1.0),
+    # https://developers.openai.com/api/docs/models/gpt-5.4-nano
+    "gpt-5.4-nano": Price(0.20, 1.25, 0.1, 1.0),
     "claude-opus-5": Price(5, 25, 0.1),
     "claude-sonnet-5": Price(2, 10, 0.1),
     "claude-opus-4-8": Price(5, 25, 0.1),
