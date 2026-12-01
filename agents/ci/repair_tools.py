@@ -259,6 +259,13 @@ class RepairTools:
     def definitions(self) -> list[ToolDef]:
         return deepcopy(list(self._schemas.values()))
 
+    def reopen(self):
+        """Resume tool use after a submitted repair receives gate feedback."""
+        with self._lock:
+            if not self.finished or self.finished["outcome"] != "submit":
+                raise ValueError("Only a submitted repair can be reopened")
+            self.finished = None
+
     def execute(self, name, input) -> str:
         with self._lock:
             return self._execute(name, input)

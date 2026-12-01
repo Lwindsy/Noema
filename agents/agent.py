@@ -239,7 +239,9 @@ class Agent:
                  confirm_fn:Callable[[str], Awaitable[bool]] | None=None,
                  custom_system_prompt: str | None=None,
                  custom_tools: list[ToolDef] | None=None,
-                 is_sub_agent: bool=False,):
+                 is_sub_agent: bool=False,
+                 retry_requests: bool=True,
+                 enable_mcp: bool=True,):
         self.permission_mode = permission_mode
         self.thinking = thinking
         self.model = model
@@ -247,6 +249,7 @@ class Agent:
         self._api_key = api_key
         self._anthropic_base_url = anthropic_base_url
         self.is_sub_agent = is_sub_agent
+        self._retry_requests = retry_requests
         self.tools = custom_tools or tool_definitions
         self.max_cost_usd = max_cost_usd
         self.max_turns = max_turns
@@ -298,7 +301,7 @@ class Agent:
         self._read_file_state: dict[str, float] ={}
 
         # MCP integration.
-        self._mcp_manager = McpManager()
+        self._mcp_manager = McpManager() if enable_mcp else None
         self._mcp_initialized = False
 
         # Memory recall.
@@ -335,11 +338,14 @@ class Agent:
 
         # Initialize model clients.
         if self.use_openai:
-            self._openai_client = openai.AsyncOpenAI(base_url=api_base, api_key=api_key)
+            self._openai_client = openai.AsyncOpenAI(base_url=api_base, api_key=api_key,
+                                                     **({} if retry_requests else {"max_retries": 0}))
             self._anthropic_client = None
             self._openai_messages.append({"role": "system", "content": self._system_prompt})
         else:
             kwargs : dict[str,Any] = {}
+            if not retry_requests:
+                kwargs["max_retries"] = 0
             if api_key:
                 kwargs["api_key"] = api_key
             if anthropic_base_url:
@@ -515,7 +521,7 @@ class Agent:
     # Keep original input separate from retrieval-augmented input so runtime additions do not become preference evidence.
     async def  chat(self, user_message:str)->None:
         # Lazily initialize MCP services on the first chat.
-        if not self._mcp_initialized and not self.is_sub_agent:
+        if self._mcp_manager is not None and not self._mcp_initialized and not self.is_sub_agent:
             self._mcp_initialized = True
             try:
                 await self._mcp_manager.load_and_connect()
@@ -928,7 +934,8 @@ class Agent:
         """Finish background work and shut MCP servers down while the event loop still runs."""
         await self.drain_background_skill_tasks()
         try:
-            await self._mcp_manager.disconnect_all()
+            if self._mcp_manager is not None:
+                await self._mcp_manager.disconnect_all()
         except Exception:
             pass
 
@@ -1624,6 +1631,13 @@ class Agent:
         return raw, res
 # -------------- Anthropic backend ---------------
     # Run the Anthropic inference/tool loop, preserving adjacent assistant/tool_use and user/tool_result pairs.
+    def _request_messages(self, messages):
+        """Allow a caller to augment the wire payload without changing the saved history."""
+        return messages
+
+    def _model_response_recorded(self, stop_reason, message):
+        """Observe a complete response after usage accounting and before tool execution."""
+
     async def  _chat_anthropic(self, user_message: str) -> None:
         self._anthropic_messages = self._normalize_anthropic_messages(_sanitize_for_utf8(self._anthropic_messages))
         user_message = _safe_utf8_text(user_message)
@@ -1723,6 +1737,7 @@ class Agent:
                 "role": "assistant",
                 "content": [self._block_to_dict(b) for b in response.content],
             })
+            self._model_response_recorded(getattr(response, "stop_reason", None), self._anthropic_messages[-1])
 
             # No tool calls means the model has produced its final response and the turn is complete.
             if not tool_uses:
@@ -1804,8 +1819,9 @@ class Agent:
             }
             if self._prompt_cache_enabled:
                 _apply_anthropic_cache_breakpoints(create_params)
+            # Only stored history belongs to the reusable prefix. Append request-local data afterwards.
             create_params["messages"] = _with_runtime_guidance(
-                create_params["messages"], self._runtime_guidance, openai_format=False
+                self._request_messages(create_params["messages"]), self._runtime_guidance, openai_format=False
             )
             # Add thinking parameters to Anthropic requests when thinking mode is enabled.
             if self._thinking_mode  in ("adaptive", "enabled"):
@@ -1878,7 +1894,7 @@ class Agent:
             final_message.content = [b for b in final_message.content if b.type != "thinking"]
             return final_message
 # Call _do(); _with_retry() handles retryable errors.
-        return await _with_retry(_do)
+        return await _with_retry(_do) if self._retry_requests else await _do()
 
     # OpenAI backend.
 
@@ -1943,6 +1959,7 @@ class Agent:
             message = choice.get("message", {})
 
             self._openai_messages.append(message)
+            self._model_response_recorded(choice.get("finish_reason"), message)
 
             tool_calls = message.get("tool_calls")
 
@@ -2000,7 +2017,7 @@ class Agent:
                 model=self.model,
                 tools=_sanitize_for_utf8(_to_openai_tools(get_active_tool_definitions(self.tools))),
                 messages=_with_runtime_guidance(
-                    _sanitize_for_utf8(self._openai_messages), self._runtime_guidance, openai_format=True
+                    self._request_messages(_sanitize_for_utf8(self._openai_messages)), self._runtime_guidance, openai_format=True
                 ),
                 stream=True,
                 stream_options={"include_usage": True},
@@ -2072,7 +2089,7 @@ class Agent:
                 "usage": usage or {"prompt_tokens": 0, "completion_tokens": 0},
             }
 
-        return await _with_retry(_do)
+        return await _with_retry(_do) if self._retry_requests else await _do()
 
     # Prefer the interaction layer's confirmation callback; fall back to blocking terminal input if none was injected.
     async def _confirm_dangerous(self, command: str) -> bool:
