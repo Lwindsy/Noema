@@ -186,6 +186,9 @@ def test_proxy_lifecycle_and_rewrite(trial, monkeypatch, install):
                     "--label", "noema-ci-instance=task-instance", "--memory", "512m", "--cpus", "1",
                     "--pids-limit", "256", "--security-opt", "no-new-privileges", "--", local.WAYBACK)
     assert backend.calls[1][0].count("http://172.17.0.5:8080/") == 2
+    for variable in ("PIP_TRUSTED_HOST", "UV_INSECURE_HOST"):
+        assert f"{variable}=172.17.0.5 " in backend.calls[1][0]
+        assert all(variable not in cmd for cmd, _, online in backend.calls if not online)
     remove.assert_called_once_with(name, discard_anonymous=True)
     assert not backend.connected and env.record["used_proxy"] and KEY not in json.dumps(env.record)
     assert env.record["status"] == ("reproduced" if install == 0 else "setup_failed")

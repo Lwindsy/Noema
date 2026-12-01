@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 from unittest.mock import Mock
 
@@ -153,6 +154,52 @@ def test_enforced_triage_avoids_session(trial, monkeypatch):
     assert result["triage_blocked"] and result["verdict"] == "gave_up" and "unknown" in result["reason"]
     assert result["usage"]["cost_usd"] == 0 and not (out / "state.json").exists()
     session.assert_not_called()
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_failed_proxy_install_reaches_repair_and_review(trial, tmp_path, env, monkeypatch, mapped):
+    task, cfg, out, _, run, _ = trial
+    plan = tmp_path / "forks.json"
+    fork = dict(source=task.repo, target=DEFAULT_ORG + "/fixture", tasks=[dict(task_id=task.id, repo=task.repo)])
+    runner.save(plan, dict(org=DEFAULT_ORG, forks=[fork] if mapped else []))
+    outer = Mock(return_value=dict(status="pass", wait_seconds=0, run={}))
+    monkeypatch.setattr(runner, "make_outer_gate", lambda *a, **kw: outer)
+    cfg.update(backend=dict(kind="docker", network="setup"),
+               inner=dict(kind="local", setup_timeout_seconds=45, command_timeout_seconds=15),
+               outer=dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN"))
+    (tmp_path / "workflows/fixture.yml").touch()
+    job = dict(services={"pypi_wayback": dict(image="ghcr.io/waleko/pypi-wayback", ports=["8629:8080"])},
+               steps=[dict(run="pip install flake8"), dict(run="flake8 .")])
+    monkeypatch.setattr(local_env, "locate_failure", lambda *_: dict(job=job, workflow={}, matrix={}, step_index=1, blockers=[]))
+    monkeypatch.setattr(local_env, "wayback", lambda *_: nullcontext("http://172.17.0.5:8080"))
+    backend = Mock()
+    backend.run.side_effect = [(1, "Install failed"), (0, "offline command completed")]
+    monkeypatch.setattr(local_env, "DockerBackend", Mock(return_value=backend))
+    script = [call("run_command", cmd="pwd"), call("read_file", file_path="a.txt"),
+              call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
+                   expected_scope=["a.txt"]),
+              call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish(), blind(), compare()]
+    _, mock = env("anthropic", script)
+    for role in ("repair", "review"):
+        cfg[role]["api_base"] = mock.anthropic_base
+    result = run()
+    assert result["model_calls"] == len(script), result["reason"]
+    record = json.loads((out / "local_env.json").read_bytes())
+    assert record["status"] == "setup_failed" and record["used_proxy"] and record["setup"][0]["exit_code"] == 1
+    assert [c[0] for c in backend.method_calls] == ["prepare", "run", "offline", "run", "cleanup"]
+    requests = json.dumps(mock.requests)
+    assert "not fully installed" in requests and "offline command completed" in requests
+    assert result["gates"] == dict(policy="pass", inner="skipped", review="pass", outer="pass" if mapped else "error")
+    assert result["gate_reasons"]["inner"] == "Workflow setup failed."
+    assert result["verdict"] == ("fixed" if mapped else "error") and outer.call_count == int(mapped)
+    if not mapped:
+        assert "No evaluation fork" in result["reason"]
+
+
+def test_describe_error_without_traceback(monkeypatch):
+    monkeypatch.setenv("FIXTURE_KEY", "frame-free-key")
+    exc = ValueError("unavailable frame-free-key")
+    assert runner.describe_error(exc, runner.credential_cleaner(configuration())) == "ValueError: unavailable [REDACTED]"
 
 
 def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(trial, monkeypatch):

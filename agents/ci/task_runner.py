@@ -48,8 +48,9 @@ def credential_cleaner(config):
 
 
 def describe_error(exc, clean):
-    frame, = extract_tb(exc.__traceback__, limit=-1)
-    return clean(f"{type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}: {exc}")[:300]
+    frames = extract_tb(exc.__traceback__, limit=-1)
+    location = f" at {Path(frames[0].filename).name}:{frames[0].lineno}" if frames else ""
+    return clean(f"{type(exc).__name__}{location}: {exc}")[:300]
 
 
 def _outer(task, config, root, out, clean):
@@ -57,8 +58,11 @@ def _outer(task, config, root, out, clean):
     if options.pop("kind") == "none":
         return lambda *_: dict(status="infra", reason="No outer CI configured.", wait_seconds=0)
     plan = json.loads(Path(options.pop("forks_plan")).read_bytes())
-    target, = [f["target"] for f in _validated(plan, DEFAULT_ORG)
+    targets = [f["target"] for f in _validated(plan, DEFAULT_ORG)
                if any(t["task_id"] == task.id and t["repo"] == task.repo for t in f["tasks"])]
+    if not targets:
+        return lambda *_: dict(status="infra", reason="No evaluation fork configured for this task.", wait_seconds=0)
+    target, = targets
     workflow = _artifact(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
     gate = make_outer_gate(task, target, workflow, arm=config["arm"], **options)
     elapsed = 0.0

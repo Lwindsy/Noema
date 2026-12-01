@@ -10,6 +10,7 @@ import shlex
 import shutil
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .job_identity import locate_failure
@@ -132,8 +133,12 @@ class LocalEnvironment:
             try:
                 with wayback(self.backend, self.env) if proxy else nullcontext(None) as url:
                     self.record["used_proxy"] = bool(url)
+                    trusted_hosts = {}
+                    if url:
+                        host = urlsplit(url).hostname
+                        trusted_hosts = {"PIP_TRUSTED_HOST": host, "UV_INSECURE_HOST": host}
                     for step in self.spec["setup"]:
-                        cmd = self._command(step["run"], step["env"], step["working_directory"])
+                        cmd = self._command(step["run"], step["env"] | trusted_hosts, step["working_directory"])
                         if url:
                             cmd = re.sub(re.escape(proxy) + r"(?![\w.:-])", url, cmd)
                         observation = self._observe(cmd, network=True)
