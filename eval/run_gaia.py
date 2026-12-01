@@ -151,14 +151,18 @@ def _prepare_mcp_config(src: Path, dst: Path) -> None:
     _write_json(dst, config)
 
 
-def _spawn(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path) -> tuple[subprocess.Popen, Any]:
+def _spawn(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path | int) -> tuple[subprocess.Popen, Any]:
     log_file = open(log_path, "w", encoding="utf-8", errors="replace")
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log_file, stderr=subprocess.STDOUT, **kwargs)
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log_file, stderr=subprocess.STDOUT, **kwargs)
+    except BaseException:
+        log_file.close()
+        raise
     return proc, log_file
 
 
@@ -170,6 +174,54 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
     except Exception:
         proc.kill()
+
+
+def run_worker(cmd, *, cwd, env, log_path, remaining):
+    """Wait for a worker using its current time allowance. Reap its group on failure."""
+    proc, log_file = _spawn(cmd, cwd=cwd, env=env, log_path=log_path)
+    try:
+        while True:
+            seconds = remaining()
+            if seconds <= 0 and proc.poll() is None:
+                _kill_tree(proc)
+                proc.wait()
+                return "timeout"
+            try:
+                if proc.wait(timeout=max(0, seconds)):
+                    if os.name != "nt":
+                        _kill_tree(proc)
+                    return "crash"
+                return "ok"
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _kill_tree(proc)
+            proc.wait()
+        log_file.close()
+
+
+def existing_result(directory):
+    path = directory / "result.json"
+    return _read_json(path) if path.is_file() else None
+
+
+def completed_jobs(jobs, workers, execute, admit):
+    """Submit in input order and reconsider admission after each completed batch."""
+    pending = {}
+    jobs = iter(jobs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers and admit(len(pending)):
+                job = next(jobs, None)
+                if job is None:
+                    break
+                pending[pool.submit(execute, job)] = job
+            if not pending:
+                return
+            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in finished:
+                yield pending.pop(future), future
 
 
 def run_one(task: dict[str, Any], mode: str, cfg: dict[str, Any], run_dir: Path, workspace_root: Path) -> dict[str, Any]:
@@ -211,16 +263,9 @@ def run_one(task: dict[str, Any], mode: str, cfg: dict[str, Any], run_dir: Path,
 
     cmd = [sys.executable, "-m", "eval.run_gaia", "worker", "--input", str(input_path), "--output", str(output_path)]
     started = time.time()
-    proc, log_file = _spawn(cmd, cwd=workspace, env=env, log_path=task_dir / "stdout.log")
-    timed_out = False
-    try:
-        proc.wait(timeout=cfg["timeout"])
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(proc)
-        proc.wait()
-    finally:
-        log_file.close()
+    deadline = time.monotonic() + cfg["timeout"]
+    timed_out = run_worker(cmd, cwd=workspace, env=env, log_path=task_dir / "stdout.log",
+                           remaining=lambda: deadline - time.monotonic()) == "timeout"
     wall = time.time() - started
 
     worker: dict[str, Any] = {}
@@ -350,9 +395,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     spent = 0.0
     for t in tasks:
         for mode in modes:
-            res_path = run_dir / mode / t["task_id"] / "result.json"
-            if res_path.exists():
-                prev = _read_json(res_path)
+            prev = existing_result(run_dir / mode / t["task_id"])
+            if prev is not None:
                 spent += _cost(prev)
                 if not (args.retry_errors and prev.get("status") not in ("ok", "no_answer")):
                     continue
@@ -368,36 +412,25 @@ def cmd_run(args: argparse.Namespace) -> None:
         _log(f"Budget: ${args.budget_usd:.2f} (already spent in this run: ${spent:.3f}). "
              f"In-flight jobs may overshoot by up to {args.workers} task(s).")
     done = 0
-    pending: dict[Any, tuple[dict[str, Any], str]] = {}
-    job_iter = iter(jobs)
-    budget_hit = False
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        while True:
-            while not budget_hit and len(pending) < args.workers:
-                if args.budget_usd is not None and spent >= args.budget_usd:
-                    budget_hit = True
-                    break
-                nxt = next(job_iter, None)
-                if nxt is None:
-                    break
-                pending[pool.submit(run_one, nxt[0], nxt[1], cfg, run_dir, workspace_root)] = nxt
-            if not pending:
-                break
-            finished, _ = wait(list(pending), return_when=FIRST_COMPLETED)
-            for fut in finished:
-                t, m = pending.pop(fut)
-                done += 1
-                try:
-                    r = fut.result()
-                    spent += _cost(r)
-                    mark = "PASS" if r["correct"] else "fail"
-                    money = f" spent=${spent:.3f}" if args.price_in is not None else ""
-                    _log(f"[{done}/{len(jobs)}] {m:<6} L{t['level']} {t['type']:<5} {mark} "
-                         f"status={r['status']:<10} folds={r['folds']} turns={r['turns']} "
-                         f"{r['wall_time_s']:.0f}s{money} pred={str(r['prediction'])[:40]!r} gold={t['answer'][:40]!r}")
-                except Exception as e:  # pragma: no cover - orchestrator safety net
-                    _log(f"[{done}/{len(jobs)}] {m} {t['task_id']} orchestrator error: {e}")
-    if budget_hit:
+    def admit(_pending):
+        return args.budget_usd is None or spent < args.budget_usd
+
+    def execute(job):
+        return run_one(*job, cfg, run_dir, workspace_root)
+
+    for (t, m), fut in completed_jobs(jobs, args.workers, execute, admit):
+        done += 1
+        try:
+            r = fut.result()
+            spent += _cost(r)
+            mark = "PASS" if r["correct"] else "fail"
+            money = f" spent=${spent:.3f}" if args.price_in is not None else ""
+            _log(f"[{done}/{len(jobs)}] {m:<6} L{t['level']} {t['type']:<5} {mark} "
+                 f"status={r['status']:<10} folds={r['folds']} turns={r['turns']} "
+                 f"{r['wall_time_s']:.0f}s{money} pred={str(r['prediction'])[:40]!r} gold={t['answer'][:40]!r}")
+        except Exception as e:  # pragma: no cover - orchestrator safety net
+            _log(f"[{done}/{len(jobs)}] {m} {t['task_id']} orchestrator error: {e}")
+    if not admit(0):
         _log(f"Budget reached (${spent:.3f} >= ${args.budget_usd:.2f}); stopped before {len(jobs) - done} job(s). "
              "Raise --budget-usd and re-run the same command to continue.")
 
