@@ -48,12 +48,14 @@ def validate_config(data):
                        repair=obj, review=obj, budget=obj, total_cost_usd=_amount,
                        max_rounds=lambda x: x is None or count(x), workers=lambda x: count(x) and x > 0,
                        task_timeout_seconds=positive, triage_gate=lambda x: x in ("enforce", "record"),
+                       review_gate=lambda x: x in ("enforce", "record"),
                        inner=obj, backend=obj, outer=obj),
             dict(triage=lambda x: x is None or obj(x), allow_test=lambda x: type(x) is bool, task_file=_text))
     for role in ("repair", "review", "triage"):
         if data.get(role) is not None:
             _fields(data[role], dict(model=_text, protocol=lambda x: x in ("openai", "anthropic"),
-                                     api_base=_endpoint, api_key_env=_env))
+                                     api_base=_endpoint, api_key_env=_env),
+                    {"reasoning_effort": _text} if role != "triage" and data[role].get("protocol") == "openai" else {})
     Budget(data["budget"])
     if data["split"] == "test" and not data.get("allow_test"):
         raise ValueError("The test split requires allow_test: true")

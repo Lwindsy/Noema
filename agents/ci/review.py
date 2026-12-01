@@ -313,6 +313,7 @@ def review(
     api_base,
     api_key=None,
     api_key_env=None,
+    reasoning_effort=None,
     trace_path=None,
     limits=None,
     clock=monotonic,
@@ -336,6 +337,7 @@ def review(
             api_base=api_base,
             api_key=api_key,
             api_key_env=api_key_env,
+            reasoning_effort=reasoning_effort,
             trace_path=trace_path,
             clock=clock,
             limits=limits or ReviewLimits(),
@@ -356,6 +358,7 @@ def review(
             model=model,
             protocol=protocol,
             price_known=session._price_known,
+            reasoning_effort=reasoning_effort,
             limits=asdict(session.limits),
         )
         if state.review_blind is not None:
@@ -364,11 +367,11 @@ def review(
         else:
             try:
                 asyncio.run(session.evaluate(Path(workspace), base, policy, test_results, result))
-            except Exception:
-                session._failed_request()
+            except Exception as exc:
+                reason = session._failed_request(exc) or "The review could not complete its model or evidence operation."
                 result.update(
                     verdict="error",
-                    reasons=["The review could not complete its model or evidence operation."],
+                    reasons=[reason],
                 )
             session._charge_time()
         result.update(cost_usd=state.budget_used["cost_usd"] - start_cost, model_calls=session._calls)

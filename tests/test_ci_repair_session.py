@@ -1,7 +1,8 @@
+import asyncio
 import builtins
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -386,7 +387,8 @@ def test_trace_truncates_and_masks_credential(make_session, tmp_path, capsys, ca
     assert all(len(r.get("text", "")) <= 64 for r in rows(tmp_path / "trace.jsonl"))
 
 
-def test_model_error_is_bounded_and_sanitized(make_session, tmp_path, capsys, caplog):
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+def test_model_error_is_bounded_and_sanitized(make_session, tmp_path, capsys, caplog, protocol):
     class Broken(MockLLM):
         def _handler(self):
             parent = super()._handler()
@@ -395,11 +397,13 @@ def test_model_error_is_bounded_and_sanitized(make_session, tmp_path, capsys, ca
             class Handler(parent):
                 def _openai(self, req):
                     mock.requests.append(req)
-                    self._json(500, {"error": {"message": str(tmp_path) + KEY}})
+                    self._json(400, {"error": {"message": "Unsupported tools " + KEY + " sk-" + "x"*30 + " " + str(tmp_path)}})
+
+                _anthropic = _openai
 
             return Handler
 
-    session, mock = make_session("openai", [], server_cls=Broken)
+    session, mock = make_session(protocol, [], server_cls=Broken)
     caplog.set_level("DEBUG", logger="openai._base_client")
     result = session.run()
     assert result["outcome"] == "error" and result["model_calls"] == len(mock.requests) == 1
@@ -408,7 +412,25 @@ def test_model_error_is_bounded_and_sanitized(make_session, tmp_path, capsys, ca
     )
     assert KEY not in public and KEY not in caplog.text
     assert str(tmp_path) not in public and "Authorization" not in public
-    assert rows(tmp_path / "trace.jsonl")[1]["stop_reason"] == "error"
+    event = rows(tmp_path / "trace.jsonl")[1]
+    assert event["stop_reason"] == "error" and event["http_status"] == 400
+    assert event["error_type"] in result["summary"] and "HTTP 400" in result["summary"]
+    assert "Unsupported tools" in event["message"] in result["summary"] and "sk-" + "x"*30 not in public
+
+
+@pytest.mark.parametrize("effort", [None, "none"])
+def test_reasoning_effort_on_repair_and_auxiliary_requests(make_session, effort):
+    from agents.ci.repair_session import _RepairAgent
+
+    session, mock = make_session("openai", [finish("give_up")], reasoning_effort=effort)
+    assert session.run()["outcome"] == "give_up"
+    agent = _RepairAgent(session)
+    create = AsyncMock(return_value=Mock(usage=None, choices=[]))
+    agent._openai_client.chat.completions.create = create
+    asyncio.run(agent._build_side_query()("system", "question"))
+    asyncio.run(agent.close_client())
+    for request in [mock.requests[0], create.call_args.kwargs]:
+        assert ("reasoning_effort" in request) == (effort is not None) and request.get("reasoning_effort") == effort
 
 
 def test_twenty_call_mock_cache_ratio(make_session, tmp_path):

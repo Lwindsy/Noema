@@ -274,8 +274,8 @@ def test_comparison_cannot_revise_blind_and_has_two_chances(trial, last, expecte
         assert result["consistent_with_hypothesis"] is None and "not completed" in " ".join(result["reasons"])
 
 
-@pytest.mark.parametrize("fail_at", [0, 1])
-def test_transport_failure_is_error_and_sanitized(trial, tmp_path, fail_at):
+@pytest.mark.parametrize("protocol,fail_at", [("openai", 0), ("openai", 1), ("anthropic", 0)])
+def test_transport_failure_is_error_and_sanitized(trial, tmp_path, fail_at, protocol):
     run, state, _ = trial
 
     class Broken(MockLLM):
@@ -287,16 +287,23 @@ def test_transport_failure_is_error_and_sanitized(trial, tmp_path, fail_at):
                 def _openai(self, req):
                     if len(mock.requests) == fail_at:
                         mock.requests.append(req)
-                        return self._json(500, {"error": {"message": KEY + str(tmp_path)}})
+                        return self._json(500, {"error": {"message": "Unavailable " + KEY + " ghp_" + "a"*30}})
                     return super()._openai(req)
+
+                _anthropic = _openai
 
             return Handler
 
-    result, reqs = run([blind(), compare()], "openai", server=Broken)
+    options = dict(reasoning_effort="low") if protocol == "openai" else {}
+    result, reqs = run([blind(), compare()], protocol, server=Broken, **options)
     assert result["verdict"] == "error" and len(reqs) == result["model_calls"] == fail_at + 1
     assert bool(result["blind"]) == bool(state.review_blind) == bool(fail_at)
     assert state.budget_used["turns"] == 0
     assert KEY not in str(result) + (tmp_path / "trace.jsonl").read_text(encoding="utf-8")
+    event, = [r for r in map(json.loads, (tmp_path / "trace.jsonl").read_text().splitlines()) if r.get("stop_reason") == "error"]
+    assert event["http_status"] == 500 and event["error_type"] in result["reasons"][0]
+    assert "Unavailable" in event["message"] in result["reasons"][0] and "ghp_" + "a"*30 not in event["message"]
+    assert all(req.get("reasoning_effort") == options.get("reasoning_effort") for req in reqs)
 
 
 def test_review_is_write_once_per_attempt_and_legacy_rows_can_continue(trial):

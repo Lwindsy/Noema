@@ -213,6 +213,7 @@ class RepairSession(ModelSession):
         api_base,
         api_key=None,
         api_key_env=None,
+        reasoning_effort=None,
         trace_path=None,
         skills_text=None,
         local_environment=None,
@@ -227,6 +228,7 @@ class RepairSession(ModelSession):
             api_base=api_base,
             api_key=api_key,
             api_key_env=api_key_env,
+            reasoning_effort=reasoning_effort,
             trace_path=trace_path,
             clock=clock,
             limits=context_limits or ContextLimits(),
@@ -299,6 +301,7 @@ class RepairSession(ModelSession):
                     "session_start",
                     model=self.model,
                     protocol=self.protocol,
+                    reasoning_effort=self.reasoning_effort,
                     price_known=self._price_known,
                     limits=self.budget.limits,
                     continuation=continuing,
@@ -321,12 +324,9 @@ class RepairSession(ModelSession):
             except _BudgetStop as exc:
                 outcome, budget_key = "budget_exhausted", str(exc)
                 summary = f"The {budget_key} budget is exhausted."
-            except Exception:
-                outcome, summary = (
-                    "error",
-                    "The repair session could not complete its model or tool operation.",
-                )
-                self._failed_request()
+            except Exception as exc:
+                outcome = "error"
+                summary = self._failed_request(exc) or "The repair session could not complete its model or tool operation."
             self._outcome = outcome
             used = self.state.budget_used
             result = dict(

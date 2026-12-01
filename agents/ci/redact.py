@@ -4,6 +4,14 @@ from collections import Counter
 import re
 
 
+_PATH_IN_LINE = re.compile(r"(?P<public></[A-Za-z][\w:-]*>|/v1/(?:chat/completions|messages)(?=$|[\s.,;]))|"
+                           r"(?:[A-Za-z]:[\\/]|\\\\|(?<![\w/.~-])/(?!/)).*")
+
+
+def omit_host_paths(text):
+    return _PATH_IN_LINE.sub(lambda m: m["public"] or "[host path omitted]", text)
+
+
 _PEM = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
                   r"(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\Z)")
 _CREDENTIAL = re.compile(
