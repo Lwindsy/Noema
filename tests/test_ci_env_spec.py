@@ -74,6 +74,7 @@ jobs:
                                         failure("ubuntu-latest, 3.11", "unknown"),
                                         failure("ubuntu-latest, 3.10", "Run pytest -q")])
     assert (spec["image"], spec["repro_command"], spec["blockers"]) == ("python:3.10", "pytest -q\necho 3.10\n", [])
+    assert spec["repro_env"] == {} and spec["repro_working_directory"] is None
 
 
 @pytest.mark.parametrize(("definition", "step", "blockers"), [
@@ -98,7 +99,10 @@ def test_blockers(definition, step, blockers):
     if "runs-on:" not in definition:
         fields.append("runs-on: ubuntu-latest")
     workflow = "jobs:\n  build:\n" + indent("\n".join(fields), "    ")
-    assert derive(workflow, step=step)["blockers"] == blockers
+    spec = derive(workflow, step=step)
+    assert spec["blockers"] == blockers
+    assert spec["repro_env"] == {} and spec["repro_working_directory"] is None
+    assert isinstance(spec["repro_command"], str)
 
 
 @pytest.mark.parametrize("version", [None, "3.x", "${{ inputs.python }}"])
@@ -108,3 +112,4 @@ def test_default_image_has_note(version):
                 + "      - name: Test\n        run: pytest\n        env: {TOKEN: '${{ secrets.GITHUB_TOKEN }}'}")
     spec = derive(workflow)
     assert spec["image"] == DEFAULT_IMAGE and spec["notes"] and not spec["blockers"]
+    assert spec["repro_env"] == {"TOKEN": ""} and spec["repro_working_directory"] is None

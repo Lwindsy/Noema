@@ -9,7 +9,8 @@ from ..repro.docker import DEFAULT_IMAGE
 def env_spec(workflow, repo):
     """Describe the archived steps through the failure without executing them."""
     blockers = list(workflow["blockers"])
-    spec = dict(image=DEFAULT_IMAGE, setup=[], env={}, repro_command=None, blockers=blockers, notes=[])
+    spec = dict(image=DEFAULT_IMAGE, setup=[], env={}, repro_command="", repro_env={},
+                repro_working_directory=None, blockers=blockers, notes=[])
     if blockers:
         return spec
     job, matrix = workflow["job"], workflow["matrix"]
@@ -45,6 +46,8 @@ def env_spec(workflow, repo):
     defaults = {**root.get("defaults", {}).get("run", {}), **job.get("defaults", {}).get("run", {})}
     for i, step in enumerate(job["steps"][:end + 1]):
         overrides = resolve(step.get("env", {}), env)
+        if i == end:
+            spec["repro_env"] = overrides
         scope = {**env, **overrides}
         if "if" in step:
             blockers.append("conditional step")
@@ -72,10 +75,7 @@ def env_spec(workflow, repo):
             spec["setup"].append(dict(name=resolve(name, scope), run=command, working_directory=directory, env=overrides))
         else:
             spec["repro_command"] = command
-            if overrides:
-                spec["repro_env"] = overrides
-            if directory is not None:
-                spec["repro_working_directory"] = directory
+            spec["repro_working_directory"] = directory
     if len(versions) == 1 and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version := versions.pop()):
         spec["image"] = f"python:{version}"
     else:
