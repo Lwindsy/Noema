@@ -259,6 +259,12 @@ class RepairSession(ModelSession):
             return "no_finish", "The model ended its turn twice without calling finish."
         finally:
             self._history = agent.history
+            self._round_usage = dict(
+                zip(
+                    ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"),
+                    agent._usage(),
+                )
+            )
             await agent.close_client()
 
     def _round(self, feedback, *, continuing):
@@ -270,6 +276,7 @@ class RepairSession(ModelSession):
             cost_usd=0.0,
             price_known=price_for(self.model)[1],
             seconds=0.0,
+            usage=dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0),
         )
         if not self._lock.acquire(blocking=False):
             return dict(empty, summary="The repair session is already running.")
@@ -281,6 +288,7 @@ class RepairSession(ModelSession):
                 return dict(empty, summary="The repair session has already started.")
             before = self.state.budget_used
             self._cursor = self.clock()
+            self._round_usage = empty["usage"].copy()
             self._inflight = False
             self._price_known = empty["price_known"]
             budget_key = None
@@ -325,6 +333,7 @@ class RepairSession(ModelSession):
                 cost_usd=used["cost_usd"] - before["cost_usd"],
                 price_known=self._price_known,
                 seconds=used["seconds"] - before["seconds"],
+                usage=self._round_usage,
             )
             self._event("session_end", **result)
             return result
