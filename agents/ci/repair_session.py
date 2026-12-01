@@ -9,7 +9,7 @@ from threading import Lock
 from time import monotonic
 
 from agents.agent import Agent, _get_context_windows
-from agents.pricing import estimate_cost
+from agents.pricing import estimate_cost, price_for
 from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, render_dossier
 from .redact import redact_text
 from .worktree_diff import worktree_patch
@@ -62,7 +62,7 @@ def _tail(text, limit):
 
 
 def _state_block(state, budget, workspace, base, limit):
-    patch, paths = worktree_patch(workspace, base, scratch_parent=state._directory)
+    patch, paths = worktree_patch(workspace, base, scratch_parent=state.directory)
     added = removed = 0
     hunk = False
     for line in patch.split(b"\n"):
@@ -211,7 +211,8 @@ class _RepairAgent(Agent):
     def _model_response_recorded(self, stop_reason, message):
         s = self.session
         usage = tuple(after - before for after, before in zip(self._usage(), self.before))
-        cost = estimate_cost(s.model, *usage)[0]
+        cost, known = estimate_cost(s.model, *usage)
+        s._price_known = s._price_known and known
         s._bill_call(cost)
         if self.use_openai:
             text = message.get("content") or ""
@@ -386,6 +387,7 @@ class RepairSession:
             budget_key=None,
             model_calls=0,
             cost_usd=0.0,
+            price_known=price_for(self.model)[1],
             seconds=0.0,
         )
         if not self._lock.acquire(blocking=False):
@@ -399,12 +401,14 @@ class RepairSession:
             before = self.state.budget_used
             self._cursor = self.clock()
             self._inflight = False
+            self._price_known = empty["price_known"]
             budget_key = None
             try:
                 self._event(
                     "session_start",
                     model=self.model,
                     protocol=self.protocol,
+                    price_known=self._price_known,
                     limits=self.budget.limits,
                     continuation=continuing,
                 )
@@ -440,6 +444,7 @@ class RepairSession:
                 budget_key=budget_key,
                 model_calls=used["turns"] - before["turns"],
                 cost_usd=used["cost_usd"] - before["cost_usd"],
+                price_known=self._price_known,
                 seconds=used["seconds"] - before["seconds"],
             )
             self._event("session_end", **result)

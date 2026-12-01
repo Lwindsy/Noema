@@ -288,6 +288,11 @@ class FixState:
         return self._data == other._data
 
     @property
+    def directory(self):
+        """The directory containing the durable state and attempt artifacts."""
+        return self._directory
+
+    @property
     def task_id(self):
         return self._data["task_id"]
 

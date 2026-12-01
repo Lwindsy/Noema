@@ -1815,12 +1815,13 @@ class Agent:
                 "max_tokens": max_output if self._thinking_mode != "disabled" else 16384,
                 "system": _safe_utf8_text(self._system_prompt),
                 "tools": _sanitize_for_utf8(get_active_tool_definitions(self.tools)),
-                "messages": self._request_messages(_sanitize_for_utf8(self._anthropic_messages)),
+                "messages": _sanitize_for_utf8(self._anthropic_messages),
             }
             if self._prompt_cache_enabled:
                 _apply_anthropic_cache_breakpoints(create_params)
+            # Only stored history belongs to the reusable prefix. Append request-local data afterwards.
             create_params["messages"] = _with_runtime_guidance(
-                create_params["messages"], self._runtime_guidance, openai_format=False
+                self._request_messages(create_params["messages"]), self._runtime_guidance, openai_format=False
             )
             # Add thinking parameters to Anthropic requests when thinking mode is enabled.
             if self._thinking_mode  in ("adaptive", "enabled"):

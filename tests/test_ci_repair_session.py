@@ -90,7 +90,77 @@ def history(request, protocol):
     tail = messages[-1]
     assert tail["role"] == "user" and STATE_HEADING in json.dumps(tail)
     assert all(STATE_HEADING not in json.dumps(m) for m in messages[:-1])
+    if protocol == "anthropic":
+        # Compare stored content independent of the wire-only moving cache annotation.
+        logical = []
+        for msg in messages[:-1]:
+            content = msg["content"]
+            if isinstance(content, list):
+                content = [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
+                if len(content) == 1 and content[0]["type"] == "text":
+                    content = content[0]["text"]
+            logical.append(dict(role=msg["role"], content=content))
+        return logical
     return messages[:-1]
+
+
+def marked_history_prefix(request):
+    """Flatten actual wire blocks, retaining roles and the position of each breakpoint."""
+    assert request["system"] == [dict(type="text", text=SYSTEM_PROMPT, cache_control={"type": "ephemeral"})]
+    assert [i for i, t in enumerate(request["tools"]) if "cache_control" in t] == [len(request["tools"]) - 1]
+    assert request["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    blocks, marks = [], []
+    for msg in request["messages"]:
+        content = msg["content"]
+        if isinstance(content, str):
+            content = [dict(type="text", text=content)]
+        for block in content:
+            if "cache_control" in block:
+                assert block["cache_control"] == {"type": "ephemeral"}
+                marks.append(len(blocks))
+            blocks.append((msg["role"], {k: v for k, v in block.items() if k != "cache_control"}))
+    assert blocks[-1][1]["text"].startswith(STATE_HEADING)
+    assert marks == [len(blocks) - 2]
+    return blocks[: marks[0] + 1]
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_anthropic_previous_breakpoint_matches_next_wire_prefix(make_session, compress):
+    script = [
+        call("read_file", file_path="a.txt"),
+        call("read_file", file_path="b.txt"),
+        call("record_hypothesis", **H),
+        finish(),
+        call("read_file", file_path="b.txt"),
+        finish("give_up"),
+    ]
+    if compress:
+        script[1]["input_tokens"] = 90000
+    session, mock = make_session("anthropic", script, context_limits=ContextLimits(window_tokens=100000))
+    session.workspace.joinpath("a.txt").write_text("long tool evidence " * 100, encoding="utf-8")
+    assert session.run()["outcome"] == "submit" and len(mock.requests) == 4
+    assert session.continue_with("A gate requested another check.")["outcome"] == "give_up"
+    prefixes = [marked_history_prefix(request) for request in mock.requests]
+    hits = [old == new[: len(old)] for old, new in zip(prefixes, prefixes[1:])]
+    # Pair 1 -> 2 crosses the optional compression; pair 3 -> 4 crosses continue_with.
+    assert hits == [True, not compress, True, True, True]
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_price_provenance_and_state_directory(make_session, tmp_path, monkeypatch, known):
+    session, _ = make_session("openai", [finish("give_up")])
+    if known:
+        monkeypatch.setenv("NOEMA_PRICE_IN", "2")
+        monkeypatch.setenv("NOEMA_PRICE_OUT", "8")
+    assert session.state.directory == (tmp_path / "state").resolve()
+    with pytest.raises(AttributeError):
+        session.state.directory = tmp_path
+    result = session.run()
+    assert result["outcome"] == "give_up" and result["price_known"] is known
+    trace = rows(tmp_path / "trace.jsonl")
+    assert trace[0]["event"] == "session_start" and trace[0]["price_known"] is known
+    assert trace[-1]["price_known"] is known
+    assert result["cost_usd"] == estimate_cost("fixture-model", 100, 10)[0]
 
 
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
