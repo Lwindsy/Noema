@@ -285,6 +285,8 @@ def test_job_pages_and_redacted_metadata(repos):
             batch = [
                 check(
                     name=token,
+                    id=23,
+                    html_url="https://github.com/eval/demo/actions/runs/17/job/23?hidden=1",
                     conclusion="failure",
                     labels=["ubuntu-24.04"],
                     steps=[
@@ -306,6 +308,8 @@ def test_job_pages_and_redacted_metadata(repos):
         labels=["ubuntu-24.04"],
         failed_step="[REDACTED]",
         failed_step_number=2,
+        id=23,
+        html_url="https://github.com/eval/demo/actions/runs/17/job/23",
         created_at=None,
         started_at=None,
         completed_at=None,

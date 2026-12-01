@@ -422,6 +422,8 @@ def _evaluate(
                 (
                     "jobs",
                     (
+                        "id",
+                        "html_url",
                         "name",
                         "status",
                         "conclusion",
