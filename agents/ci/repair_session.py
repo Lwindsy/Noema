@@ -2,16 +2,14 @@
 
 import asyncio
 from dataclasses import dataclass
-import json
-import os
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from agents.agent import Agent, _get_context_windows
-from agents.pricing import estimate_cost, price_for
+from agents.agent import _get_context_windows
+from agents.pricing import price_for
 from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, render_dossier
-from .redact import redact_text
+from .session_runtime import ModelSession, UnattendedAgent, _json
 from .worktree_diff import worktree_patch
 
 
@@ -46,10 +44,6 @@ class ContextLimits:
             self.window_tokens is not None and self.window_tokens < 1
         ):
             raise ValueError("Invalid context window or compression threshold")
-
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
 def _tail(text, limit):
@@ -144,35 +138,16 @@ class _BudgetStop(Exception):
     pass
 
 
-class _RepairAgent(Agent):
+class _RepairAgent(UnattendedAgent):
     """Use Agent's streaming loops, tool message assembly and usage counters."""
 
     def __init__(self, session):
-        self.session = session
-        super().__init__(
-            model=session.model,
-            api_key=session._key,
-            custom_tools=session._definitions,
-            api_base=session._url if session.protocol == "openai" else None,
-            anthropic_base_url=session._url if session.protocol == "anthropic" else None,
-            custom_system_prompt=SYSTEM_PROMPT,
-            is_sub_agent=True,
-            retry_requests=False,
-            enable_mcp=False,
-        )
-        self._prompt_cache_enabled = session.prompt_cache
+        super().__init__(session, SYSTEM_PROMPT, session._definitions)
         if session._history is not None:
             if self.use_openai:
                 self._openai_messages = session._history
             else:
                 self._anthropic_messages = session._history
-
-    @property
-    def history(self):
-        return self._openai_messages if self.use_openai else self._anthropic_messages
-
-    def _emit_text(self, text):
-        pass
 
     def _run_compression_pipeline(self):
         s = self.session
@@ -185,50 +160,9 @@ class _RepairAgent(Agent):
         if max(size, self.last_input_token_count) >= window * s.limits.compression_fraction:
             _compact_process(self.history)
 
-    async def _check_and_compact(self):
-        pass
-
-    def _usage(self):
-        return (
-            self.total_input_tokens,
-            self.total_output_tokens,
-            self.total_cache_read_tokens,
-            self.total_cache_write_tokens,
-        )
-
     def _request_messages(self, messages):
-        s = self.session
-        s._check_limit()
-        self.before = self._usage()
-        s._request_start = s.clock()
-        s._inflight = True
-        return [*messages, {"role": "user", "content": self.block}]
-
-    async def _call_anthropic_stream(self, on_tool_block_complete=None):
-        # Ordered dispatch after accounting also prevents speculative host-tool execution.
-        return await super()._call_anthropic_stream(on_tool_block_complete=None)
-
-    def _model_response_recorded(self, stop_reason, message):
-        s = self.session
-        usage = tuple(after - before for after, before in zip(self._usage(), self.before))
-        cost, known = estimate_cost(s.model, *usage)
-        s._price_known = s._price_known and known
-        s._bill_call(cost)
-        if self.use_openai:
-            text = message.get("content") or ""
-            calls = []
-            for tc in message.get("tool_calls") or []:
-                function = tc["function"]
-                try:
-                    args = json.loads(function["arguments"])
-                except ValueError:
-                    args = {}
-                calls.append(dict(name=function["name"], input=args))
-        else:
-            blocks = message["content"]
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            calls = [dict(name=b["name"], input=b["input"]) for b in blocks if b["type"] == "tool_use"]
-        s._model_event(stop_reason, usage, cost, text, calls)
+        self.session._check_limit()
+        return [*super()._request_messages(messages), {"role": "user", "content": self.block}]
 
     async def _dispatch_tool_calls(self, calls, early_executions=None):
         s = self.session
@@ -263,7 +197,7 @@ class _RepairAgent(Agent):
         return results, None
 
 
-class RepairSession:
+class RepairSession(ModelSession):
     """Run a repair synchronously; continue a submitted conversation with gate feedback."""
 
     def __init__(
@@ -285,57 +219,25 @@ class RepairSession:
         clock=monotonic,
         prompt_cache=True,
     ):
-        if protocol not in ("anthropic", "openai") or not model or not api_base:
-            raise ValueError("Supply the model, protocol and API endpoint")
-        self._key = api_key or (os.getenv(api_key_env) if api_key_env else None)
-        if not self._key:
-            raise ValueError("Supply an API key or a configured credential environment variable")
-        self.state, self.tools, self.budget = state, tools, budget
+        super().__init__(
+            state=state,
+            model=model,
+            protocol=protocol,
+            api_base=api_base,
+            api_key=api_key,
+            api_key_env=api_key_env,
+            trace_path=trace_path,
+            clock=clock,
+            limits=context_limits or ContextLimits(),
+            prompt_cache=prompt_cache,
+            count_turns=True,
+        )
+        self.tools, self.budget = tools, budget
         self.workspace, self.base = Path(workspace).resolve(), base
-        self.model, self.protocol, self._url = model, protocol, api_base
-        self.trace_path = Path(trace_path) if trace_path is not None else None
-        self.skills_text, self.clock, self.prompt_cache = skills_text, clock, prompt_cache
-        self.limits = context_limits or ContextLimits()
+        self.skills_text = skills_text
         self._definitions = tools.definitions()
         self._history = self._outcome = None
-        self._calls = 0
         self._lock = Lock()
-
-    def _clean(self, text):
-        return redact_text(text.replace(self._key, "[REDACTED]"))[0]
-
-    def _trace_value(self, value):
-        if isinstance(value, str):
-            value = self._clean(value)
-        elif isinstance(value, list):
-            value = [self._trace_value(v) for v in value]
-        elif isinstance(value, dict):
-            value = {
-                self._clean(k): self._trace_value(v)
-                for k, v in value.items()
-                if k.lower().replace("-", "_")
-                not in {"headers", "request_headers", "authorization", "api_key", "x_api_key"}
-            }
-        text = value if isinstance(value, str) else _json(value)
-        if len(text) > self.limits.trace_chars:
-            marker = " [truncated]"
-            return text[: self.limits.trace_chars - len(marker)] + marker
-        return value
-
-    def _event(self, event, **fields):
-        if self.trace_path is None:
-            return
-        row = dict(event=event, **{k: self._trace_value(v) for k, v in fields.items()})
-        self.trace_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.trace_path.open("a", encoding="utf-8", newline="\n") as out:
-            out.write(_json(row) + "\n")
-
-    def _charge_time(self, **usage):
-        now = self.clock()
-        seconds = max(0.0, now - self._cursor)
-        if seconds or usage:
-            self.state.charge(seconds=seconds, **usage)
-        self._cursor = now
 
     def _check_limit(self):
         used = self.state.budget_used
@@ -347,26 +249,6 @@ class RepairSession:
             self._charge_time()
             raise _BudgetStop(key)
 
-    def _bill_call(self, cost):
-        self._inflight = False
-        self._charge_time(turns=1, cost_usd=cost)
-        self._calls += 1
-
-    def _model_event(self, stop, usage, cost, text, calls):
-        self._event(
-            "model_call",
-            number=self._calls,
-            input_tokens=usage[0],
-            output_tokens=usage[1],
-            cache_read_tokens=usage[2],
-            cache_write_tokens=usage[3],
-            cost_usd=cost,
-            seconds=self.clock() - self._request_start,
-            stop_reason=stop,
-            text=text,
-            tool_calls=calls,
-        )
-
     async def _conversation(self, message):
         agent = _RepairAgent(self)
         try:
@@ -377,8 +259,7 @@ class RepairSession:
             return "no_finish", "The model ended its turn twice without calling finish."
         finally:
             self._history = agent.history
-            client = agent._openai_client if agent.use_openai else agent._anthropic_client
-            await client.close()
+            await agent.close_client()
 
     def _round(self, feedback, *, continuing):
         empty = dict(
@@ -433,9 +314,7 @@ class RepairSession:
                     "error",
                     "The repair session could not complete its model or tool operation.",
                 )
-                if self._inflight:
-                    self._bill_call(0.0)
-                    self._model_event("error", (0, 0, 0, 0), 0.0, "", [])
+                self._failed_request()
             self._outcome = outcome
             used = self.state.budget_used
             result = dict(
