@@ -4,7 +4,8 @@ from collections import Counter
 import re
 
 
-_PATH_IN_LINE = re.compile(r"(?P<public></[A-Za-z][\w:-]*>|/v1/(?:chat/completions|messages)(?=$|[\s.,;]))|"
+_PATH_IN_LINE = re.compile(r"(?P<public></[A-Za-z][\w:-]*>|/v1/[a-z_]+(?:/[a-z_]+)*/?"
+                           r"""(?=$|\s|[.,;:'")\]]+(?=\s|$)))|"""
                            r"(?:[A-Za-z]:[\\/]|\\\\|(?<![\w/.~-])/(?!/)).*")
 
 

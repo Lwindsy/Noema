@@ -168,6 +168,8 @@ def test_enforced_triage_avoids_session(trial, monkeypatch):
 @pytest.mark.parametrize("role,protocol", [("repair", "openai"), ("review", "anthropic")])
 def test_model_error_reaches_task_reason(trial, env, role, protocol):
     _, cfg, out, _, run, key = trial
+    message = ("Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. "
+               "To use function tools, use /v1/responses or set reasoning_effort to 'none'.")
     script = [call("read_file", file_path="a.txt"),
               call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
                    expected_scope=["a.txt"]),
@@ -177,7 +179,7 @@ def test_model_error_reaches_task_reason(trial, env, role, protocol):
         def _handler(self):
             class Handler(super()._handler()):
                 def _openai(self, req):
-                    self._json(400, {"error": {"message": "Unsupported tools in /v1/chat/completions " + key}})
+                    self._json(400, {"error": {"message": message + " " + key}})
                 _anthropic = _openai
             return Handler
     bad = Broken([]).start()
@@ -186,8 +188,11 @@ def test_model_error_reaches_task_reason(trial, env, role, protocol):
         cfg[role].update(protocol=protocol, api_base=bad.openai_base if protocol == "openai" else bad.anthropic_base)
         result = run()
         assert result["verdict"] == "error" and "HTTP 400" in result["reason"]
-        assert "BadRequestError" in result["reason"] and "Unsupported tools in /v1/chat/completions" in result["reason"]
-        assert key not in json.dumps(result) + (out / "trace.jsonl").read_text(encoding="utf-8")
+        trace = (out / "trace.jsonl").read_text(encoding="utf-8")
+        event, = [r for r in map(json.loads, trace.splitlines()) if r.get("stop_reason") == "error"]
+        assert event["message"] == message + " [REDACTED]"
+        assert result["reason"] == f"BadRequestError (HTTP 400): {event['message']}"
+        assert key not in json.dumps(result) + trace
     finally:
         bad.stop()
         bad._server.server_close()
