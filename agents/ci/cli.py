@@ -9,7 +9,7 @@ from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha25
 from .dossier import build_dossier, render_dossier
 from .dossier_render import DEFAULT_MAX_TOKENS
 from .task import read_tasks
-from . import eval_forks, pilot
+from . import eval_forks, pilot, validity
 from .adapters import get_adapter
 from .policy import check_policy
 from .triage import route, triage
@@ -41,6 +41,7 @@ def main(argv: list[str]) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     eval_forks.register_cli(commands)
     pilot.register_cli(commands)
+    validity.register_cli(commands)
     policy = commands.add_parser("policy", help="Check proposed changes against CI repair rules")
     policy.add_argument("--workspace", type=Path, required=True)
     policy.add_argument("--base", required=True)
@@ -73,6 +74,9 @@ def main(argv: list[str]) -> int:
             return eval_forks.run_cli(args)
         if args.command == "pilot":
             return pilot.run_cli(args)
+        if args.command == "validity":
+            (validity.run if args.action == "run" else validity.report)(args)
+            return 0
         if args.command == "dossier":
             data = _load_dossier(args)
             if args.json:

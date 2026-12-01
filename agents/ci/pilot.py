@@ -275,8 +275,8 @@ def _prepare(task, root, owned, row, checkout_timeout, reference):
     return patch, patch_error, failure
 
 
-def _fetch_fix(task, work, row, timeout):
-    if task.split != "dev":
+def _fetch_fix(task, work, row, timeout, *, validity_only=False):
+    if task.split != "dev" and not (validity_only and task.split == "test"):
         raise ValueError("Reference commits require a development task")
     fix = task.reference_fix_sha
     row.update(commit_available=False, commit_file_count=None, commit_touches_workflows=None)
@@ -295,14 +295,24 @@ def _fetch_fix(task, work, row, timeout):
             ok=None,
         )
         if fetch.returncode:
+            if validity_only and re.search(
+                r"could not resolve|failed to connect|connection (?:reset|timed out)|"
+                r"returned error: (?:408|429|5\d\d)|early eof|remote end hung up",
+                fetch.stderr.lower(),
+            ):
+                return dict(verdict="api_error", reason="reference_transport")
             return dict(verdict="reference_unavailable", message="Reference commit fetch failed")
     except (OSError, RuntimeError) as exc:
+        if validity_only and isinstance(exc, (WorkspaceTimeoutError, TimeoutError)):
+            return dict(verdict="timeout", reason="reference_fetch")
         return dict(
             verdict="reference_unavailable",
             error_type=type(exc).__name__,
             message="Reference commit fetch failed",
         )
     row["commit_available"] = True
+    if validity_only:
+        return None
     paths = _git(
         work,
         "diff",
@@ -326,6 +336,13 @@ def _fetch_fix(task, work, row, timeout):
 
 def _restore(work, sha):
     _git(work, "restore", "--source=" + sha, "--staged", "--worktree", "--", ".", offline=True)
+
+
+def _materialize_validity_fix(task, work, timeout):
+    failure = _fetch_fix(task, work, {}, timeout, validity_only=True)
+    if failure is None:
+        _restore(work, task.reference_fix_sha)
+    return failure
 
 
 def _compare_patch(task, work, patch):
@@ -471,11 +488,13 @@ def _append_row(path, row):
         os.fsync(out.fileno())
 
 
-def _latest(path, *, recover=False, field="verdict"):
+def _latest(path, *, recover=False, field="verdict", choices=None, live=False):
     latest = {}
     with path.open("a+b" if recover else "rb") as stream:
         stream.seek(0)
         for number, raw in enumerate(iter(stream.readline, b""), 1):
+            if live and not raw.endswith(b"\n"):
+                break
             try:
                 row = json.loads(raw)
             except (ValueError, UnicodeError):
@@ -483,7 +502,8 @@ def _latest(path, *, recover=False, field="verdict"):
                     stream.truncate(stream.tell() - len(raw))
                     break
                 raise ValueError(f"Invalid pilot result on line {number}") from None
-            if row.get(field) not in (VERDICTS if field == "verdict" else PREFLIGHT_STATUSES):
+            allowed = choices if choices is not None else (VERDICTS if field == "verdict" else PREFLIGHT_STATUSES)
+            if row.get(field) not in allowed:
                 raise ValueError(f"Invalid pilot {field} on line {number}")
             latest[row["task_id"]] = row
             if recover and not raw.endswith(b"\n"):
@@ -966,6 +986,14 @@ def reattach(results_dir, *, verdicts=None, workers=4, interval=30, token_env=EV
     return path
 
 
+def _mapped_job_name(name, mapping):
+    if not mapping:
+        return name
+    pattern = "|".join(re.escape(key) for key in sorted(mapping, key=len, reverse=True))
+    return re.sub(r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])",
+                  lambda match: mapping[match[0].casefold()], name, flags=re.I)
+
+
 def _job_comparison(originals, arm, mapping):
     states = {}
     jobs = arm.get("jobs") if arm else None
@@ -973,15 +1001,7 @@ def _job_comparison(originals, arm, mapping):
     unmatched = "unknown" if jobs is None or len(named_jobs) != len(jobs) else "missing"
     for original in originals:
         name = original["job_name"]
-        expected = name
-        if mapping:
-            pattern = "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
-            expected = re.sub(
-                r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])",
-                lambda m: mapping[m[0].casefold()],
-                name,
-                flags=re.I,
-            )
+        expected = _mapped_job_name(name, mapping)
         matches = [j for j in named_jobs if j["name"] == expected]
         if not matches and expected != name:
             matches = [j for j in named_jobs if j["name"] == name]
@@ -997,11 +1017,10 @@ def _job_comparison(originals, arm, mapping):
                 outcomes.add("passes")
             elif conclusion in {"failure", "timed_out"}:
                 step = job.get("failed_step")
-                outcomes.add(
-                    ("reproduced" if step in original["steps"] else "fails_elsewhere")
-                    if step and step != "[REDACTED]" and original["steps"]
-                    else "unknown"
-                )
+                if step and step != "[REDACTED]" and original["steps"]:
+                    outcomes.add("reproduced" if step in original["steps"] else "fails_elsewhere")
+                else:
+                    outcomes.add("unknown")
             else:
                 outcomes.add("unknown")
         states[name] = outcomes.pop() if len(outcomes) == 1 else "unknown"

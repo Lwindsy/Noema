@@ -179,6 +179,7 @@ class GitHubAPI:
         sleep=time.sleep,
         max_retries=3,
         max_wait=300,
+        quota=None,
     ):
         if via_gh and token:
             raise ValueError("gh uses its own login")
@@ -187,6 +188,7 @@ class GitHubAPI:
         self.exchange = exchange or (_gh_exchange if via_gh else _exchange)
         self.clock, self.sleep = clock, sleep
         self.max_retries, self.max_wait = max_retries, max_wait
+        self.quota = quota
 
     @property
     def authenticated(self):
@@ -202,6 +204,8 @@ class GitHubAPI:
             raise ValueError("Expected a GitHub API path")
         waited = retries = redirects = 0
         while True:
+            if self.quota is not None:
+                self.quota.wait(self.clock, self.sleep)
             remaining = 30 if deadline is None else min(30, deadline - self.clock())
             if remaining <= 0:
                 raise TimeoutError("GitHub request deadline reached")
@@ -214,9 +218,11 @@ class GitHubAPI:
             except (OSError, HTTPException, ValueError, RuntimeError):
                 # Transport diagnostics can carry authorization headers or response bodies.
                 raise APIError(0, path) from None
+            h = {k.lower(): v for k, v in headers.items()}
+            if self.quota is not None:
+                self.quota.update(h, self.clock())
             if 200 <= status < 300:
                 return body
-            h = {k.lower(): v for k, v in headers.items()}
             if status in (301, 302, 303, 307, 308):
                 destination = _redirect_path(path, h.get("location"))
                 if self.via_gh or method != "GET" or destination is None or redirects >= 3:

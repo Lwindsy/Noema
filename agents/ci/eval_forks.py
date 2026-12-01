@@ -68,7 +68,7 @@ def plan_forks(tasks, api, org=DEFAULT_ORG):
         try:
             state = _state(api, target, group["source"])
         except (APIError, KeyError, ValueError) as exc:
-            unavailable.extend(dict(t, reason=str(exc)) for t in group["tasks"])
+            unavailable.extend(dict(t, source=group["source"], target=target, reason=str(exc)) for t in group["tasks"])
             continue
         forks.append(dict(group, target=target, state=state, renamed=target_name != name))
     return dict(org=org, forks=forks, unavailable=unavailable)
