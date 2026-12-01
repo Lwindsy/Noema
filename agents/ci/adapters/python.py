@@ -22,8 +22,13 @@ _RULES = (
                              r"(?<=distribution found for )|(?<=satisfies the requirement )|"
                              r"(?<=building wheel for )|(?<=::))" + _NAME, re.I), "<NAME>"),
 )
-_SKIPS = tuple(("pytest", ".", "mark", ".", name) for name in ("skip", "skipif", "xfail")) + (
-    ("pytest", ".", "skip", "("),
+_SKIPS = (
+    *(("pytest", ".", "mark", ".", name) for name in ("skip", "skipif", "xfail")),
+    *(("mark", ".", name) for name in ("skip", "skipif", "xfail")),
+    *(("pytest", ".", name, "(") for name in ("skip", "xfail", "importorskip")),
+    *(("unittest", ".", name) for name in ("skip", "skipIf", "skipUnless", "expectedFailure", "SkipTest")),
+    ("self", ".", "skipTest", "("),
+    ("__test__", "=", "False"),
 )
 _LINT = re.compile(r"^(.+?):(\d+):(\d+):\s*([A-Z]+\d{2,4})\s+(.*)$")
 _MYPY = re.compile(r"^(.+?\.pyi?):(\d+)(?::\d+)?:\s*error:\s*(.+)$")
@@ -103,7 +108,7 @@ def _skip_matches(source, patterns):
         for pattern in patterns:
             if tuple(tokens[index:index + len(pattern)]) != pattern:
                 continue
-            if index and token == "pytest" and tokens[index - 1] == ".":
+            if index and tokens[index - 1] == "." and token in {"pytest", "mark", "unittest", "self", "__test__"}:
                 continue
             yield "".join(pattern), line
 
