@@ -25,6 +25,8 @@ NODE = "test_app.py::test_value"
 LINT = "app.py:3:1: F401 'os' imported but unused"
 ARCHIVED = "core.py:4:1: F821 undefined name 'x'\n" + LINT
 OFFLINE_PIP = "ERROR: Could not find a version that satisfies the requirement ci-probe"
+WEBUI_F821 = "webui.py:28:12: F821 Undefined name `cmd_opts`"
+RUFF_LOG = "##[group]Run ruff check .\n##[endgroup]\n" + WEBUI_F821
 
 
 def local_config():
@@ -139,6 +141,9 @@ def test_prepare_states_and_prompt(trial, status):
 
 
 @pytest.mark.parametrize("log,diagnostics,codes,matches,status", [
+    (RUFF_LOG, [WEBUI_F821] * 2, [1, 1], [True, True], "reproduced"),
+    (RUFF_LOG, [WEBUI_F821.replace("F821", "F822")] * 2, [1, 1], [False, False], "not_reproduced"),
+    (RUFF_LOG, [WEBUI_F821.replace("Undefined name", "Different message")] * 2, [1, 1], [False, False], "not_reproduced"),
     (ARCHIVED, [LINT, LINT], [1, 1], [True, True], "reproduced"),
     (ARCHIVED, [OFFLINE_PIP, OFFLINE_PIP], [1, 1], [False, False], "not_reproduced"),
     (ARCHIVED, [LINT, OFFLINE_PIP], [1, 1], [True, False], "not_reproduced"),
@@ -152,7 +157,7 @@ def test_reproduction_matches_dossier_on_both_runs(trial, log, diagnostics, code
     runs = env.record["reproduction"]
     assert [r["exit_code"] for r in runs] == codes
     assert [r["signature_matched"] for r in runs] == matches
-    assert all(LINT not in r["output"] and OFFLINE_PIP not in r["output"] for r in runs)
+    assert all(diagnostic not in run["output"] for diagnostic, run in zip(diagnostics, runs))
     assert env.record["status"] == status
     if not all(matches):
         assert ("did not match" if log else "no error signature") in env.record["notes"][-1]

@@ -28,6 +28,11 @@ class ProxyCleanupError(DockerError):
     pass
 
 
+def _diagnostic_keys(errors):
+    """Compare the error code and normalized message across different tool labels."""
+    return {key for error in errors if (key := (error.get("signature") or "").partition("::")[2])}
+
+
 @contextmanager
 def wayback(backend, env):
     _ensure_image(WAYBACK, backend.pull_timeout)
@@ -146,7 +151,7 @@ class LocalEnvironment:
         self.base_view = Path(self.snapshot.name) / "base"
         shutil.copytree(work, self.base_view, symlinks=True)
         self.repro = self._command(self.spec["repro_command"], self.spec["repro_env"], self.spec["repro_working_directory"])
-        signatures = {e["signature"] for e in dossier["errors"] if e.get("signature")}
+        signatures = _diagnostic_keys(dossier["errors"])
         runs = self.record["reproduction"]
         for _ in range(2):
             with _view(work, self.base_view):
@@ -175,7 +180,7 @@ class LocalEnvironment:
         observation = dict(exit_code=code, seconds=seconds, output=output[-4000:])
         if signatures is not None:
             errors = self.adapter.extract_errors(clean_log(output)) if signatures and code is not None else []
-            observation["signature_matched"] = any(error["signature"] in signatures for error in errors)
+            observation["signature_matched"] = not signatures.isdisjoint(_diagnostic_keys(errors))
         return observation
 
     def prompt(self):
