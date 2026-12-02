@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from agents.ci import task_runner as runner
-from agents.ci import local_env
+from agents.ci import local_env, outer_gate
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_state import BUDGET_KEYS
 from agents.ci.github_api import DEFAULT_ORG
@@ -49,6 +49,8 @@ def test_required_fields(section, fields):
     {"inner": {"kind": "real", "reason": "test"}}, {"budget": dict.fromkeys(BUDGET_KEYS)},
     {"workers": False}, {"total_cost_usd": float("inf")}, {"outer": {"kind": "none", "token": "x"}},
     {"triage": {"model": "x"}}, {"max_rounds": -1},
+    *({"learning": {"ci_passes": value}} for value in (0, 3, True, 2.0, "2", None)),
+    {"learning": None}, {"learning": {}}, {"learning": {"ci_passes": 2, "unknown": 1}},
     {"repair": configuration()["repair"] | {"api_base": "https://u:pass@example.com"}},
     {"repair": configuration()["repair"] | {"api_key_env": "sk-fixture"}},
 ])
@@ -99,7 +101,13 @@ def trial(tmp_path, env, monkeypatch):
     return record, cfg, out, work, run, key
 
 
-def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("passes", "second", "confirmed", "count"), [
+    (None, None, "not_run", 1), (1, None, "not_run", 1), (2, "passed", "pass", 2),
+    (2, "failed", "fail", 1), (2, "no_signal", "infra", 1), (2, "exception", "infra", 1),
+    (2, None, "infra", 1),
+])
+def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, monkeypatch,
+                                                             passes, second, confirmed, count):
     record, cfg, out, work, run, key = trial
     fork = DEFAULT_ORG + "/private-eval-target"
     plan = tmp_path / "forks.json"
@@ -108,18 +116,38 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
     (tmp_path / "workflows" / "fixture.yml").write_text("jobs: {}", encoding="utf-8")
     (tmp_path / "oracle" / "fixture.json").write_text("PRIVATE_ORACLE_DIFF", encoding="utf-8")
     cfg["outer"] = dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN")
+    if passes is not None:
+        cfg["learning"] = {"ci_passes": passes}
+    cfg["budget"]["outer_ci_runs"] = 1
     monkeypatch.setenv("FIXTURE_TOKEN", "private-outer-credential")
     forbidden = [record.reference_fix_sha, "PRIVATE_ORACLE_DIFF", fork, "EVAL_RUN_CANARY", key, "private-outer-credential"]
 
-    def observe(workspace, base, state, attempt):
-        assert state.directory == out and not out.is_relative_to(workspace)
+    now, pushes = [100], []
+    monkeypatch.setattr(runner, "monotonic", lambda: now[0])
+
+    def observe(task, workspace, workflow, target, run_id, **options):
+        assert task == record and workflow == "jobs: {}" and target == fork
+        assert not out.is_relative_to(workspace)
         assert work in workspace.parents and (workspace / "a.txt").read_text() == "fixed\n"
         for path in workspace.rglob("*"):
             if path.is_file():
                 assert not any(v.encode() in path.read_bytes() for v in forbidden)
-        return dict(status="pass", wait_seconds=1, run=dict(repo=fork, link="EVAL_RUN_CANARY", secret=key))
+        assert "ubuntu-latest" in options["runner_map"] and options["early_failure"] is False
+        pushes.append(run_id)
+        if len(pushes) == 1:
+            now[0] += 5
+            verdict = "passed"
+        else:
+            assert json.loads((out / "outer_clock.json").read_bytes()) == [5, 105]
+            now[0] += 120
+            if second == "exception":
+                raise RuntimeError(f"Confirmation unavailable {key}")
+            if second is None:
+                return None
+            verdict = second
+        return dict(verdict=verdict, repo=fork, link="EVAL_RUN_CANARY", secret=key, elapsed_seconds=5)
 
-    monkeypatch.setattr(runner, "make_outer_gate", lambda *a, **kw: observe)
+    monkeypatch.setattr(outer_gate, "run_outer_loop", observe)
     script = [
         call("read_file", file_path="a.txt"),
         call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
@@ -133,6 +161,15 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
         result = run()
         assert result["verdict"] == "fixed", result["reason"]
         assert result["gates"] == dict(policy="pass", inner="skipped", review="pass", outer="pass")
+        assert result["reason"] == "All required gates accepted the candidate."
+        assert (result["ci_passes"], result["confirm"]) == (count, confirmed)
+        assert result["outer_ci_runs"] == 1 and result["outer_wait_seconds"] == 5
+        assert json.loads((out / "state.json").read_bytes())["budget_used"]["outer_ci_runs"] == 1
+        assert result["wall_seconds"] == 5 and result["confirm_seconds"] == (120 if passes == 2 else 0)
+        if confirmed in ("fail", "infra"):
+            assert result["confirm_reason"]
+        else:
+            assert "confirm_reason" not in result
         assert result["model_calls"] == len(script) and result["triage"]["category"] == "unknown"
         assert result["usage"]["cost_usd"] > 0 and result["rounds"] == 1
         assert result["cleanup_errors"] == [] and list(work.iterdir()) == []
@@ -146,9 +183,15 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
             if path.is_file():
                 blocked = forbidden if path.name != "outer_runs.jsonl" else [key, "private-outer-credential"]
                 assert not any(v.encode() in path.read_bytes() for v in blocked), path.name
-        observation = json.loads((out / "outer_runs.jsonl").read_bytes())
+        observations = list(map(json.loads, (out / "outer_runs.jsonl").read_text().splitlines()))
+        assert len(pushes) == len(set(pushes)) == len(observations) == (2 if passes == 2 else 1)
+        observation = observations[0]
         assert observation["round"] == 1 and observation["run"]["repo"] == fork
         assert observation["run"]["link"] == "EVAL_RUN_CANARY"
+        if passes == 2:
+            assert observations[1]["round"] == "confirm" and "-confirm-" in pushes[1]
+            assert observations[1]["run"]["verdict"] == (second if second not in (None, "exception") else "infra")
+            assert json.loads((out / "outer_clock.json").read_bytes()) == [125, None]
     finally:
         mock.stop()
         mock._server.server_close()
@@ -157,10 +200,13 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
 def test_enforced_triage_avoids_session(trial, monkeypatch):
     _, cfg, out, _, run, _ = trial
     cfg["triage_gate"] = "enforce"
+    cfg["learning"] = {"ci_passes": 2}
     session = Mock(side_effect=AssertionError)
     monkeypatch.setattr(runner, "RepairSession", session)
     result = run()
     assert result["triage_blocked"] and result["verdict"] == "gave_up" and "unknown" in result["reason"]
+    assert (result["ci_passes"], result["confirm"], result["confirm_seconds"]) == (0, "not_run", 0)
+    assert not (out / "outer_runs.jsonl").exists()
     assert result["usage"]["cost_usd"] == 0 and not (out / "state.json").exists()
     session.assert_not_called()
 
@@ -262,6 +308,7 @@ def test_describe_error_without_traceback(monkeypatch):
 
 def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(trial, monkeypatch):
     _, cfg, out, work, run, key = trial
+    cfg["learning"] = {"ci_passes": 2}
     cfg["backend"] = dict(kind="docker", image="fixture", network="setup")
     docker = Mock()
     docker.return_value.cleanup.side_effect = RuntimeError(key)
@@ -288,6 +335,7 @@ def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(t
     assert json.loads((out / "local_env.json").read_bytes())["reason"] == cfg["inner"]["reason"]
     docker.return_value.cleanup.assert_called_once_with(docker.return_value.prepare.return_value)
     assert result["verdict"] == "gave_up" and result["cleanup_errors"] == ["Container cleanup failed."]
+    assert result["ci_passes"] == 0 and result["confirm"] == "not_run"
     assert not list(work.iterdir())
 
 
