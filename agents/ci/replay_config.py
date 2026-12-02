@@ -50,7 +50,10 @@ def validate_config(data):
                        task_timeout_seconds=positive, triage_gate=lambda x: x in ("enforce", "record"),
                        review_gate=lambda x: x in ("enforce", "record"),
                        inner=obj, backend=obj, outer=obj),
-            dict(triage=lambda x: x is None or obj(x), allow_test=lambda x: type(x) is bool, task_file=_text))
+            dict(triage=lambda x: x is None or obj(x), allow_test=lambda x: type(x) is bool, task_file=_text,
+                 learning=obj))
+    if "learning" in data:
+        _fields(data["learning"], dict(ci_passes=lambda x: type(x) is int and x in (1, 2)))
     for role in ("repair", "review", "triage"):
         if data.get(role) is not None:
             _fields(data[role], dict(model=_text, protocol=lambda x: x in ("openai", "anthropic"),

@@ -149,8 +149,8 @@ def make_outer_gate(task, eval_repo, workflow_text, *, arm, org=DEFAULT_ORG, tok
     fetch = fetch_log or job_log
 
     def outer(workspace, base, state, attempt):
-        if base != task.failed_sha or type(attempt) is not int or attempt < 1:
-            raise ValueError("Expected the task's failed commit and a positive repair round")
+        if base != task.failed_sha or (attempt != "confirm" and (type(attempt) is not int or attempt < 1)):
+            raise ValueError("Expected the task's failed commit and a positive repair round or 'confirm'")
         run_id = f"{arm}-{attempt}-{uuid4().hex}"
         token = role_token(token_env, forbidden=ADMIN_ENV)
         client = api if api is not None else GitHubAPI(token)

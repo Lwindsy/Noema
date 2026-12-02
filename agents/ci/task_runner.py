@@ -71,6 +71,10 @@ def _outer(task, config, root, out, clean, target):
     gate = make_outer_gate(task, target, workflow, arm=config["arm"], **options)
     elapsed = 0.0
 
+    def record(attempt, run):
+        with (out / "outer_runs.jsonl").open("a", encoding="utf-8") as records:
+            records.write(json.dumps(dict(round=attempt, run=clean_fields(run, clean))) + "\n")
+
     def observe(work, base, state, attempt):
         nonlocal elapsed
         start = monotonic()
@@ -78,16 +82,36 @@ def _outer(task, config, root, out, clean, target):
         try:
             response = gate(work, base, state, attempt)
             run = response.pop("run")
-            with (out / "outer_runs.jsonl").open("a", encoding="utf-8") as records:
-                records.write(json.dumps(dict(round=attempt, run=clean_fields(run, clean))) + "\n")
+            if attempt == "confirm" and (not isinstance(run, dict) or not run.get("verdict")):
+                raise ValueError("Confirmation returned no CI result.")
+            record(attempt, run)
             return response
-        except Exception:
-            return dict(status="infra", reason="Outer CI observation failed.", wait_seconds=monotonic() - start)
+        except Exception as exc:
+            reason = "Outer CI observation failed."
+            if attempt == "confirm":
+                reason = describe_error(exc, clean)
+                record(attempt, dict(verdict="infra", reason=reason))
+            return dict(status="infra", reason=reason, wait_seconds=monotonic() - start)
         finally:
             elapsed += monotonic() - start
             save(out / "outer_clock.json", [elapsed, None])
 
     return observe
+
+
+def _confirm(result, outer, work, base, state, clean):
+    start = monotonic()
+    try:
+        response = outer(work, base, state, "confirm")
+        status = response["status"]
+        if status not in ("pass", "fail", "infra"):
+            raise ValueError("Unknown CI confirmation status")
+        if status != "pass":
+            result["confirm_reason"] = clean(response.get("reason") or "CI confirmation did not pass.")
+    except Exception as exc:
+        status = "infra"
+        result["confirm_reason"] = describe_error(exc, clean)
+    result.update(ci_passes=2 if status == "pass" else 1, confirm=status, confirm_seconds=monotonic() - start)
 
 
 def finish_result(result, out, start, cleanup):
@@ -116,7 +140,10 @@ def finish_result(result, out, start, cleanup):
                     unknown.add(event["model"])
                 if event["event"] == "flow_gate":
                     gates[event["gate"], event["status"]] += 1
-    result.update(wall_seconds=monotonic() - start, model_calls=calls, cleanup_errors=cleanup,
+    result.setdefault("ci_passes", int(result["verdict"] == "fixed"))
+    result.setdefault("confirm", "not_run")
+    result.setdefault("confirm_seconds", 0.0)
+    result.update(wall_seconds=monotonic() - start - result["confirm_seconds"], model_calls=calls, cleanup_errors=cleanup,
                   triage_blocked=result.get("triage_blocked", False), unknown_prices=sorted(unknown),
                   gate_counts={gate: {s: gates[gate, s] for s in ("fail", "error")} for gate in result["gates"]})
     if result["verdict"] == "error" and (out / "state.json").exists():
@@ -185,6 +212,8 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
                              session=session, workspace=work, base=task.failed_sha, adapter=adapter, gates=gates,
                              budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False,
                              review_gate=config["review_gate"])
+            if result["verdict"] == "fixed" and config.get("learning", {}).get("ci_passes") == 2:
+                _confirm(result, gates["outer"], work, task.failed_sha, state, clean)
     except Exception as exc:
         result["reason"] = describe_error(exc, clean)
     finally:
