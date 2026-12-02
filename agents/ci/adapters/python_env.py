@@ -4,8 +4,9 @@ from pathlib import Path
 import re
 import shlex
 
-from ..job_identity import _EXPRESSION, _parse_workflow, render_value
-from ..repro.docker import DEFAULT_IMAGE
+from ..actions_expression import UNKNOWN, _TOKEN, evaluate, scalar, truth
+from ..job_identity import _EXPRESSION, _contexts, _parse_workflow, evaluate_condition, render_value
+from ..repro.docker import DEFAULT_IMAGE, WORKDIR
 from .python_policy import tomllib
 
 
@@ -50,6 +51,8 @@ def _install(package, version):
 
 def _uv(inputs, repo):
     directory = inputs.pop("working-directory", ".") or "."
+    if directory == WORKDIR or directory.startswith(WORKDIR + "/"):
+        directory = directory[len(WORKDIR):].lstrip("/") or "."
     if Path(directory).is_absolute() or ".." in Path(directory).parts:
         raise ValueError("unsupported input: working-directory")
     versions = inputs.pop("version", "")
@@ -221,21 +224,48 @@ def env_spec(workflow, repo):
     job, matrix = workflow["job"], workflow["matrix"]
     root, end = workflow["workflow"], workflow["step_index"]
 
+    github = {"workspace": WORKDIR}
+
     def private_secrets(expression):
-        return [s for s in re.findall(r"\bsecrets\.([\w-]+)", expression, re.I) if s.upper() != "GITHUB_TOKEN"]
+        tokens = _TOKEN.findall(expression)
+        for i, token in enumerate(tokens):
+            if token.lower() != "secrets" or (i and tokens[i - 1] == "."):
+                continue
+            tail = tokens[i + 1:i + 4]
+            if len(tail) >= 2 and tail[0] == ".":
+                key = tail[1]
+            elif len(tail) == 3 and tail[0] == "[" and tail[2] == "]" and tail[1].startswith("'"):
+                key = tail[1][1:-1]
+            else:
+                continue
+            if re.fullmatch(r"[\w-]+", key) and key.upper() != "GITHUB_TOKEN":
+                yield key
+
+    def composite_context(env, bindings):
+        inputs, action_path = bindings
+        contexts = _contexts(matrix, env, "Linux", dict(github, action_path=action_path))
+        return dict(contexts, inputs=inputs)
 
     def resolve(value, env, *, version=False, bindings=None):
         if isinstance(value, dict):
             return {k: resolve(v, env, bindings=bindings) for k, v in value.items()}
         if isinstance(value, list):
             return [resolve(v, env, bindings=bindings) for v in value]
-        if bindings is not None and isinstance(value, str):
-            value = _EXPRESSION.sub(lambda m: bindings.get(m[0][3:-2].strip(), m[0]), value)
-        for expression in _EXPRESSION.findall(str(value)):
-            blockers.extend(f"secret: {s}" for s in private_secrets(expression))
-        text = render_value(value, matrix, env, runner_os="Linux")
+        if bindings is None:
+            text = render_value(value, matrix, env, runner_os="Linux", github=github)
+        else:
+            contexts = composite_context(env, bindings)
+
+            def replace(match):
+                result = scalar(evaluate(match[0][3:-2], contexts))
+                return match[0] if result is UNKNOWN else result
+
+            text = _EXPRESSION.sub(replace, scalar(value))
         for expression in _EXPRESSION.findall(text):
-            if not private_secrets(expression) and not version:
+            secrets = list(private_secrets(expression))
+            if secrets:
+                blockers.extend(f"secret: {s}" for s in secrets)
+            elif not version:
                 blockers.append(f"unresolved expression: {expression}")
         return text
 
@@ -257,10 +287,61 @@ def env_spec(workflow, repo):
     defaults = {**root.get("defaults", {}).get("run", {}), **job.get("defaults", {}).get("run", {})}
     exports = {}
 
-    def process(step, failed, inherited, bindings, depth):
-        scoped = inherited | resolve(step.get("env", {}), env | exports | inherited, bindings=bindings)
+    def expand(step, observed_failure, inherited, bindings, depth):
+        scope = env | exports | inherited
+        if "if" in step and not observed_failure:
+            expr = step["if"]
+            if bindings is None or not isinstance(expr, str):
+                active = evaluate_condition(expr, matrix=matrix, env=scope, github=github)
+            else:
+                body = expr.strip()
+                if _EXPRESSION.fullmatch(body):
+                    body = body[3:-2]
+                active = truth(evaluate(body, composite_context(scope, bindings), before_failure=True))
+            if active is not True:
+                if active is not False:
+                    blockers.append("conditional step")
+                    blockers.extend(f"secret: {s}" for s in private_secrets(str(expr)))
+                return
+        uses = step.get("uses", "")
+        action = uses.partition("@")[0].lower()
+        step_env = step.get("env", {})
+        if not isinstance(step_env, dict):
+            blockers.append("unresolved expression: " + str(step_env))
+            return
+        if not observed_failure and action in _SKIP:
+            return
+        scoped = inherited | resolve(step_env, scope, bindings=bindings)
         overrides = exports | scoped
         scope = env | overrides
+        if uses.startswith("./"):
+            label = f"{'failed' if observed_failure else 'setup'} action: {uses}"
+            try:
+                if depth >= 8:
+                    raise ValueError("composite depth limit")
+                declared, steps = _composite(repo, uses)
+                if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+                    raise ValueError("invalid composite steps")
+                values = {k: v.get("default", "") for k, v in declared.items()}
+                values.update(step.get("with", {}))
+                nested = resolve(values, scope, bindings=bindings), WORKDIR + "/" + Path(uses).as_posix()
+                for child in steps:
+                    yield from expand(child, False, scoped, nested, depth + 1)
+            except FileNotFoundError:
+                blockers.append(label)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+                blockers.append(f"{label} ({exc})")
+            return
+
+        # Conditions in later leaves must see exports before the final reproduction leaf is inferred.
+        if action == "astral-sh/setup-uv":
+            python = resolve(step.get("with", {}).get("python-version", ""), scope, bindings=bindings)
+            if python:
+                exports["UV_PYTHON"] = python
+        yield step, scope, overrides, bindings
+
+    def process(leaf, failed):
+        step, scope, overrides, bindings = leaf
 
         def field(value):
             return resolve(value, scope, bindings=bindings)
@@ -269,14 +350,9 @@ def env_spec(workflow, repo):
             name = field(step["name"]) if "name" in step else "Run " + command.partition("\n")[0]
             spec["setup"].append(dict(name=name, run=command, working_directory=directory, env=overrides))
 
-        if "if" in step:
-            blockers.append("conditional step")
-            blockers.extend(f"secret: {s}" for s in private_secrets(str(step["if"])))
         uses = step.get("uses", "")
         action, _, ref = uses.partition("@")
         action = action.lower()
-        if not failed and action in _SKIP:
-            return
         for key, value in step.items():
             if key not in {"with", "env", "if", "run", "working-directory", "shell"}:
                 field(value)
@@ -288,30 +364,11 @@ def env_spec(workflow, repo):
         if uses:
             label = f"{'failed' if failed else 'setup'} action: {uses}"
             try:
-                if uses.startswith("./"):
-                    if depth >= 8:
-                        raise ValueError("composite depth limit")
-                    declared, steps = _composite(repo, uses)
-                    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
-                        raise ValueError("invalid composite steps")
-                    values = {k: v.get("default", "") for k, v in declared.items()}
-                    values.update(inputs)
-                    nested = {"inputs." + k: v for k, v in field(values).items()}
-                    nested["github.action_path"] = "/workspace/" + Path(uses).as_posix()
-                    executable = [i for i, s in enumerate(steps) if s.get("uses", "").partition("@")[0].lower() not in _SKIP]
-                    if failed and not executable:
-                        raise ValueError("no executable composite step")
-                    if failed:
-                        spec["notes"].append(f"Inferred reproduction from the last executable step of {uses}.")
-                    for i, child in enumerate(steps):
-                        process(child, failed and i == executable[-1], scoped, nested, depth + 1)
-                    return
                 if action == "astral-sh/setup-uv" and not failed:
                     install, directory, python = _uv(field({k: v for k, v in inputs.items() if k not in _UV_CACHE}), repo)
                     setup(install, directory if directory != "." else None)
                     if python:
                         versions.add(python.strip())
-                        exports["UV_PYTHON"] = python
                     return
                 if failed and action in _CHECKS:
                     supported, translate = _CHECKS[action]
@@ -336,7 +393,7 @@ def env_spec(workflow, repo):
                 label += f" ({exc})"
             blockers.append(label)
             return
-        run_defaults = {} if depth else defaults
+        run_defaults = defaults if bindings is None else {}
         shell = field(step.get("shell", run_defaults.get("shell", "")))
         try:
             command = _shell_command(shell, field(step["run"]))
@@ -351,7 +408,15 @@ def env_spec(workflow, repo):
             setup(command, directory)
 
     for i, step in enumerate(job["steps"][:end + 1]):
-        process(step, i == end, {}, None, 0)
+        failed = i == end
+        leaves = list(expand(step, failed, {}, None, 0))
+        if failed and step.get("uses", "").startswith("./"):
+            if leaves:
+                spec["notes"].append(f"Inferred reproduction from the last executable step of {step['uses']}.")
+            elif not blockers:
+                blockers.append(f"failed action: {step['uses']} (no executable composite step)")
+        for index, leaf in enumerate(leaves):
+            process(leaf, failed and index == len(leaves) - 1)
     if len(versions) == 1 and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version := versions.pop()):
         spec["image"] = f"python:{version}"
     else:

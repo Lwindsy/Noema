@@ -351,13 +351,9 @@ def locate_failure(task, workflow):
             for i, step in enumerate(steps[:index + 1]):
                 if "env" in step and not isinstance(step["env"], dict):
                     mapping = _env_map(step["env"], matrix, env)
-                    if mapping is None:
-                        reasons.append("unresolved expression: " + str(step["env"]))
-                        break
-                    steps[i] = dict(step, env=mapping)
-            else:
-                return dict(workflow=dict(parsed, env=root_env), job=dict(job, env=job_env, steps=steps),
-                            matrix=matrix, step_index=index, blockers=[])
-            continue
+                    if mapping is not None:
+                        steps[i] = dict(step, env=mapping)
+            return dict(workflow=dict(parsed, env=root_env), job=dict(job, env=job_env, steps=steps),
+                        matrix=matrix, step_index=index, blockers=[])
         reasons.append("step not located")
     return dict(blockers=list(dict.fromkeys(reasons)) or ["job not located"])
