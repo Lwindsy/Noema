@@ -28,12 +28,14 @@ class Model:
     def __init__(self, replies):
         self.replies = iter(replies)
         self.calls = []
-        self.meter = dict(input_tokens=100, output_tokens=20, cost_usd=1.0)
+        self.meter = dict(input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10, cost_usd=1.0)
 
     async def __call__(self, prompt, evidence):
         self.calls.append((prompt, json.loads(evidence)))
         self.meter["input_tokens"] += 8
         self.meter["output_tokens"] += 2
+        self.meter["cache_read_tokens"] += 3
+        self.meter["cache_write_tokens"] += 1
         self.meter["cost_usd"] += 0.125
         value = next(self.replies)
         if isinstance(value, Exception):
@@ -46,9 +48,22 @@ def run(store, replies=(), *, task=TASK, result=RESULT, dossier=DOSSIER, patch=b
     outcome = asyncio.run(learn_skill(store, task, result, dossier, HYPOTHESES, patch, model, min_ci_passes=2,
                                       usage_snapshot=lambda: model.meter, baseline_reproduced=baseline))
     count = len(model.calls)
-    assert outcome["usage"] == dict(input_tokens=8*count, output_tokens=2*count)
-    assert outcome["cost_usd"] == 0.125*count
+    assert outcome["usage"] == dict(input_tokens=8*count, output_tokens=2*count, cache_read_tokens=3*count,
+                                    cache_write_tokens=count, cost_usd=0.125*count)
+    assert outcome["cost_usd"] == outcome["usage"]["cost_usd"]
     return outcome, model.calls
+
+
+@pytest.mark.parametrize("metered", [False, True])
+def test_optional_and_sparse_snapshots(tmp_path, metered):
+    snapshots = iter([{"output_tokens": 9}, {"output_tokens": 11, "cache_read_tokens": 3}])
+    options = dict(usage_snapshot=lambda: next(snapshots)) if metered else {}
+    model = Model([EXTRACTED])
+    result = asyncio.run(learn_skill(SkillStore(tmp_path, False), TASK, RESULT, DOSSIER, HYPOTHESES, b"fix",
+                                     model, min_ci_passes=2, **options))
+    assert result["learned"] and len(model.calls) == 1
+    assert result["usage"] == dict(input_tokens=0, output_tokens=2 if metered else 0,
+                                   cache_read_tokens=3 if metered else 0, cache_write_tokens=0, cost_usd=0)
 
 
 @pytest.mark.parametrize("changes", [dict(verdict="gave_up"), dict(policy={"reject": ["skip"]}), dict(policy={}),

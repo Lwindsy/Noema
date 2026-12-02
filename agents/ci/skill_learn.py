@@ -151,10 +151,11 @@ async def _learn(store, task, result, dossier, hypotheses, patch, query):
 
 
 async def learn_skill(store: SkillStore, task: Task, result, dossier, hypotheses, patch: str | bytes, side_query: SideQuery, *,
-                      min_ci_passes: int, usage_snapshot, baseline_reproduced: bool = False):
+                      min_ci_passes: int, usage_snapshot=None, baseline_reproduced: bool = False):
     """Learn from a gated repair using an async (system, user) -> text query.
 
-    usage_snapshot() returns this client's cumulative input_tokens, output_tokens and cost_usd.
+    An optional usage_snapshot() reports cumulative token counts (including cache reads and
+    writes) and cost_usd. Missing counters default to zero.
     """
     if type(min_ci_passes) is not int or min_ci_passes < 1:
         raise ValueError("min_ci_passes must be a positive integer")
@@ -162,16 +163,15 @@ async def learn_skill(store: SkillStore, task: Task, result, dossier, hypotheses
     if not reason and not dossier.get("signature"):
         reason = "The dossier has no failure signature."
     action, name = "none", None
-    usage = dict(input_tokens=0, output_tokens=0)
-    cost = 0.0
+    usage = dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, cost_usd=0.0)
     if not reason:
-        before = dict(usage_snapshot())
+        before = dict(usage_snapshot()) if usage_snapshot is not None else {}
         try:
             action, name, reason = await _learn(store, task, result, dossier, hypotheses, patch, side_query)
         except ValueError as exc:
             reason = str(exc)
-        after = usage_snapshot()
-        usage = {k: after[k] - before[k] for k in usage}
-        cost = after["cost_usd"] - before["cost_usd"]
+        if usage_snapshot is not None:
+            after = usage_snapshot()
+            usage = {k: after.get(k, 0) - before.get(k, 0) for k in usage}
     return dict(learned=action in ("add", "merge"), action=action, name=name, reason=reason,
-                usage=usage, cost_usd=cost)
+                usage=usage, cost_usd=usage["cost_usd"])
