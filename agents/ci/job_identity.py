@@ -307,11 +307,10 @@ def locate_failure(task, workflow):
     parsed = _parse_workflow(workflow, preserve_versions=True)
     failures = task.failed_jobs or [{"job_name": task.job_name or "", "steps": [task.step_name] if task.step_name else []}]
     names = [_mapped_job_name(normalize_job_name(f["job_name"]), DEFAULT_RUNNER_MAP) for f in failures]
-    github = {k: v for k, v in (("sha", getattr(task, "failed_sha", None)), ("repository", getattr(task, "repo", None)),
+    # The replay can run in a fork. Only the caller knows the executing repository.
+    github = {k: v for k, v in (("sha", getattr(task, "failed_sha", None)),
                                  ("workflow", (parsed or {}).get("name") if isinstance(parsed, dict) else None))
               if v is not None}
-    if "repository" in github:
-        github["repository_owner"] = github["repository"].partition("/")[0]
     if "workflow" not in github and getattr(task, "workflow_path", None):
         github["workflow"] = task.workflow_path
     matches = _job_matches(names, parsed, locating=True, github=github)

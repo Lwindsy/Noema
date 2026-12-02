@@ -200,9 +200,21 @@ jobs:
 """
     matrix = locate(workflow.replace("    strategy:", "    name: ${{ matrix.ver }}\n    strategy:"),
                     "b", "Run echo build b")["matrix"]
-    text = "${{ github.workflow }} ${{ github.repository_owner }} ${{ github.repository }} ${{ github.sha }}"
-    assert render_value(text, matrix, {}) == "CI example example/widgets " + "a" * 40
+    text = "${{ github.workflow }} ${{ github.job }} ${{ github.sha }}"
+    assert render_value(text, matrix, {}) == "CI build " + "a" * 40
     assert evaluate_condition("strategy.job-index == 1 && strategy.job-total == 2", matrix=matrix, env={})
+
+
+def test_repository_context_requires_explicit_replay_identity():
+    matrix = locate("jobs: {build: {runs-on: ubuntu-latest, steps: [{name: Test, run: pytest}]}}")["matrix"]
+    text = "${{ github.repository }} ${{ github.repository_owner }}"
+    replay = {"repository": "replay/widgets", "repository_owner": "replay"}
+    assert render_value(text, matrix, {}) == text
+    assert render_value(text, matrix, {}, github=replay) == "replay/widgets replay"
+    for key, upstream in (("repository", "example/widgets"), ("repository_owner", "example")):
+        condition = f"github.{key} == '{upstream}'"
+        assert evaluate_condition(condition, matrix=matrix, env={}) is None
+        assert evaluate_condition(condition, matrix=matrix, env={}, github=replay) is False
 
 
 @pytest.mark.parametrize(("display", "recorded", "expected"), [
@@ -267,13 +279,14 @@ jobs:
 
 def test_step_name_uses_scoped_env_and_object_matrix_env():
     result = locate("""
-env: {ORIGIN: "${{ github.repository_owner }}"}
+name: CI
+env: {ORIGIN: "${{ github.workflow }}"}
 jobs:
   build:
     runs-on: ubuntu-latest
     env: {LABEL: "${{ env.ORIGIN }}"}
     strategy: {matrix: {include: [{settings: {SUITE: unit}}]}}
     steps: [{name: "${{ env.LABEL }} ${{ env.SUITE }}", env: "${{ matrix.settings }}", run: pytest}]
-""", "build (unit)", "example unit")
+""", "build (unit)", "CI unit")
     assert result["blockers"] == [] and result["job"]["steps"][0]["env"] == {"SUITE": "unit"}
     assert evaluate_condition("env.FLAG", matrix={}, env={"FLAG": False}) is True
