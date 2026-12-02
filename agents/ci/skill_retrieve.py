@@ -63,11 +63,17 @@ async def _select(catalog, summary, count, side_query):
         raw = await side_query(SELECTION_PROMPT, user)
     except Exception as exc:
         return [], f"selection_failed: {type(exc).__name__}"
-    try:
-        names = json.loads(raw)
-    except (TypeError, ValueError, RecursionError):
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(raw if isinstance(raw, str) else ""):
+        if char == "[":
+            try:
+                names, _ = decoder.raw_decode(raw, start)
+                break
+            except (ValueError, RecursionError):
+                continue
+    else:
         return [], "invalid_selection"
-    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+    if not all(isinstance(name, str) for name in names):
         return [], "invalid_selection"
     allowed = {entry["name"] for entry in catalog}
     chosen = [name for name in dict.fromkeys(names) if name in allowed][:count]

@@ -102,8 +102,17 @@ def test_catalog_selection_metering_and_exact_lookup(tmp_path):
     assert "Steps for" not in result.skill_lookup("second")
 
 
+@pytest.mark.parametrize("reply", ['```json\n["s"]\n```', 'My choice: ["s"]. Done.',
+                                   '{"selected":["s"]}', '[note] ["s"] followed by []'])
+def test_first_json_array_in_wrapped_reply(tmp_path, reply):
+    store = SkillStore(tmp_path, False)
+    store.add(skill("s"))
+    result = retrieve(store, side_query=AsyncMock(return_value=reply))
+    assert result.skills_injected == ["s"] and result.reason is None and result.usage == ZERO_USAGE
+
+
 @pytest.mark.parametrize(("reply", "reason"), [
-    ('["s"] trailing', "invalid_selection"), ('{"selected":["s"]}', "invalid_selection"),
+    ('["s"', "invalid_selection"), ('{"selected":"s"}', "invalid_selection"),
     ('["s",null]', "invalid_selection"), ("NaN", "invalid_selection"), ("[]", "none_selected"),
     ('["elsewhere"]', "none_selected"), (OSError("unavailable"), "selection_failed: OSError")])
 def test_unusable_model_response_is_metered(tmp_path, reply, reason):
