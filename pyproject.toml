@@ -26,7 +26,7 @@ eval = ["openpyxl", "pandas", "pypdf"]
 noema = "agents.main:main"
 
 [tool.setuptools]
-packages = ["agents", "agents.ci", "agents.ci.adapters", "agents.ci.repro", "eval"]
+packages = ["agents", "agents.ci", "agents.ci.adapters", "agents.ci.repro", "eval", "agents.ci.workflow", "agents.ci.bench", "agents.ci.github", "agents.ci.diagnosis", "agents.ci.environment", "agents.ci.repair", "agents.ci.skills", "agents.ci.experiment"]
 
 [tool.ruff]
 line-length = 120

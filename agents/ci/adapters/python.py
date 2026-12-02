@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 
-from ..signature import SignatureRule, failure_signature
+from ..diagnosis.signature import SignatureRule, failure_signature
 from . import python_policy
 from .base import LanguageAdapter
 from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal

@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Lock, Thread
 from uuid import uuid4
 
-from ..task import Task
+from ..bench.task import Task
 from .base import Env, ReproBackend
 
 DEFAULT_IMAGE = "python:3.12-slim"
