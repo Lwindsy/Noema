@@ -16,15 +16,25 @@ from agents.ci.task import read_tasks
 
 def row(repo, number):
     return {
-        "repo_owner": "fork-owner", "repo_name": repo, "language": "Python",
-        "sha_fail": f"abcdef01{number:032x}", "sha_success": "a" * 40,
+        "repo_owner": "fork-owner",
+        "repo_name": repo,
+        "language": "Python",
+        "sha_fail": f"abcdef01{number:032x}",
+        "sha_success": "a" * 40,
         "commit_date": f"2025-02-{number % 3 + 1:02d}T01:00:00+02:00",
-        "workflow_path": ".github/workflows/check.yml", "workflow": "name: checks\r\n",
+        "workflow_path": ".github/workflows/check.yml",
+        "workflow": "name: checks\r\n",
         "failed_jobs": [{"job_name": "build", "steps": ["test", "upload"]}],
-        "logs": [{"job_name": "build", "step_name": "test", "log": "first\r\nsecond"},
-                 {"job_name": "build", "step_name": "upload", "log": "last\r"}],
-        "diff": "reference patch", "changed_files": ["example.py"], "error_type": ["e"],
-        "failure_types": ["t"], "failure_subtypes": ["s"], "failure_details": [{"note": "n"}],
+        "logs": [
+            {"job_name": "build", "step_name": "test", "log": "first\r\nsecond"},
+            {"job_name": "build", "step_name": "upload", "log": "last\r"},
+        ],
+        "diff": "reference patch",
+        "changed_files": ["example.py"],
+        "error_type": ["e"],
+        "failure_types": ["t"],
+        "failure_subtypes": ["s"],
+        "failure_details": [{"note": "n"}],
     }
 
 
@@ -60,7 +70,7 @@ def test_snapshots_and_oracle(tmp_path):
     original = row("unsafe:name?", 1)
     original["failed_jobs"].append({"job_name": "build (pypy)", "steps": ["lint", "types"]})
     import_rows([original], tmp_path, "abc")
-    task, = read_tasks(tmp_path / "tasks/dev.jsonl")
+    (task,) = read_tasks(tmp_path / "tasks/dev.jsonl")
     assert task.id == "crb-unsafe_name_-abcdef01"
     assert (task.job_name, task.step_name) == ("build", "test")
     assert task.failed_jobs == original["failed_jobs"]
@@ -81,7 +91,7 @@ def test_fallback_and_reimport(tmp_path):
     out = tmp_path / "dataset"
     item = dict(row("first", 1), failed_jobs=[], logs=[{"step_name": "lint", "log": "message"}])
     import_rows([item], out, "abc")
-    task, = read_tasks(out / "tasks/dev.jsonl")
+    (task,) = read_tasks(out / "tasks/dev.jsonl")
     assert (task.job_name, task.step_name, task.failed_jobs) == ("lint", None, [])
     assert read_log_snapshot(out / task.log_snapshot) == [("lint", "message")]
     unrelated = out / "logs" / "notes.txt"
@@ -103,7 +113,9 @@ def test_counted_log_round_trip(tmp_path):
     segments = [
         ("build", 'first\n=== job: "forged" | lines: 1 ===\nlast\n'),
         ('matrix | "quoted"\njob', "C:\\repo\\run\r\n\n\nfinal\rline"),
-        ("empty", ""), (None, "\n"), ("partial", "end"),
+        ("empty", ""),
+        (None, "\n"),
+        ("partial", "end"),
     ]
     write_log_snapshot(path, segments)
     raw = path.read_bytes()
@@ -177,8 +189,9 @@ def test_console_dispatch(tmp_path, monkeypatch, capsys, override, expected_exit
     reader = Mock(return_value=iter([row("demo", 1)]))
     monkeypatch.setattr(cli, "parquet_rows", reader)
     monkeypatch.setattr(cli, "cached_parquet", Mock(side_effect=AssertionError("unexpected download")))
-    monkeypatch.setattr(sys, "argv", ["noema", "ci", "import-crb", "--parquet", str(parquet),
-                                      "--out", str(out), *override])
+    monkeypatch.setattr(
+        sys, "argv", ["noema", "ci", "import-crb", "--parquet", str(parquet), "--out", str(out), *override]
+    )
     with pytest.raises(SystemExit) as result:
         noema.main()
     assert result.value.code == expected_exit

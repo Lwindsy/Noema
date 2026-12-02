@@ -15,7 +15,9 @@ from agents.ci.task import Task
 REPO = "eval-org/private-fork"
 STORAGE = "https://example.blob.core.windows.net/logs/12?sig=temporary"
 TOKEN = "only-for-local-tests"
-LOG = b"##[group]Run lint\n##[endgroup]\nsrc/app.py:7:2: F821 missing name\n##[error]Process completed with exit code 1."
+LOG = (
+    b"##[group]Run lint\n##[endgroup]\nsrc/app.py:7:2: F821 missing name\n##[error]Process completed with exit code 1."
+)
 
 
 class LogResponse(io.BytesIO):
@@ -49,18 +51,24 @@ def test_log_transport_sends_credentials_only_to_api(monkeypatch, location):
     assert second == (location, "GET", {})
 
 
-@pytest.mark.parametrize("status,location", [
-    (302, None), (302, STORAGE.replace("https:", "http:")),
-    (302, "https://example.blob.core.windows.net.invalid/log"),
-    (302, "https://example.blob.core.windows.net@other.invalid/log"),
-    (302, "https://example.blob.core.windows.net:444/log"),
-    (302, STORAGE + TOKEN), (404, STORAGE), (410, STORAGE), (307, STORAGE),
-])
+@pytest.mark.parametrize(
+    "status,location",
+    [
+        (302, None),
+        (302, STORAGE.replace("https:", "http:")),
+        (302, "https://example.blob.core.windows.net.invalid/log"),
+        (302, "https://example.blob.core.windows.net@other.invalid/log"),
+        (302, "https://example.blob.core.windows.net:444/log"),
+        (302, STORAGE + TOKEN),
+        (404, STORAGE),
+        (410, STORAGE),
+        (307, STORAGE),
+    ],
+)
 def test_rejected_log_location_never_contacts_storage(status, location):
     exchange = Mock(return_value=(status, {"Location": location}, {}))
     storage = Mock()
-    assert job_log(GitHubAPI(TOKEN, exchange=exchange), REPO, 12, max_bytes=10, timeout=5,
-                   open_storage=storage) is None
+    assert job_log(GitHubAPI(TOKEN, exchange=exchange), REPO, 12, max_bytes=10, timeout=5, open_storage=storage) is None
     storage.assert_not_called()
     assert [call.args[0] for call in exchange.call_args_list] == ["GET"]
 
@@ -70,8 +78,7 @@ def test_rejected_log_location_never_contacts_storage(status, location):
 def test_transport_errors_are_silent(error, at_api, capsys):
     exchange = Mock(return_value=(302, {"Location": STORAGE}, {}), side_effect=error if at_api else None)
     storage = Mock(side_effect=error)
-    assert job_log(GitHubAPI(TOKEN, exchange=exchange), REPO, 12, max_bytes=10, timeout=5,
-                   open_storage=storage) is None
+    assert job_log(GitHubAPI(TOKEN, exchange=exchange), REPO, 12, max_bytes=10, timeout=5, open_storage=storage) is None
     assert capsys.readouterr() == ("", "")
     assert storage.call_count == int(not at_api)
 
@@ -81,8 +88,7 @@ def test_no_second_redirect_or_expired_storage(status):
     exchange = Mock(return_value=(302, {"Location": STORAGE}, {}))
     body = io.BytesIO()
     storage = Mock(side_effect=HTTPError(STORAGE, status, TOKEN, {"Location": STORAGE + "again"}, body))
-    assert job_log(GitHubAPI(TOKEN, exchange=exchange), REPO, 12, max_bytes=10, timeout=5,
-                   open_storage=storage) is None
+    assert job_log(GitHubAPI(TOKEN, exchange=exchange), REPO, 12, max_bytes=10, timeout=5, open_storage=storage) is None
     assert storage.call_count == exchange.call_count == 1 and body.closed
 
 
@@ -99,10 +105,23 @@ def test_streamed_tail_and_credential_straddling_cut():
 
 @pytest.fixture
 def task():
-    return Task(id="synthetic", source="crb", split="dev", language="python", repo="source/project",
-                failed_sha="a" * 40, failed_at="2025-01-01T00:00:00Z", workflow_path="ci.yml",
-                job_name="previous", step_name="Old step", repro_command=None, env=None, log_snapshot="unused",
-                reference_fix_sha="b" * 40, failed_jobs=[{"job_name": "previous", "steps": ["Old step"]}])
+    return Task(
+        id="synthetic",
+        source="crb",
+        split="dev",
+        language="python",
+        repo="source/project",
+        failed_sha="a" * 40,
+        failed_at="2025-01-01T00:00:00Z",
+        workflow_path="ci.yml",
+        job_name="previous",
+        step_name="Old step",
+        repro_command=None,
+        env=None,
+        log_snapshot="unused",
+        reference_fix_sha="b" * 40,
+        failed_jobs=[{"job_name": "previous", "steps": ["Old step"]}],
+    )
 
 
 def job(job_id, name="lint", step="Check"):
@@ -117,8 +136,17 @@ def gate(monkeypatch, task, tmp_path):
         observe = Mock(return_value=run)
         monkeypatch.setattr(outer_gate, "run_outer_loop", observe)
         download = fetch or Mock(return_value=LOG)
-        outer = outer_gate.make_outer_gate(task, repo, workflow, arm="no-skill", org=repo.split("/")[0],
-                                           token_env="TEST_GATE_EVAL", api=object(), fetch_log=download, **options)
+        outer = outer_gate.make_outer_gate(
+            task,
+            repo,
+            workflow,
+            arm="no-skill",
+            org=repo.split("/")[0],
+            token_env="TEST_GATE_EVAL",
+            api=object(),
+            fetch_log=download,
+            **options,
+        )
         return lambda attempt=1: outer(tmp_path, task.failed_sha, object(), attempt), observe, download
 
     return setup
@@ -198,22 +226,47 @@ def test_named_matrix_with_custom_fetch_bounds(gate):
     outer, _, fetch = gate(record, workflow=workflow, max_jobs=2, max_log_bytes=150, log_timeout=2)
     outer()
     assert [(call.args[2], call.kwargs) for call in fetch.call_args_list] == [
-        (1, dict(max_bytes=150, timeout=2)), (3, dict(max_bytes=150, timeout=2))]
+        (1, dict(max_bytes=150, timeout=2)),
+        (3, dict(max_bytes=150, timeout=2)),
+    ]
 
 
 def test_feedback_removes_private_metadata_and_new_refs(gate):
     branch = "noema-eval/synthetic/private-attempt"
     run_url = f"https://github.com/{REPO}/actions/runs/50"
     commit = "1b2c3d4e" * 5
-    secrets = (REPO, "eval-org", branch, run_url, commit, commit[:8], TOKEN,
-               "future-tag", "future-branch", "[new tag]", "[new branch]", "ghp_" + "Z" * 30)
-    trace = "\n".join([f"error: failed in {REPO} on {branch}", f"{run_url}/job/23 {commit} {commit[:8]}",
-                       "GITHUB_REPOSITORY_OWNER=eval-org",
-                       f"Working directory: /work/private-fork {TOKEN} {secrets[-1]}",
-                       "2025-01-01T00:00:00Z  * [new tag] future-tag -> future-tag",
-                       " * [new \x1b[31mbranch\x1b[0m] future-branch -> future-branch", "tail sentinel"])
-    record = dict(verdict="failed", jobs=[job(23, f"lint {REPO}", f"step {TOKEN}")], branch=branch,
-                  sha=commit, actions_url=run_url)
+    secrets = (
+        REPO,
+        "eval-org",
+        branch,
+        run_url,
+        commit,
+        commit[:8],
+        TOKEN,
+        "future-tag",
+        "future-branch",
+        "[new tag]",
+        "[new branch]",
+        "ghp_" + "Z" * 30,
+    )
+    trace = "\n".join(
+        [
+            f"error: failed in {REPO} on {branch}",
+            f"{run_url}/job/23 {commit} {commit[:8]}",
+            "GITHUB_REPOSITORY_OWNER=eval-org",
+            f"Working directory: /work/private-fork {TOKEN} {secrets[-1]}",
+            "2025-01-01T00:00:00Z  * [new tag] future-tag -> future-tag",
+            " * [new \x1b[31mbranch\x1b[0m] future-branch -> future-branch",
+            "tail sentinel",
+        ]
+    )
+    record = dict(
+        verdict="failed",
+        jobs=[job(23, f"lint {REPO}", f"step {TOKEN}")],
+        branch=branch,
+        sha=commit,
+        actions_url=run_url,
+    )
     outer, _, _ = gate(record, fetch=Mock(return_value=trace.encode()))
     result = outer()
     feedback = "\n".join(result[key] for key in ("reason", "excerpt", "signature"))
@@ -223,12 +276,15 @@ def test_feedback_removes_private_metadata_and_new_refs(gate):
 
 
 def test_feedback_preserves_package_paths_and_dossier_signature(task, gate):
-    log = ("##[group]Run lint\n##[endgroup]\n"
-           "errbot/core.py:42:2: F821 missing errbot.core.dispatch\n"
-           "errbot/tests/test_core.py:17:2: F821 missing errbot.core.dispatch\n"
-           "##[error]Process completed with exit code 1.")
-    outer, _, _ = gate(dict(verdict="failed", jobs=[job(23)]), repo="noema-ci-eval/errbot",
-                       fetch=Mock(return_value=log.encode()))
+    log = (
+        "##[group]Run lint\n##[endgroup]\n"
+        "errbot/core.py:42:2: F821 missing errbot.core.dispatch\n"
+        "errbot/tests/test_core.py:17:2: F821 missing errbot.core.dispatch\n"
+        "##[error]Process completed with exit code 1."
+    )
+    outer, _, _ = gate(
+        dict(verdict="failed", jobs=[job(23)]), repo="noema-ci-eval/errbot", fetch=Mock(return_value=log.encode())
+    )
     result = outer()
     for detail in ("errbot/core.py:42", "errbot/tests/test_core.py:17", "errbot.core.dispatch"):
         assert detail in result["excerpt"]
@@ -252,8 +308,7 @@ def test_feedback_only_masks_known_prefixes_of_at_least_seven_digits(gate):
 @pytest.mark.parametrize("limit", [128, 4000])
 def test_excerpt_keeps_diagnostic_and_tail_within_limit(gate, limit):
     log = LOG.replace(b"##[error]", b"x" * 6500 + b" END\n##[error]")
-    outer, _, _ = gate(dict(verdict="failed", jobs=[job(1)]), max_excerpt=limit,
-                       fetch=Mock(return_value=log))
+    outer, _, _ = gate(dict(verdict="failed", jobs=[job(1)]), max_excerpt=limit, fetch=Mock(return_value=log))
     excerpt = outer()["excerpt"]
     assert len(excerpt) <= limit and "src/app.py:7" in excerpt
     assert excerpt.endswith("Process completed with exit code 1.")
@@ -275,8 +330,9 @@ def test_log_cut_through_ref_line_or_at_diagnostic_boundary(gate, keep):
 def test_pilot_report_reads_jobs_without_id_or_url(tmp_path):
     path = tmp_path / "results.jsonl"
     old_job = dict(name="lint", conclusion="failure", failed_step="Check")
-    path.write_text(json.dumps(dict(task_id="old", repo="source/project", verdict="failed", jobs=[old_job])),
-                    encoding="utf-8")
+    path.write_text(
+        json.dumps(dict(task_id="old", repo="source/project", verdict="failed", jobs=[old_job])), encoding="utf-8"
+    )
     out = tmp_path / "report"
     assert cli.main(["pilot", "report", "--results", str(path), "--out", str(out)]) == 0
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))

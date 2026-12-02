@@ -59,8 +59,12 @@ def _content(obj, default_verify):
     verify = obj.get("verify", default_verify)
     if not isinstance(verify, str):
         raise ValueError("Expected a verification command string")
-    return dict(description=_text(obj.get("description")), body=_text(obj.get("body")),
-                verify=verify if verify.strip() else default_verify, forbidden=[_text(item) for item in forbidden])
+    return dict(
+        description=_text(obj.get("description")),
+        body=_text(obj.get("body")),
+        verify=verify if verify.strip() else default_verify,
+        forbidden=[_text(item) for item in forbidden],
+    )
 
 
 async def _ask(query, prompt, evidence):
@@ -84,10 +88,14 @@ async def _extract(query, dossier, hypotheses, patch, verify):
         patch = patch.decode("utf-8", "replace")
     patch = redact_text(patch)[0]
     primary = primary_error(dossier.get("errors", [])) or {}
-    evidence = dict(signature=dossier["signature"], primary_error=primary.get("message"),
-                    hypotheses=[h for h in hypotheses if h.get("status") in ("confirmed", "refuted")],
-                    patch=patch[:PATCH_LIMIT], patch_truncated=len(patch) > PATCH_LIMIT,
-                    verification_command=verify)
+    evidence = dict(
+        signature=dossier["signature"],
+        primary_error=primary.get("message"),
+        hypotheses=[h for h in hypotheses if h.get("status") in ("confirmed", "refuted")],
+        patch=patch[:PATCH_LIMIT],
+        patch_truncated=len(patch) > PATCH_LIMIT,
+        verification_command=verify,
+    )
     response = await _ask(query, EXTRACTOR, evidence)
     items = response.get("skills")
     if not isinstance(items, list) or len(items) > 1:
@@ -103,8 +111,11 @@ async def _extract(query, dossier, hypotheses, patch, verify):
 
 
 async def _learn(store, task, result, dossier, hypotheses, patch, query):
-    matches = [s for s in store.list_all() if s.signature == dossier["signature"]
-               and (store.layered or s.repo.casefold() == task.repo.casefold())]
+    matches = [
+        s
+        for s in store.list_all()
+        if s.signature == dossier["signature"] and (store.layered or s.repo.casefold() == task.repo.casefold())
+    ]
     for skill in matches:
         if any(p.get("task_id") == task.id for p in skill.provenance):
             return "none", skill.name, "This task is already recorded."
@@ -118,9 +129,13 @@ async def _learn(store, task, result, dossier, hypotheses, patch, query):
     source = dict(task_id=task.id, ci_passes=result["ci_passes"])
     reason = "Extracted a distinct repair."
     if candidates:
-        existing = [{k: getattr(s, k) for k in ("name", "description", "body", "forbidden", "verify")}
-                    for s in candidates.values()]
-        decision = await _ask(query, MAINTAINER, dict(proposal=draft, existing_skills=existing, verification_command=verify))
+        existing = [
+            {k: getattr(s, k) for k in ("name", "description", "body", "forbidden", "verify")}
+            for s in candidates.values()
+        ]
+        decision = await _ask(
+            query, MAINTAINER, dict(proposal=draft, existing_skills=existing, verification_command=verify)
+        )
         if not isinstance(decision, dict) or decision.get("action") not in ("add", "merge", "discard"):
             raise ValueError("Invalid maintenance action")
         action = decision["action"]
@@ -133,15 +148,28 @@ async def _learn(store, task, result, dossier, hypotheses, patch, query):
             target = candidates.get(target_name) if isinstance(target_name, str) else None
             if target is not None:
                 merged = _content(decision.get("merged"), verify)
-                store.record_helped(target.name, task.repo, task.failed_at, expected=target,
-                                    provenance=[*target.provenance, source], **merged)
+                store.record_helped(
+                    target.name,
+                    task.repo,
+                    task.failed_at,
+                    expected=target,
+                    provenance=[*target.provenance, source],
+                    **merged,
+                )
                 return action, target.name, reason
             reason = "Merge target was outside the candidate set. Added the original proposal."
     for suffix in count(1):
         ending = "" if suffix == 1 else f"-{suffix}"
-        draft["name"] = name[:120 - len(ending)].rstrip("-") + ending
-        skill = Skill(**draft, repo=task.repo, language=task.language, available_from=task.failed_at,
-                      signature=dossier["signature"], variables=dossier["variables"], provenance=[source])
+        draft["name"] = name[: 120 - len(ending)].rstrip("-") + ending
+        skill = Skill(
+            **draft,
+            repo=task.repo,
+            language=task.language,
+            available_from=task.failed_at,
+            signature=dossier["signature"],
+            variables=dossier["variables"],
+            provenance=[source],
+        )
         try:
             store.add(skill)
             return "add", skill.name, reason
@@ -149,8 +177,19 @@ async def _learn(store, task, result, dossier, hypotheses, patch, query):
             continue
 
 
-async def learn_skill(store: SkillStore, task: Task, result, dossier, hypotheses, patch: str | bytes, side_query: SideQuery, *,
-                      min_ci_passes: int, usage_snapshot=None, baseline_reproduced: bool = False):
+async def learn_skill(
+    store: SkillStore,
+    task: Task,
+    result,
+    dossier,
+    hypotheses,
+    patch: str | bytes,
+    side_query: SideQuery,
+    *,
+    min_ci_passes: int,
+    usage_snapshot=None,
+    baseline_reproduced: bool = False,
+):
     """Learn from a gated repair using an async (system, user) -> text query.
 
     An optional usage_snapshot() reports cumulative token counts (including cache reads and

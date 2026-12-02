@@ -7,7 +7,13 @@ import pytest
 
 from agents.ci.task import Task
 from agents.ci import workspace
-from agents.ci.workspace import HostFidelityError, WorkspaceError, WorkspaceTimeoutError, checkout_workspace, verify_workspace
+from agents.ci.workspace import (
+    HostFidelityError,
+    WorkspaceError,
+    WorkspaceTimeoutError,
+    checkout_workspace,
+    verify_workspace,
+)
 
 
 def git(repo, *args, data=None):
@@ -15,7 +21,13 @@ def git(repo, *args, data=None):
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C")
     return subprocess.run(
         ["git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", *args],
-        cwd=repo, env=env, check=True, capture_output=True, input=data, encoding="utf-8", timeout=30,
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+        input=data,
+        encoding="utf-8",
+        timeout=30,
     ).stdout.strip()
 
 
@@ -28,10 +40,20 @@ def commit(repo, name):
 
 def task(failed, fix):
     return Task(
-        id="fixture", source="crb", split="dev", language="python", repo="owner/example",
-        failed_sha=failed, failed_at="2025-01-01T00:00:00Z", workflow_path="ci.yml",
-        job_name=None, step_name=None, repro_command=None, env=None,
-        log_snapshot="logs/fixture.txt", reference_fix_sha=fix,
+        id="fixture",
+        source="crb",
+        split="dev",
+        language="python",
+        repo="owner/example",
+        failed_sha=failed,
+        failed_at="2025-01-01T00:00:00Z",
+        workflow_path="ci.yml",
+        job_name=None,
+        step_name=None,
+        repro_command=None,
+        env=None,
+        log_snapshot="logs/fixture.txt",
+        reference_fix_sha=fix,
     )
 
 
@@ -161,12 +183,17 @@ def special_trees(tmp_path_factory):
     target = ("100644", "blob", blob, "target.txt")
     link = ("120000", "blob", blob, "alias")
     caps = [("100644", "blob", blob, name) for name in ("Test.py", "test.py")]
-    dirs = [("040000", "tree", tree(("100644", "blob", blob, leaf)), dirname)
-            for dirname, leaf in (("Dir", "a"), ("dir", "b"))]
+    dirs = [
+        ("040000", "tree", tree(("100644", "blob", blob, leaf)), dirname)
+        for dirname, leaf in (("Dir", "a"), ("dir", "b"))
+    ]
     base = git(repo, "commit-tree", tree(target), "-m", "base")
     tasks = {}
-    for name, entries in {"link": [target, link], "case": caps + dirs,
-                          "submodule": [("160000", "commit", base, "optional")]}.items():
+    for name, entries in {
+        "link": [target, link],
+        "case": caps + dirs,
+        "submodule": [("160000", "commit", base, "optional")],
+    }.items():
         failed = git(repo, "commit-tree", tree(*entries), "-p", base, "-m", name)
         fix = git(repo, "commit-tree", tree(target), "-p", failed, "-m", "future")
         git(repo, "update-ref", f"refs/heads/{name}", fix)
@@ -192,7 +219,9 @@ def _temp_supports(probe):
         return probe(Path(temp))
 
 
-@pytest.mark.skipif(not _temp_supports(workspace._supports_symlinks), reason="Local test filesystem cannot create symlinks")
+@pytest.mark.skipif(
+    not _temp_supports(workspace._supports_symlinks), reason="Local test filesystem cannot create symlinks"
+)
 def test_checkout_materializes_real_symlink(special_trees, tmp_path):
     url, tasks = special_trees
     out = checkout_workspace(tasks["link"], tmp_path / "work", url=url)
@@ -207,7 +236,7 @@ def test_case_collisions_include_directory_names(special_trees, tmp_path, monkey
     monkeypatch.setattr(workspace, "_case_sensitive", lambda path: False)
     with pytest.raises(HostFidelityError) as err:
         checkout_workspace(tasks["case"], out, url=url)
-    reason, = err.value.reasons
+    (reason,) = err.value.reasons
     assert reason["kind"] == "case_collision"
     assert set(reason["paths"]) == {"Dir", "dir", "Test.py", "test.py"}
     assert not list(tmp_path.iterdir())
@@ -221,10 +250,29 @@ def test_case_sensitive_checkout_keeps_both_spellings(special_trees, tmp_path):
     assert git(out, "status", "--porcelain") == ""
 
 
-@pytest.mark.parametrize("path", [
-    "a/trailing.", "trailing /a", "a/CON", "Nul.data", "dir/COM1.out", "dir/LpT9.log", "aux.d/x", "CONIN$",
-    "a<b", "a>b", "a:b", 'a"b', "a|b", "a?b", "a*b", "a\\b", "a\tb", "a/\x1fb",
-])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a/trailing.",
+        "trailing /a",
+        "a/CON",
+        "Nul.data",
+        "dir/COM1.out",
+        "dir/LpT9.log",
+        "aux.d/x",
+        "CONIN$",
+        "a<b",
+        "a>b",
+        "a:b",
+        'a"b',
+        "a|b",
+        "a?b",
+        "a*b",
+        "a\\b",
+        "a\tb",
+        "a/\x1fb",
+    ],
+)
 def test_windows_unrepresentable_names(path):
     assert workspace._invalid_windows_path(path)
 

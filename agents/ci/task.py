@@ -67,9 +67,13 @@ class Task:
         if not isinstance(self.failed_jobs, list):
             raise ValueError("failed_jobs must be a list")
         for job in self.failed_jobs:
-            if (not isinstance(job, dict) or job.keys() != {"job_name", "steps"}
-                    or not isinstance(job["job_name"], str) or not isinstance(job["steps"], list)
-                    or not all(isinstance(step, str) for step in job["steps"])):
+            if (
+                not isinstance(job, dict)
+                or job.keys() != {"job_name", "steps"}
+                or not isinstance(job["job_name"], str)
+                or not isinstance(job["steps"], list)
+                or not all(isinstance(step, str) for step in job["steps"])
+            ):
                 raise ValueError("failed_jobs entries require a string job_name and a list of string steps")
 
 

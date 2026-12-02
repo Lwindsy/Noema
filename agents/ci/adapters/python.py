@@ -19,9 +19,15 @@ from ..signature import SignatureRule, failure_signature
 
 _NAME = r"[A-Za-z_][\w-]*(?:\.[\w-]+)*"
 _RULES = (
-    SignatureRule(re.compile(r"(?:(?<=cannot import name )|(?<= from )|(?<=No module named )|"
-                             r"(?<=distribution found for )|(?<=satisfies the requirement )|"
-                             r"(?<=building wheel for )|(?<=::))" + _NAME, re.I), "<NAME>"),
+    SignatureRule(
+        re.compile(
+            r"(?:(?<=cannot import name )|(?<= from )|(?<=No module named )|"
+            r"(?<=distribution found for )|(?<=satisfies the requirement )|"
+            r"(?<=building wheel for )|(?<=::))" + _NAME,
+            re.I,
+        ),
+        "<NAME>",
+    ),
 )
 _SKIPS = (
     *(("pytest", ".", "mark", ".", name) for name in ("skip", "skipif", "xfail")),
@@ -34,18 +40,35 @@ _SKIPS = (
 _LINT = re.compile(r"^(.+?):(\d+):(\d+):\s*([A-Z]+\d{2,4})\s+(.*)$")
 _MYPY = re.compile(r"^(.+?\.pyi?):(\d+)(?::\d+)?:\s*error:\s*(.+)$")
 _CODE = re.compile(r"\s+\[([\w-]+)\]\s*$")
-_EXCEPTION = re.compile(r"^((?:[\w.]+\.)?[A-Za-z_]\w*?(?:Error|Exception|Warning)|Exception|Failed|"
-                        r"Timeout|SystemExit|KeyboardInterrupt)(?::\s*(.*)|$)")
+_EXCEPTION = re.compile(
+    r"^((?:[\w.]+\.)?[A-Za-z_]\w*?(?:Error|Exception|Warning)|Exception|Failed|"
+    r"Timeout|SystemExit|KeyboardInterrupt)(?::\s*(.*)|$)"
+)
 _FRAME = re.compile(r"^(.+?\.pyi?):(\d+):(?:\s|$)")
 _TRACE = re.compile(r'^File "([^"]+)", line (\d+)')
 _SECTION = re.compile(r"^_{2,}\s+(.+?)\s+_{2,}$")
 _VERBOSE_TEST = re.compile(r"^(\S+\.py::.+?)\s+(FAILED|ERROR)(?:\s+\[\s*\d+%\])?$")
 _PIP_ERRORS = (
-    ("DistributionNotFound", re.compile(r"^(?:could not find a version that satisfies the requirement|"
-                                         r"no matching distribution found for)\b", re.I)),
-    ("ResolutionImpossible", re.compile(r"^(?:ResolutionImpossible\b|cannot install .+conflicting dependencies)", re.I)),
-    ("WheelBuildError", re.compile(r"^(?:failed (?:building|to build) wheel[s]?\b|could not build wheels?\b|"
-                                   r"failed-wheel-build-for-install\b)", re.I)),
+    (
+        "DistributionNotFound",
+        re.compile(
+            r"^(?:could not find a version that satisfies the requirement|"
+            r"no matching distribution found for)\b",
+            re.I,
+        ),
+    ),
+    (
+        "ResolutionImpossible",
+        re.compile(r"^(?:ResolutionImpossible\b|cannot install .+conflicting dependencies)", re.I),
+    ),
+    (
+        "WheelBuildError",
+        re.compile(
+            r"^(?:failed (?:building|to build) wheel[s]?\b|could not build wheels?\b|"
+            r"failed-wheel-build-for-install\b)",
+            re.I,
+        ),
+    ),
 )
 _LINTER = re.compile(r"(?<![\w-])(ruff|flake8)(?![\w-])", re.I)
 _PYRIGHT = re.compile(r"^(.+?):(\d+):(\d+)\s+-\s+error:\s*(.+)$")
@@ -53,17 +76,37 @@ _RIGHT_CODE = re.compile(r"\s*\((report[A-Z]\w*)\)$")
 _RIGHT_INDENT = re.compile(r"^(?:[ \t\u00a0]|\u00c2\u00a0)+")
 _PYTYPE = re.compile(r"\bpytype\b", re.I)
 _PYTYPE_CODES = {
-    "annotation-type-mismatch", "attribute-error", "bad-concrete-type", "bad-return-type",
-    "bad-slots", "bad-unpacking", "base-class-error", "container-type-mismatch",
-    "duplicate-keyword-argument", "ignored-abstractmethod", "import-error", "invalid-annotation",
-    "invalid-function-definition", "invalid-signature-mutation", "missing-parameter",
-    "module-attr", "mro-error", "name-error", "not-indexable", "pyi-error",
-    "unsupported-operands", "wrong-arg-count", "wrong-arg-types", "wrong-keyword-args",
+    "annotation-type-mismatch",
+    "attribute-error",
+    "bad-concrete-type",
+    "bad-return-type",
+    "bad-slots",
+    "bad-unpacking",
+    "base-class-error",
+    "container-type-mismatch",
+    "duplicate-keyword-argument",
+    "ignored-abstractmethod",
+    "import-error",
+    "invalid-annotation",
+    "invalid-function-definition",
+    "invalid-signature-mutation",
+    "missing-parameter",
+    "module-attr",
+    "mro-error",
+    "name-error",
+    "not-indexable",
+    "pyi-error",
+    "unsupported-operands",
+    "wrong-arg-count",
+    "wrong-arg-types",
+    "wrong-keyword-args",
 }
 _UNIT = re.compile(r"^(?:FAIL|ERROR): (\w+ \((?:\w+\.)+\w+\)(?: .*)?)$")
 _UNIT_SUMMARY = re.compile(r"^FAILED \((?=[^)]*(?:failures|errors)=)\w+=\d+(?:, \w+=\d+)*\)$")
-_CHAIN = {"During handling of the above exception, another exception occurred:",
-          "The above exception was the direct cause of the following exception:"}
+_CHAIN = {
+    "During handling of the above exception, another exception occurred:",
+    "The above exception was the direct cause of the following exception:",
+}
 _HOOK_END = re.compile(r"\.{3,}.*(?:Passed|Skipped)$", re.I)
 _ARROW = re.compile(r"^-->\s+(.+):(\d+):\d+$")
 _NOTEBOOK_FRAME = re.compile(r"^File (.+?):(\d+)(?:,|$)")
@@ -107,7 +150,7 @@ def _skip_matches(source, patterns):
     tokens = [value for value, _ in located]
     for index, (token, line) in enumerate(located):
         for pattern in patterns:
-            if tuple(tokens[index:index + len(pattern)]) != pattern:
+            if tuple(tokens[index : index + len(pattern)]) != pattern:
                 continue
             if index and tokens[index - 1] == "." and token in {"pytest", "mark", "unittest", "self", "__test__"}:
                 continue
@@ -160,7 +203,10 @@ def _summary(text: str, index: int) -> _Hit | None:
     file = node.split("::", 1)[0]
     if not file.endswith(".py"):
         return None
-    kind, message = _pytest_exception(message) or ("Failed" if status == "FAILED" else "CollectionError", message or node)
+    kind, message = _pytest_exception(message) or (
+        "Failed" if status == "FAILED" else "CollectionError",
+        message or node,
+    )
     return _Hit(index, "pytest", kind, message, file, subject=node, summary=True)
 
 
@@ -228,9 +274,7 @@ def _trace_hit(lines, start, trace, tool, subject):
             break
     final = lines[end].strip().removeprefix("error: ")
     context = "\n".join(lines[max(start, end - 6) : end + 1])
-    return _Hit(
-        end, tool, kind, final[len(kind) :].removeprefix(":").lstrip(), file, number, subject, context=context
-    )
+    return _Hit(end, tool, kind, final[len(kind) :].removeprefix(":").lstrip(), file, number, subject, context=context)
 
 
 def _hook_hit(lines, start, name, precommit):
@@ -272,9 +316,7 @@ def _formatter(lines, index, text, yapf_diff):
     if text.startswith("Would reformat: "):
         return _format_hit(index, "ruff format", text[len("Would reformat: ") :])
     if text.startswith("ERROR: ") and text.endswith(" Imports are incorrectly sorted and/or formatted."):
-        return _format_hit(
-            index, "isort", text[7:].removesuffix(" Imports are incorrectly sorted and/or formatted.")
-        )
+        return _format_hit(index, "isort", text[7:].removesuffix(" Imports are incorrectly sorted and/or formatted."))
     if index + 1 < len(lines):
         right = lines[index + 1]
         if text == "unformatted: File would be reformatted":
@@ -517,8 +559,11 @@ def _same_pytest_failure(summary: _Hit, detail: _Hit) -> bool:
         return summary.kind in (detail.kind, "Failed", "CollectionError")
     if subject and node and "::" in node and "::" in subject:
         return False
-    return (summary.kind == detail.kind and summary.message == detail.message
-            and (not detail.file or detail.file == summary.file))
+    return (
+        summary.kind == detail.kind
+        and summary.message == detail.message
+        and (not detail.file or detail.file == summary.file)
+    )
 
 
 class PythonAdapter(LanguageAdapter):
@@ -528,9 +573,22 @@ class PythonAdapter(LanguageAdapter):
     @staticmethod
     def is_dependency_file(path):
         name = Path(path).name.lower()
-        return (name.startswith(("requirements", "constraints")) and name.endswith((".txt", ".in"))
-                or name.startswith("pipfile") or name in {"pyproject.toml", "setup.py", "setup.cfg",
-                    "poetry.lock", "uv.lock", "pdm.lock", "environment.yml", "environment.yaml"})
+        return (
+            name.startswith(("requirements", "constraints"))
+            and name.endswith((".txt", ".in"))
+            or name.startswith("pipfile")
+            or name
+            in {
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+                "poetry.lock",
+                "uv.lock",
+                "pdm.lock",
+                "environment.yml",
+                "environment.yaml",
+            }
+        )
 
     def run_tests(self, selection, *, report_passes=False):
         if not selection:
@@ -542,8 +600,12 @@ class PythonAdapter(LanguageAdapter):
         lines = output.rstrip().splitlines()
         failed = []
         errors = self.extract_errors(output, failed_nodeids=failed)
-        result = dict(passed=exit_code in (0, 5), failed=failed, errors=errors,
-                      summary=lines[-1] if lines else f"pytest exited with code {exit_code}")
+        result = dict(
+            passed=exit_code in (0, 5),
+            failed=failed,
+            errors=errors,
+            summary=lines[-1] if lines else f"pytest exited with code {exit_code}",
+        )
         if report_passes:
             result["passed_ids"] = [s.removeprefix("PASSED ") for s in lines if s.startswith("PASSED ")]
         return result
@@ -589,8 +651,12 @@ class PythonAdapter(LanguageAdapter):
                     suppressed.add(previous.index)
                 summaries[hit.subject] = hit
                 node = hit.subject.split("::")
-                candidates = chain(by_subject.get(hit.subject, ()), by_subject.get(".".join(node[1:]), ()),
-                                   by_subject.get(node[-1], ()), by_message.get((hit.kind, hit.message), ()))
+                candidates = chain(
+                    by_subject.get(hit.subject, ()),
+                    by_subject.get(".".join(node[1:]), ()),
+                    by_subject.get(node[-1], ()),
+                    by_message.get((hit.kind, hit.message), ()),
+                )
                 for detail in candidates:
                     if _same_pytest_failure(hit, detail):
                         detail.file = detail.file or hit.file
@@ -606,13 +672,23 @@ class PythonAdapter(LanguageAdapter):
             if key in seen:
                 continue
             seen.add(key)
-            signature, variables = failure_signature(hit.tool, hit.kind or "error",
-                                                     hit.path_template or hit.message, self.signature_rules())
+            signature, variables = failure_signature(
+                hit.tool, hit.kind or "error", hit.path_template or hit.message, self.signature_rules()
+            )
             if hit.path_template:
                 variables = [hit.file]
-            result.append(dict(tool=hit.tool, error_type=hit.kind, file=hit.file, line=hit.line,
-                               message=hit.message, context=hit.context or "\n".join(lines[max(0, hit.index - 2):hit.index + 3]),
-                               signature=signature, variables=variables))
+            result.append(
+                dict(
+                    tool=hit.tool,
+                    error_type=hit.kind,
+                    file=hit.file,
+                    line=hit.line,
+                    message=hit.message,
+                    context=hit.context or "\n".join(lines[max(0, hit.index - 2) : hit.index + 3]),
+                    signature=signature,
+                    variables=variables,
+                )
+            )
         if failed_nodeids is not None:
             failed_nodeids.extend(summaries)
         return result

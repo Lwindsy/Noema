@@ -305,12 +305,7 @@ class GitHubAPI:
         return self.via_gh or bool(self._token)
 
     def request(self, method, path, payload=None, *, deadline=None):
-        if (
-            not path.startswith("/")
-            or path.startswith("//")
-            or "\\" in path
-            or any(ord(c) < 32 for c in path)
-        ):
+        if not path.startswith("/") or path.startswith("//") or "\\" in path or any(ord(c) < 32 for c in path):
             raise ValueError("Expected a GitHub API path")
         waited = retries = redirects = 0
         while True:

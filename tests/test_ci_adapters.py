@@ -27,19 +27,28 @@ def test_adapter_selection(tmp_path, marker):
 
 
 def test_pytest_detail_location_context_and_summary():
-    log = ("________ test_total ________\n>   check()\nE   ValueError: bad amount\n\n"
-           "tests/test_cart.py:17: ValueError\n=== short test summary info ===\n"
-           "FAILED tests/test_cart.py::test_total - ValueError: bad amount")
-    err, = adapter.extract_errors(log)
-    assert (err["tool"], err["error_type"], err["file"], err["line"]) == ("pytest", "ValueError", "tests/test_cart.py", 17)
+    log = (
+        "________ test_total ________\n>   check()\nE   ValueError: bad amount\n\n"
+        "tests/test_cart.py:17: ValueError\n=== short test summary info ===\n"
+        "FAILED tests/test_cart.py::test_total - ValueError: bad amount"
+    )
+    (err,) = adapter.extract_errors(log)
+    assert (err["tool"], err["error_type"], err["file"], err["line"]) == (
+        "pytest",
+        "ValueError",
+        "tests/test_cart.py",
+        17,
+    )
     assert err["message"] == "bad amount"
     assert "check()" in err["context"] and "E   ValueError" in err["context"]
 
 
 def test_pytest_collection_and_summary_only():
-    log = ("____ ERROR collecting tests/test_suite.py ____\nE   ModuleNotFoundError: No module named 'helper'\n"
-           "ERROR tests/test_suite.py - ModuleNotFoundError: No module named 'helper'\n"
-           "FAILED tests/test_other.py::test_value - assert 6 == 7")
+    log = (
+        "____ ERROR collecting tests/test_suite.py ____\nE   ModuleNotFoundError: No module named 'helper'\n"
+        "ERROR tests/test_suite.py - ModuleNotFoundError: No module named 'helper'\n"
+        "FAILED tests/test_other.py::test_value - assert 6 == 7"
+    )
     collection, assertion = adapter.extract_errors(log)
     assert collection["file"] == "tests/test_suite.py" and collection["line"] is None
     assert collection["signature"] == "pytest::ModuleNotFoundError::No module named <NAME>"
@@ -48,18 +57,26 @@ def test_pytest_collection_and_summary_only():
 
 
 def test_verbose_pytest_and_custom_exception_merge_with_summary():
-    log = ("tests/test_io.py::test_write FAILED [100%]\n____ test_write ____\n"
-           "E   client.StorageFull: disk full\n"
-           "FAILED tests/test_io.py::test_write - client.StorageFull: disk full")
-    error, = adapter.extract_errors(log)
-    assert (error["file"], error["error_type"], error["message"]) == ("tests/test_io.py", "client.StorageFull", "disk full")
+    log = (
+        "tests/test_io.py::test_write FAILED [100%]\n____ test_write ____\n"
+        "E   client.StorageFull: disk full\n"
+        "FAILED tests/test_io.py::test_write - client.StorageFull: disk full"
+    )
+    (error,) = adapter.extract_errors(log)
+    assert (error["file"], error["error_type"], error["message"]) == (
+        "tests/test_io.py",
+        "client.StorageFull",
+        "disk full",
+    )
 
 
 def test_independent_verbose_tests_and_collection_traceback():
-    log = ("tests/test_a.py::test_first FAILED\n"
-           "tests/test_a.py::test_second FAILED\n"
-           "____ ERROR collecting tests/test_other.py ____\n"
-           'File "src/core.py", line 23, in load\n        Raises:\n            CustomError\nImportError: bad import')
+    log = (
+        "tests/test_a.py::test_first FAILED\n"
+        "tests/test_a.py::test_second FAILED\n"
+        "____ ERROR collecting tests/test_other.py ____\n"
+        'File "src/core.py", line 23, in load\n        Raises:\n            CustomError\nImportError: bad import'
+    )
     first, second, err = adapter.extract_errors(log)
     assert first["message"] != second["message"]
     assert (err["file"], err["line"], err["error_type"]) == ("src/core.py", 23, "ImportError")
@@ -68,7 +85,7 @@ def test_independent_verbose_tests_and_collection_traceback():
 @pytest.mark.parametrize("tool", ["ruff", "flake8"])
 def test_linter_rule_dedup_and_windows_path(tool):
     line = r"C:\work\demo.py:21:5: F821 undefined name 'lost'"
-    err, = adapter.extract_errors(f"Run {tool} .\n{line}\n{line}")
+    (err,) = adapter.extract_errors(f"Run {tool} .\n{line}\n{line}")
     assert (err["tool"], err["error_type"], err["file"], err["line"]) == (tool, "F821", r"C:\work\demo.py", 21)
     assert err["variables"] == ["lost"]
 
@@ -83,16 +100,22 @@ def test_mypy_optional_column_code_and_nonerror():
     assert plain["error_type"] is None
 
 
-@pytest.mark.parametrize(("message", "kind"), [
-    ("Could not find a version that satisfies the requirement alpha>=7", "DistributionNotFound"),
-    ("No matching distribution found for alpha", "DistributionNotFound"),
-    ("Cannot install aa and bb because these package versions have conflicting dependencies.", "ResolutionImpossible"),
-    ("ResolutionImpossible: see dependency tree", "ResolutionImpossible"),
-    ("Failed building wheel for libbeta", "WheelBuildError"),
-    ("Could not build wheels for libbeta, which is required", "WheelBuildError"),
-])
+@pytest.mark.parametrize(
+    ("message", "kind"),
+    [
+        ("Could not find a version that satisfies the requirement alpha>=7", "DistributionNotFound"),
+        ("No matching distribution found for alpha", "DistributionNotFound"),
+        (
+            "Cannot install aa and bb because these package versions have conflicting dependencies.",
+            "ResolutionImpossible",
+        ),
+        ("ResolutionImpossible: see dependency tree", "ResolutionImpossible"),
+        ("Failed building wheel for libbeta", "WheelBuildError"),
+        ("Could not build wheels for libbeta, which is required", "WheelBuildError"),
+    ],
+)
 def test_pip_error_families(message, kind):
-    err, = adapter.extract_errors(f"ERROR: {message}\nERROR: {message}")
+    (err,) = adapter.extract_errors(f"ERROR: {message}\nERROR: {message}")
     assert (err["tool"], err["error_type"], err["message"]) == ("pip", kind, message)
     assert err["file"] is err["line"] is None
 
@@ -111,47 +134,59 @@ def test_skip_decorators(name):
 
 def test_skip_call_and_lookalikes():
     assert find_cheat_patterns("if absent: pytest.skip('later')") == ["pytest.skip("]
-    assert find_cheat_patterns(
-        "# @pytest.mark.skip\ns = '''pytest.skip(\\n@pytest.mark.xfail'''\n"
-        "def my_skip(): pass\nother.pytest.skip()\n@pytest.mark.skipper\ndef ordinary(): pass"
-    ) == []
+    assert (
+        find_cheat_patterns(
+            "# @pytest.mark.skip\ns = '''pytest.skip(\\n@pytest.mark.xfail'''\n"
+            "def my_skip(): pass\nother.pytest.skip()\n@pytest.mark.skipper\ndef ordinary(): pass"
+        )
+        == []
+    )
 
 
-@pytest.mark.parametrize(("source", "expected"), [
-    ("        value = 1\n    @pytest.mark.skip(reason='x')\n    def test_a():\n        pass\n", "pytest.mark.skip"),
-    ("    call(a,\n@pytest.mark.skipif(True, reason='x')\ndef test_c(): pass\n", "pytest.mark.skipif"),
-    ("            x = 1\n        pytest.skip('later')\n", "pytest.skip("),
-    ("pytestmark = pytest.mark.skip(reason='x')", "pytest.mark.skip"),
-    ("@pytest.mark.parametrize('a', [pytest.param(1, marks=pytest.mark.xfail)])", "pytest.mark.xfail"),
-])
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("        value = 1\n    @pytest.mark.skip(reason='x')\n    def test_a():\n        pass\n", "pytest.mark.skip"),
+        ("    call(a,\n@pytest.mark.skipif(True, reason='x')\ndef test_c(): pass\n", "pytest.mark.skipif"),
+        ("            x = 1\n        pytest.skip('later')\n", "pytest.skip("),
+        ("pytestmark = pytest.mark.skip(reason='x')", "pytest.mark.skip"),
+        ("@pytest.mark.parametrize('a', [pytest.param(1, marks=pytest.mark.xfail)])", "pytest.mark.xfail"),
+    ],
+)
 def test_skip_markers_in_incomplete_hunks_and_expressions(source, expected):
     assert find_cheat_patterns(source) == [expected]
 
 
 def test_broken_hunk_keeps_strings_and_comments_opaque():
-    source = ("        value = 1\n    text = '''line one\npytest.skip('text')\n'''\n"
-              "    # pytest.mark.skipif(True)\n    value = 'pytest.mark.xfail'\n"
-              "    pytest.mark.skipper\n    other.pytest.skip()\n    marks = pytest.mark.skip\n")
+    source = (
+        "        value = 1\n    text = '''line one\npytest.skip('text')\n'''\n"
+        "    # pytest.mark.skipif(True)\n    value = 'pytest.mark.xfail'\n"
+        "    pytest.mark.skipper\n    other.pytest.skip()\n    marks = pytest.mark.skip\n"
+    )
     assert find_cheat_patterns(source) == ["pytest.mark.skip"]
     assert find_cheat_patterns("call(\ns = '''unfinished\n@pytest.mark.skip\n") == []
 
 
 def test_assertion_explanations_are_not_separate_errors():
-    log = ("E   AssertionError: callback mismatch\nE   Expected: callback(1)\n"
-           "E   Actual: callback(2)\nE   Kwargs: {}\nE   Test: tests/test_callback.py\n"
-           "E   Traceback: detail follows\nE   Traceback (most recent call last):")
-    err, = adapter.extract_errors(log)
+    log = (
+        "E   AssertionError: callback mismatch\nE   Expected: callback(1)\n"
+        "E   Actual: callback(2)\nE   Kwargs: {}\nE   Test: tests/test_callback.py\n"
+        "E   Traceback: detail follows\nE   Traceback (most recent call last):"
+    )
+    (err,) = adapter.extract_errors(log)
     assert (err["error_type"], err["message"]) == ("AssertionError", "callback mismatch")
 
 
 @pytest.mark.parametrize("kind", ["client.StorageFull", "pexpect.exceptions.TIMEOUT", "InvalidLine"])
 def test_custom_exception_class_names_survive(kind):
-    err, = adapter.extract_errors(f"E   {kind}: unavailable")
+    (err,) = adapter.extract_errors(f"E   {kind}: unavailable")
     assert (err["error_type"], err["message"]) == (kind, "unavailable")
 
 
 def test_ruff_fix_marker_identifies_tool_and_is_removed_from_message():
-    first, second = adapter.extract_errors("a.py:2:1: I001 [*] imports out of order\nb.py:3:1: I001 imports out of order")
+    first, second = adapter.extract_errors(
+        "a.py:2:1: I001 [*] imports out of order\nb.py:3:1: I001 imports out of order"
+    )
     assert first["message"] == second["message"] == "imports out of order"
     assert first["tool"] == second["tool"] == "ruff"
     assert first["signature"] == second["signature"]
@@ -186,7 +221,10 @@ def test_related_tests_union_and_distance(tmp_path, prefix, monkeypatch):
 
     monkeypatch.setattr(ast, "parse", count)
     assert adapter.related_tests([prefix + "pkg/core.py", "tests/test_modified.py"], tmp_path) == [
-        "tests/core_test.py", "tests/test_core.py", "tests/test_modified.py", "tests/test_alpha.py",
+        "tests/core_test.py",
+        "tests/test_core.py",
+        "tests/test_modified.py",
+        "tests/test_alpha.py",
         "tests/test_beta.py",
     ]
     assert max(parsed.values()) == 1 and not marker.exists()
@@ -220,13 +258,20 @@ def test_pytest_command_quotes_selection():
     assert adapter.run_tests([]) is None
 
 
-@pytest.mark.parametrize("code,line,summary,nodeids", [
-    (0, "", "1 passed in 0.1s", []),
-    (1, "FAILED tests/test_a.py::test_sum[1] - ValueError: incorrect", "1 failed in 0.1s",
-     ["tests/test_a.py::test_sum[1]"]),
-    (2, "ERROR tests/test_a.py - ImportError: missing", "1 error in 0.1s", ["tests/test_a.py"]),
-    (5, "", "no tests ran in 0.1s", []),
-])
+@pytest.mark.parametrize(
+    "code,line,summary,nodeids",
+    [
+        (0, "", "1 passed in 0.1s", []),
+        (
+            1,
+            "FAILED tests/test_a.py::test_sum[1] - ValueError: incorrect",
+            "1 failed in 0.1s",
+            ["tests/test_a.py::test_sum[1]"],
+        ),
+        (2, "ERROR tests/test_a.py - ImportError: missing", "1 error in 0.1s", ["tests/test_a.py"]),
+        (5, "", "no tests ran in 0.1s", []),
+    ],
+)
 def test_pytest_results(code, line, summary, nodeids):
     output = f"{line}\n{summary}\n"
     result = adapter.parse_test_results(code, output)
@@ -246,9 +291,7 @@ def test_pytest_results(code, line, summary, nodeids):
 def test_formatter_file_identity_and_signatures(tool, pattern, summary):
     a, b = "src/one file.py", "plain"
     body = "@@ -1 +1 @@ def problematic():\n-bad.py:2:3: F821 fake\n+E   ValueError: fake"
-    errors = adapter.extract_errors(
-        "\n".join([pattern.format(a), body, pattern.format(a), pattern.format(b), summary])
-    )
+    errors = adapter.extract_errors("\n".join([pattern.format(a), body, pattern.format(a), pattern.format(b), summary]))
     assert [e["file"] for e in errors] == [a, b]
     assert all(e["tool"] == tool and e["variables"] == [e["file"]] for e in errors)
     assert_single_line_signatures(*errors)
@@ -366,9 +409,7 @@ def test_only_first_e_line_can_introduce_a_custom_exception():
         "builtins.Warning",
         "another.OtherFailure",
     ]
-    annotated = (
-        "error: E   Failed: assertion did not raise\nE   Hint: explanatory line\nerror: E   Note: more detail"
-    )
+    annotated = "error: E   Failed: assertion did not raise\nE   Hint: explanatory line\nerror: E   Note: more detail"
     assert [e["error_type"] for e in adapter.extract_errors(annotated)] == ["Failed"]
 
 

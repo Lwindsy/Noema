@@ -12,14 +12,16 @@ from .python_policy import tomllib
 
 
 _SKIP = {
-    "actions/checkout",         # The failure checkout is already mounted.
-    "actions/cache",            # Start with a cold dependency cache.
-    "actions/cache/restore",    # A cold run restores no cache entries.
-    "actions/cache/save",       # Saving a cache affects future jobs only.
+    "actions/checkout",  # The failure checkout is already mounted.
+    "actions/cache",  # Start with a cold dependency cache.
+    "actions/cache/restore",  # A cold run restores no cache entries.
+    "actions/cache/save",  # Saving a cache affects future jobs only.
     "actions/upload-artifact",  # Publishing a copy does not install anything.
 }
-_UV_CACHE = set("""enable-cache cache-dependency-glob restore-cache save-cache cache-suffix cache-local-path
-                   prune-cache cache-python ignore-nothing-to-cache""".split())
+_UV_CACHE = set(
+    """enable-cache cache-dependency-glob restore-cache save-cache cache-suffix cache-local-path
+                   prune-cache cache-python ignore-nothing-to-cache""".split()
+)
 _PIP = "python -m pip install "
 
 
@@ -53,7 +55,7 @@ def _install(package, version):
 def _uv(inputs, repo):
     directory = inputs.pop("working-directory", ".") or "."
     if directory == WORKDIR or directory.startswith(WORKDIR + "/"):
-        directory = directory[len(WORKDIR):].lstrip("/") or "."
+        directory = directory[len(WORKDIR) :].lstrip("/") or "."
     if Path(directory).is_absolute() or ".." in Path(directory).parts:
         raise ValueError("unsupported input: working-directory")
     versions = inputs.pop("version", "")
@@ -98,23 +100,39 @@ def _ruff(inputs, ref, repo):
             if project.is_file():
                 data = _toml(root, project.relative_to(root))
                 deps = data.get("project", {})
-                groups = [deps.get("dependencies", []), *deps.get("optional-dependencies", {}).values(),
-                          *data.get("dependency-groups", {}).values()]
+                groups = [
+                    deps.get("dependencies", []),
+                    *deps.get("optional-dependencies", {}).values(),
+                    *data.get("dependency-groups", {}).values(),
+                ]
                 poetry = data.get("tool", {}).get("poetry", {})
                 for group in [poetry, *poetry.get("group", {}).values()]:
                     constraint = group.get("dependencies", {}).get("ruff")
                     if isinstance(constraint, str):
                         groups.append(["ruff " + constraint])
-                version = next((s[4:].strip() for group in groups for s in group if isinstance(s, str)
-                                and re.match(r"^ruff(?=[\s=~!<>^])", s, re.I)), "")
+                version = next(
+                    (
+                        s[4:].strip()
+                        for group in groups
+                        for s in group
+                        if isinstance(s, str) and re.match(r"^ruff(?=[\s=~!<>^])", s, re.I)
+                    ),
+                    "",
+                )
                 break
             path = path.parent
     return [_install("ruff", version)], shlex.join(["ruff", *inputs["args"].split(), *src])
 
 
-_SPELL_OPTIONS = dict(builtin="--builtin", config="--config", exclude_file="--exclude-file",
-                      ignore_words_file="--ignore-words", ignore_words_list="--ignore-words-list",
-                      uri_ignore_words_list="--uri-ignore-words-list", skip="--skip")
+_SPELL_OPTIONS = dict(
+    builtin="--builtin",
+    config="--config",
+    exclude_file="--exclude-file",
+    ignore_words_file="--ignore-words",
+    ignore_words_list="--ignore-words-list",
+    uri_ignore_words_list="--uri-ignore-words-list",
+    skip="--skip",
+)
 
 
 def _codespell(inputs, ref, repo):
@@ -135,9 +153,11 @@ def _codespell(inputs, ref, repo):
 def _typos(inputs, ref, repo):
     if not re.fullmatch(r"v\d+\.\d+\.\d+", ref):
         raise ValueError("typos release tag required")
-    url = f'https://github.com/crate-ci/typos/releases/download/{ref}/typos-{ref}-$(uname -m)-unknown-linux-musl.tar.gz'
-    install = (f'archive=$(mktemp) && curl -fsSL "{url}" -o "$archive" && mkdir -p "$HOME/.local/bin"'
-               ' && tar -xzf "$archive" -C "$HOME/.local/bin" ./typos && rm "$archive"')
+    url = f"https://github.com/crate-ci/typos/releases/download/{ref}/typos-{ref}-$(uname -m)-unknown-linux-musl.tar.gz"
+    install = (
+        f'archive=$(mktemp) && curl -fsSL "{url}" -o "$archive" && mkdir -p "$HOME/.local/bin"'
+        ' && tar -xzf "$archive" -C "$HOME/.local/bin" ./typos && rm "$archive"'
+    )
     args = []
     for key in ("isolated", "write_changes"):
         if inputs[key] == "true":
@@ -164,14 +184,32 @@ def _pre_commit_hooks(inputs):
 
 # A command sequence ends with the offline check. Version-dependent actions build their plan from the ref.
 _CHECKS = {
-    "pre-commit/action": (dict(extra_args="--all-files"), (
-        _PIP + "pre-commit", _pre_commit_hooks,
-        lambda inputs: "pre-commit run --show-diff-on-failure --color=always " + inputs["extra_args"],
-    )),
-    "psf/black": ({"options": "--check --diff", "src": ".", "version": "", "jupyter": "false", "black_args": "",
-                   "use_pyproject": "false", "output-file": "", "summary": "true"}, _black),
+    "pre-commit/action": (
+        dict(extra_args="--all-files"),
+        (
+            _PIP + "pre-commit",
+            _pre_commit_hooks,
+            lambda inputs: "pre-commit run --show-diff-on-failure --color=always " + inputs["extra_args"],
+        ),
+    ),
+    "psf/black": (
+        {
+            "options": "--check --diff",
+            "src": ".",
+            "version": "",
+            "jupyter": "false",
+            "black_args": "",
+            "use_pyproject": "false",
+            "output-file": "",
+            "summary": "true",
+        },
+        _black,
+    ),
     "astral-sh/ruff-action": (dict(args="check", src=".", version=""), _ruff),
-    "codespell-project/actions-codespell": (dict.fromkeys([*_SPELL_OPTIONS, "check_filenames", "check_hidden", "path"], ""), _codespell),
+    "codespell-project/actions-codespell": (
+        dict.fromkeys([*_SPELL_OPTIONS, "check_filenames", "check_hidden", "path"], ""),
+        _codespell,
+    ),
     "crate-ci/typos": (dict(files=".", isolated="false", write_changes="false", config=""), _typos),
 }
 
@@ -197,8 +235,11 @@ def _shell_command(shell, command):
         return "bash --noprofile --norc -eo pipefail -c " + shlex.quote(command)
     if re.fullmatch(r"(?:bash|sh)(?:\s+(?:-[elux]+|--noprofile|--norc|-o\s+pipefail))*\s+\{0\}", shell):
         prefix = shlex.join(shell.split()[:-1])
-        return ("""script=$(mktemp) && trap 'rm -f "$script"' EXIT && printf '%s\\n' """
-                + shlex.quote(command) + f' > "$script" && {prefix} "$script"')
+        return (
+            """script=$(mktemp) && trap 'rm -f "$script"' EXIT && printf '%s\\n' """
+            + shlex.quote(command)
+            + f' > "$script" && {prefix} "$script"'
+        )
     raise ValueError(f"unsupported shell: {shell}")
 
 
@@ -218,23 +259,38 @@ def _wayback_url(service):
 def env_spec(workflow, repo):
     """Describe the archived steps through the failure without executing them."""
     blockers = list(workflow["blockers"])
-    spec = dict(image=DEFAULT_IMAGE, setup=[], env={}, repro_command="", repro_env={},
-                repro_working_directory=None, pypi_wayback=None, blockers=blockers, notes=[])
+    spec = dict(
+        image=DEFAULT_IMAGE,
+        setup=[],
+        env={},
+        repro_command="",
+        repro_env={},
+        repro_working_directory=None,
+        pypi_wayback=None,
+        blockers=blockers,
+        notes=[],
+    )
     if blockers:
         return spec
     job, matrix = workflow["job"], workflow["matrix"]
     root, end = workflow["workflow"], workflow["step_index"]
 
     # Replay pushes a branch. Keep unobserved push payload fields unknown.
-    github = dict(workspace=WORKDIR, event_name=REPLAY_EVENT, ref_type="branch", head_ref="", base_ref="",
-                  event=Partial(pull_request=None, inputs=None))
+    github = dict(
+        workspace=WORKDIR,
+        event_name=REPLAY_EVENT,
+        ref_type="branch",
+        head_ref="",
+        base_ref="",
+        event=Partial(pull_request=None, inputs=None),
+    )
 
     def private_secrets(expression):
         tokens = _TOKEN.findall(expression)
         for i, token in enumerate(tokens):
             if token.lower() != "secrets" or (i and tokens[i - 1] == "."):
                 continue
-            tail = tokens[i + 1:i + 4]
+            tail = tokens[i + 1 : i + 4]
             if len(tail) >= 2 and tail[0] == ".":
                 key = tail[1]
             elif len(tail) == 3 and tail[0] == "[" and tail[2] == "]" and tail[1].startswith("'"):
@@ -354,7 +410,9 @@ def env_spec(workflow, repo):
             label = f"{'failed' if failed else 'setup'} action: {uses}"
             try:
                 if action == "astral-sh/setup-uv" and not failed:
-                    install, directory, python = _uv(field({k: v for k, v in inputs.items() if k not in _UV_CACHE}), repo)
+                    install, directory, python = _uv(
+                        field({k: v for k, v in inputs.items() if k not in _UV_CACHE}), repo
+                    )
                     setup(install, directory if directory != "." else None)
                     if python:
                         versions.add(python.strip())
@@ -396,7 +454,7 @@ def env_spec(workflow, repo):
         else:
             setup(command, directory)
 
-    for i, step in enumerate(job["steps"][:end + 1]):
+    for i, step in enumerate(job["steps"][: end + 1]):
         failed = i == end
         leaves = list(expand(step, failed, {}, None, 0))
         if failed and step.get("uses", "").startswith("./"):

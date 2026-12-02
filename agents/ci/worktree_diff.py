@@ -47,9 +47,7 @@ def _index(workspace, base, scratch):
 
 
 def _entries(tree, git):
-    records = iter(
-        git("diff-index", "--cached", "--raw", "--no-abbrev", "-z", "-M", tree, "--").split(b"\0")[:-1]
-    )
+    records = iter(git("diff-index", "--cached", "--raw", "--no-abbrev", "-z", "-M", tree, "--").split(b"\0")[:-1])
 
     for header in records:
         old_mode, new_mode, old_oid, new_oid, status = header[1:].split()
@@ -95,7 +93,9 @@ def worktree_patch(workspace, base, *, scratch_parent=None, with_stat=False):
         )
         if with_stat:
             added = deleted = 0
-            for row in git("diff", "--cached", "--numstat", "--no-ext-diff", "--no-textconv", "-M", tree, "--").splitlines():
+            for row in git(
+                "diff", "--cached", "--numstat", "--no-ext-diff", "--no-textconv", "-M", tree, "--"
+            ).splitlines():
                 plus, minus, _ = row.split(b"\t", 2)
                 if plus != b"-":
                     added += int(plus)

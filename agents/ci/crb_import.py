@@ -16,10 +16,7 @@ from uuid import uuid4
 from .task import Task, read_tasks, utc_timestamp, write_tasks
 
 
-DATASET_URL = (
-    "https://huggingface.co/datasets/ci-benchmark-user/ci-repair-bench/"
-    "resolve/main/ci_repair_dataset.parquet"
-)
+DATASET_URL = "https://huggingface.co/datasets/ci-benchmark-user/ci-repair-bench/resolve/main/ci_repair_dataset.parquet"
 TEST_REPO_THRESHOLD = 6
 EXPECTED = {"total_rows": 565, "test_repos": 19, "test_rows": 385, "dev_rows": 180}
 ORACLE_FIELDS = ("diff", "changed_files", "error_type", "failure_types", "failure_subtypes", "failure_details")
@@ -147,11 +144,20 @@ def _write_row(row: dict, out: Path, used: set[str]) -> Task:
         job_name = _log_job(logs[0]) if logs else None
         steps = []
     task = Task(
-        id=task_id, source="crb", split="dev", language=row["language"].lower(),
-        repo=f"{owner}/{name}", failed_sha=row["sha_fail"],
-        failed_at=utc_timestamp(row["commit_date"]), workflow_path=row["workflow_path"],
-        job_name=job_name, step_name=steps[0] if steps else None, failed_jobs=jobs,
-        repro_command=None, env=None, log_snapshot=f"logs/{task_id}.txt",
+        id=task_id,
+        source="crb",
+        split="dev",
+        language=row["language"].lower(),
+        repo=f"{owner}/{name}",
+        failed_sha=row["sha_fail"],
+        failed_at=utc_timestamp(row["commit_date"]),
+        workflow_path=row["workflow_path"],
+        job_name=job_name,
+        step_name=steps[0] if steps else None,
+        failed_jobs=jobs,
+        repro_command=None,
+        env=None,
+        log_snapshot=f"logs/{task_id}.txt",
         reference_fix_sha=row["sha_success"],
     )
     write_log_snapshot(out / task.log_snapshot, ((_log_job(log), log["log"]) for log in logs))
@@ -202,8 +208,10 @@ def _write_splits(groups: dict[str, list[Task]], out: Path, sha256: str) -> dict
         splits[split] = {"repos": repo_totals[split], "rows": len(tasks)}
 
     counts = {
-        "total_rows": len(dates), "test_repos": repo_totals["test"],
-        "test_rows": len(by_split["test"]), "dev_rows": len(by_split["dev"]),
+        "total_rows": len(dates),
+        "test_repos": repo_totals["test"],
+        "test_rows": len(by_split["test"]),
+        "dev_rows": len(by_split["dev"]),
     }
     ranked = sorted(groups, key=lambda name: (-len(groups[name]), name))
     stats = {

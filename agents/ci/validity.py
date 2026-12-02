@@ -25,8 +25,13 @@ from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, 
 
 
 CATEGORIES = (
-    "usable", "baseline_passed", "baseline_other_failure", "fix_failed",
-    "fix_unavailable", "not_runnable", "infra",
+    "usable",
+    "baseline_passed",
+    "baseline_other_failure",
+    "fix_failed",
+    "fix_unavailable",
+    "not_runnable",
+    "infra",
 )
 RETRYABLE = {"api_error", "infra", "timeout", "no_signal", "error"}
 LARGE_REPOSITORIES = {"conda", "cpython", "scapy"}
@@ -74,10 +79,13 @@ class _QueueAdmission:
                 self.changed.notify_all()
 
         with self.changed:
-            self.changed.wait_for(lambda: (
-                (not large or not self.large)
-                and None not in self.queued.values() and sum(self.queued.values()) <= self.maximum
-            ))
+            self.changed.wait_for(
+                lambda: (
+                    (not large or not self.large)
+                    and None not in self.queued.values()
+                    and sum(self.queued.values()) <= self.maximum
+                )
+            )
             self.queued[key] = None  # Hold the next push until this one becomes visible.
             if large:
                 self.large.add(key)
@@ -94,13 +102,18 @@ def _proven_name_collisions(names, workflow):
     # A complete runtime list can resolve uncertain templates. A collision whose
     # names are proven in YAML still leaves the historical definition ambiguous
     # when only one of the definitions is present in the replay.
-    return {name for name, candidates in job_name_candidates(names, workflow).items()
-            if sum(kind == "exact" for _, kind in candidates) > 1}
+    return {
+        name
+        for name, candidates in job_name_candidates(names, workflow).items()
+        if sum(kind == "exact" for _, kind in candidates) > 1
+    }
 
 
 def _baseline_jobs(task, jobs, *, complete, workflow):
-    originals = [(job, pilot._mapped_job_name(normalize_job_name(job["job_name"]), DEFAULT_RUNNER_MAP))
-                 for job in task.failed_jobs]
+    originals = [
+        (job, pilot._mapped_job_name(normalize_job_name(job["job_name"]), DEFAULT_RUNNER_MAP))
+        for job in task.failed_jobs
+    ]
     if not originals:
         return {}
     counts = Counter(expected for _, expected in originals)
@@ -114,12 +127,16 @@ def _baseline_jobs(task, jobs, *, complete, workflow):
             actual.setdefault(name, []).append(job)
     names_complete = complete and jobs is not None and not hidden_names
     matches_by_name = {
-        job["job_name"]: [observed for alias in {normalize_job_name(job["job_name"]), expected}
-                          for observed in actual.get(alias, ())]
+        job["job_name"]: [
+            observed for alias in {normalize_job_name(job["job_name"]), expected} for observed in actual.get(alias, ())
+        ]
         for job, expected in originals
     }
-    unique_names = {expected for job, expected in originals
-                    if names_complete and counts[expected] == 1 and len(matches_by_name[job["job_name"]]) == 1}
+    unique_names = {
+        expected
+        for job, expected in originals
+        if names_complete and counts[expected] == 1 and len(matches_by_name[job["job_name"]]) == 1
+    }
     collisions = _proven_name_collisions(unique_names, workflow) if unique_names else set()
     states = {}
     for original, expected in originals:
@@ -167,16 +184,26 @@ def classify(baseline: dict, fix: dict, reproduced: bool) -> str:
 
 
 def _arm_record(result, attempts, elapsed):
-    record = {key: result[key] for key in (
-        "verdict", "reason", "actions_url", "queued_seconds", "runner_labels"
-    ) if key in result}
-    record["runs"] = [dict(id=r["id"], conclusion=r["conclusion"], url=r["html_url"])
-                      for r in result.get("workflow_runs", [])]
-    record.update(attempts=attempts, elapsed_seconds=round(elapsed, 2), judgment_version=JUDGMENT_VERSION)
-    record["jobs"] = None if result.get("jobs") is None else [
-        {key: job.get(key) for key in ("id", "run_id", "name", "status", "conclusion", "failed_step", "failed_steps")}
-        for job in result["jobs"]
+    record = {
+        key: result[key]
+        for key in ("verdict", "reason", "actions_url", "queued_seconds", "runner_labels")
+        if key in result
+    }
+    record["runs"] = [
+        dict(id=r["id"], conclusion=r["conclusion"], url=r["html_url"]) for r in result.get("workflow_runs", [])
     ]
+    record.update(attempts=attempts, elapsed_seconds=round(elapsed, 2), judgment_version=JUDGMENT_VERSION)
+    record["jobs"] = (
+        None
+        if result.get("jobs") is None
+        else [
+            {
+                key: job.get(key)
+                for key in ("id", "run_id", "name", "status", "conclusion", "failed_step", "failed_steps")
+            }
+            for job in result["jobs"]
+        ]
+    )
     return record
 
 
@@ -202,8 +229,9 @@ def _confirm_push(state, task, api, delay):
         if branch is None:
             # Older versions recorded the commit before publishing but omitted its branch.
             refs = api.request("GET", f"{endpoint}/git/matching-refs/heads/{prefix.rstrip('/')}")
-            if any(ref["ref"].startswith(f"refs/heads/{prefix}") and ref["object"]["sha"] == state["sha"]
-                   for ref in refs):
+            if any(
+                ref["ref"].startswith(f"refs/heads/{prefix}") and ref["object"]["sha"] == state["sha"] for ref in refs
+            ):
                 return "published"
         else:
             try:
@@ -226,8 +254,24 @@ def _retry_published(result, publication):
     )
 
 
-def _run_arm(task, target, work, path, label, lock, queue, token, api, org, polling, checkout_timeout, retries,
-             workflow, *, rejudge=False):
+def _run_arm(
+    task,
+    target,
+    work,
+    path,
+    label,
+    lock,
+    queue,
+    token,
+    api,
+    org,
+    polling,
+    checkout_timeout,
+    retries,
+    workflow,
+    *,
+    rejudge=False,
+):
     started = time.monotonic()
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"target": target}
     if state["target"] != target:
@@ -288,19 +332,25 @@ def _run_arm(task, target, work, path, label, lock, queue, token, api, org, poll
                 for key in ("sha", "push_started", "branch", "run_ids"):
                     state.pop(key, None)
                 _atomic_json(path, state)
-            options = dict(resume_sha=state.get("sha"), push_started=state.get("push_started"),
-                           run_ids=state.get("run_ids", ()), save_push=save_push, finish_push=finish_push,
-                           checkpoint=checkpoint, save_checkout=save_checkout, arm=label)
-            result = _attempt_arm(task, target, work, label, lock, queue, token, api, org,
-                                  polling, checkout_timeout, workflow, options)
+            options = dict(
+                resume_sha=state.get("sha"),
+                push_started=state.get("push_started"),
+                run_ids=state.get("run_ids", ()),
+                save_push=save_push,
+                finish_push=finish_push,
+                checkpoint=checkpoint,
+                save_checkout=save_checkout,
+                arm=label,
+            )
+            result = _attempt_arm(
+                task, target, work, label, lock, queue, token, api, org, polling, checkout_timeout, workflow, options
+            )
         if not rejudge and _retry_published(result, state["publication"]):
             state["publication"] = "retry"
             _atomic_json(path, state)
         if result["verdict"] not in RETRYABLE or attempt > retries:
             break
-        earlier.append({key: result[key] for key in (
-            "verdict", "reason", "actions_url"
-        ) if key in result})
+        earlier.append({key: result[key] for key in ("verdict", "reason", "actions_url") if key in result})
         time.sleep(polling["interval"])
     record = _arm_record(result, attempt, time.monotonic() - started)
     if earlier:
@@ -310,8 +360,7 @@ def _run_arm(task, target, work, path, label, lock, queue, token, api, org, poll
     return state["result"]
 
 
-def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
-                 polling, checkout_timeout, workflow, options):
+def _attempt_arm(task, target, work, label, lock, queue, token, api, org, polling, checkout_timeout, workflow, options):
     attempt = uuid4().hex
     large = target.split("/")[1].casefold() in LARGE_REPOSITORIES or len(task.failed_jobs) >= 10
     owned = None
@@ -337,9 +386,17 @@ def _attempt_arm(task, target, work, label, lock, queue, token, api, org,
                     return failure
             try:
                 return run_outer_loop(
-                    task, checkout, workflow, target, f"{attempt}-{label}", org=org, token=token,
-                    api=api, push_lock=lock,
-                    validity=dict(options, set_queued=set_queued, after_push=remove_workspace), **polling,
+                    task,
+                    checkout,
+                    workflow,
+                    target,
+                    f"{attempt}-{label}",
+                    org=org,
+                    token=token,
+                    api=api,
+                    push_lock=lock,
+                    validity=dict(options, set_queued=set_queued, after_push=remove_workspace),
+                    **polling,
                 )
             except (TimeoutError, WorkspaceTimeoutError):
                 return dict(verdict="timeout", reason="publish_timeout")
@@ -439,15 +496,19 @@ def _needs_rejudge(root, task, row, targets, unavailable):
         if row.get("reason") not in {"fork_lookup", "fork_mapping"}:
             return False
         allocation = unavailable.get(task.id, {})
-        return (targets.get(task.id, (None, None, None))[2] == "ready"
-                or bool(allocation.get("target")) or _transient_fork_lookup(allocation))
+        return (
+            targets.get(task.id, (None, None, None))[2] == "ready"
+            or bool(allocation.get("target"))
+            or _transient_fork_lookup(allocation)
+        )
     try:
         workflow = _workflow_snapshot(root, task)
     except (OSError, ValueError):
         return False
     previous = {job["name"]: job["outcome"] for job in row.get("baseline_jobs", [])}
-    current = _baseline_jobs(task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"},
-                             workflow=workflow)
+    current = _baseline_jobs(
+        task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"}, workflow=workflow
+    )
     return previous != current
 
 
@@ -482,8 +543,7 @@ def run(args) -> None:
     if args.split == "test" and not args.allow_test_reference:
         raise ValueError("Testing this split requires --allow-test-reference")
     require_yaml()
-    if (args.workers < 1 or args.max_queued < 0 or args.retries < 1
-            or args.limit is not None and args.limit < 1):
+    if args.workers < 1 or args.max_queued < 0 or args.retries < 1 or args.limit is not None and args.limit < 1:
         raise ValueError("Expected positive workers, retries and limit, and a nonnegative queue threshold")
     polling = dict(interval=args.poll_interval, first_wait=args.first_wait)
     if not all(math.isfinite(n) and n > 0 for n in (args.checkout_timeout, *polling.values())):
@@ -524,19 +584,31 @@ def run(args) -> None:
         checkpoints = results / ".checkpoints"
         checkpoints.mkdir(exist_ok=True)
         rejudge = {
-            task.id for task in tasks if args.rejudge and task.id in prior and task.id not in approved
+            task.id
+            for task in tasks
+            if args.rejudge
+            and task.id in prior
+            and task.id not in approved
             and _needs_rejudge(root, task, prior[task.id], targets, unavailable)
         }
-        pending = [t for t in tasks if t.id not in prior or (
-            t.id in rejudge or (args.retry_infra and prior[t.id]["category"] == "infra")
-        )][:args.limit]
+        pending = [
+            t
+            for t in tasks
+            if t.id not in prior or (t.id in rejudge or (args.retry_infra and prior[t.id]["category"] == "infra"))
+        ][: args.limit]
         completed = 0
 
         def progress():
-            _atomic_json(results / "progress.json", dict(
-                split=args.split, running=len(active), completed_this_run=completed,
-                elapsed_seconds=round(time.monotonic() - began), updated_at=_utc_now(),
-            ))
+            _atomic_json(
+                results / "progress.json",
+                dict(
+                    split=args.split,
+                    running=len(active),
+                    completed_this_run=completed,
+                    elapsed_seconds=round(time.monotonic() - began),
+                    updated_at=_utc_now(),
+                ),
+            )
 
         def process(task):
             nonlocal completed
@@ -545,11 +617,28 @@ def run(args) -> None:
                 progress()
             started = time.monotonic()
             try:
-                row = _evaluate(task, targets, sources, unavailable, locks, queue, work, root, checkpoints,
-                                token, api, args, polling, rejudge=task.id in rejudge)
-                row.update(task_id=task.id, split=task.split,
-                           judgment_version=JUDGMENT_VERSION,
-                           elapsed_seconds=round(time.monotonic() - started, 2))
+                row = _evaluate(
+                    task,
+                    targets,
+                    sources,
+                    unavailable,
+                    locks,
+                    queue,
+                    work,
+                    root,
+                    checkpoints,
+                    token,
+                    api,
+                    args,
+                    polling,
+                    rejudge=task.id in rejudge,
+                )
+                row.update(
+                    task_id=task.id,
+                    split=task.split,
+                    judgment_version=JUDGMENT_VERSION,
+                    elapsed_seconds=round(time.monotonic() - started, 2),
+                )
                 if task.id in rejudge or prior.get(task.id, {}).get("rejudged_from") is not None:
                     row["rejudged_from"] = prior[task.id].get("rejudged_from", prior[task.id]["category"])
                 with write_lock:
@@ -570,17 +659,35 @@ def run(args) -> None:
             pool.shutdown(cancel_futures=True)
 
 
-def _evaluate(task, targets, sources, unavailable, locks, queue, work, root, checkpoints, token, api, args, polling,
-              *, rejudge=False):
+def _evaluate(
+    task,
+    targets,
+    sources,
+    unavailable,
+    locks,
+    queue,
+    work,
+    root,
+    checkpoints,
+    token,
+    api,
+    args,
+    polling,
+    *,
+    rejudge=False,
+):
     mapping = targets.get(task.id)
     if not mapping or mapping[0].casefold() != task.repo.casefold() or mapping[2] != "ready":
         allocation = unavailable.get(task.id, {})
-        target, reason = (_retry_fork_lookup(task, sources, api, args.org, args.retries, polling["interval"],
-                                             allocation=allocation)
-                          if _transient_fork_lookup(allocation) else (None, "fork_mapping"))
+        target, reason = (
+            _retry_fork_lookup(task, sources, api, args.org, args.retries, polling["interval"], allocation=allocation)
+            if _transient_fork_lookup(allocation)
+            else (None, "fork_mapping")
+        )
         if target is None:
-            return dict(category="infra" if reason == "fork_lookup" else "not_runnable", reason=reason,
-                        baseline=None, fix=None)
+            return dict(
+                category="infra" if reason == "fork_lookup" else "not_runnable", reason=reason, baseline=None, fix=None
+            )
     else:
         target = mapping[1]
     try:
@@ -589,16 +696,36 @@ def _evaluate(task, targets, sources, unavailable, locks, queue, work, root, che
         return dict(category="not_runnable", reason="workflow_snapshot", baseline=None, fix=None)
     lock = locks.setdefault(target.casefold(), Lock())
     baseline, fix = (
-        _run_arm(task, target, work, checkpoints / f"{task.id}-{label}.json", label,
-                 lock, queue, token, api, args.org, polling, args.checkout_timeout, args.retries,
-                 workflow, rejudge=rejudge)
+        _run_arm(
+            task,
+            target,
+            work,
+            checkpoints / f"{task.id}-{label}.json",
+            label,
+            lock,
+            queue,
+            token,
+            api,
+            args.org,
+            polling,
+            args.checkout_timeout,
+            args.retries,
+            workflow,
+            rejudge=rejudge,
+        )
         for label in ("baseline", "fix")
     )
-    states = _baseline_jobs(task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"}, workflow=workflow)
+    states = _baseline_jobs(
+        task, baseline["jobs"], complete=baseline["verdict"] in {"passed", "failed"}, workflow=workflow
+    )
     reproduced = "reproduced" in states.values()
-    row = dict(category=classify(baseline, fix, reproduced), baseline_reproduced=reproduced,
-               baseline_jobs=[dict(name=name, outcome=outcome) for name, outcome in states.items()],
-               baseline=baseline, fix=fix)
+    row = dict(
+        category=classify(baseline, fix, reproduced),
+        baseline_reproduced=reproduced,
+        baseline_jobs=[dict(name=name, outcome=outcome) for name, outcome in states.items()],
+        baseline=baseline,
+        fix=fix,
+    )
     if not task.failed_jobs:
         row["baseline_diagnostic"] = "no_original_failed_jobs"
     elif not reproduced and "ambiguous" in states.values():
@@ -654,22 +781,44 @@ def report(args) -> None:
     arms = [row[key] for row in data for key in ("baseline", "fix") if row.get(key)]
     issues = Counter(arm.get("reason") or arm["verdict"] for arm in arms if arm["verdict"] in RETRYABLE)
     issues.update(row["reason"] for row in data if row["category"] == "infra" and "reason" in row)
-    lines = ["# CRB validity check", "", f"Updated {_utc_now()}", "",
-             "| Split | Completed | Usable | Baseline passed | Different baseline failure | Fix failed | Fix unavailable | Not runnable | Infrastructure | Pending |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = [
+        "# CRB validity check",
+        "",
+        f"Updated {_utc_now()}",
+        "",
+        "| Split | Completed | Usable | Baseline passed | Different baseline failure | Fix failed | Fix unavailable | Not runnable | Infrastructure | Pending |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
     for split, counts in [*statuses.items(), ("total", Counter(statuses["test"]) + Counter(statuses["dev"]))]:
         total = sum(counts.values())
         values = [str(counts.get(c, 0)) for c in (*CATEGORIES, "pending")]
         lines.append(f"| {split} | {total - counts.get('pending', 0)}/{total} | " + " | ".join(values) + " |")
-    lines.extend(["", f"Running tasks {sum(row['running'] for row in progress)}. Estimated remaining time {eta}.",
-                  "Infrastructure observations were " + (", ".join(f"{reason} ({n})" for reason, n in issues.items()) or "none") + ".",
-                  "A task is usable when at least one original failed job reproduces at its recorded step "
-                  "(or fails when no step was recorded) and the repair workflow succeeds with every job successful or skipped."])
-    lines.extend(["", "## Exclusions with a Git tag step failure", "",
-                  "Counts use failed step names and matching archived commands as evidence of possible missing tags.", "",
-                  "| Split | Different baseline failure | Fix failed | Total |", "| --- | ---: | ---: | ---: |"])
+    lines.extend(
+        [
+            "",
+            f"Running tasks {sum(row['running'] for row in progress)}. Estimated remaining time {eta}.",
+            "Infrastructure observations were "
+            + (", ".join(f"{reason} ({n})" for reason, n in issues.items()) or "none")
+            + ".",
+            "A task is usable when at least one original failed job reproduces at its recorded step "
+            "(or fails when no step was recorded) and the repair workflow succeeds with every job successful or skipped.",
+        ]
+    )
+    lines.extend(
+        [
+            "",
+            "## Exclusions with a Git tag step failure",
+            "",
+            "Counts use failed step names and matching archived commands as evidence of possible missing tags.",
+            "",
+            "| Split | Different baseline failure | Fix failed | Total |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
     for split, counts in tag_step_counts.items():
-        lines.append(f"| {split} | {counts['baseline_other_failure']} | {counts['fix_failed']} | {sum(counts.values())} |")
+        lines.append(
+            f"| {split} | {counts['baseline_other_failure']} | {counts['fix_failed']} | {sum(counts.values())} |"
+        )
     rejudged = [row for row in data if "rejudged_from" in row]
     if rejudged:
         lines.extend(["", f"## Rejudged results ({len(rejudged)})", ""])
@@ -677,10 +826,16 @@ def report(args) -> None:
     tmp = output / "STATUS.tmp"
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     tmp.replace(output / "STATUS.md")
-    _atomic_json(output / "validity.json", dict(counts=statuses,
-                 exclusion_subcategories=dict(git_tag_step_failure={split: dict(counts)
-                                                                    for split, counts in tag_step_counts.items()}),
-                 tasks=data))
+    _atomic_json(
+        output / "validity.json",
+        dict(
+            counts=statuses,
+            exclusion_subcategories=dict(
+                git_tag_step_failure={split: dict(counts) for split, counts in tag_step_counts.items()}
+            ),
+            tasks=data,
+        ),
+    )
 
 
 def register_cli(commands) -> None:
@@ -701,7 +856,9 @@ def register_cli(commands) -> None:
     runner.add_argument("--max-queued", type=int, default=4)
     runner.add_argument("--retries", type=int, default=1)
     runner.add_argument("--retry-infra", action="store_true")
-    runner.add_argument("--rejudge", action="store_true", help="Re-evaluate earlier judgments using the saved runs first")
+    runner.add_argument(
+        "--rejudge", action="store_true", help="Re-evaluate earlier judgments using the saved runs first"
+    )
     runner.add_argument("--keep-reviewed", type=Path, help="Retain existing judgments for these reviewed task IDs")
     runner.add_argument("--checkout-timeout", type=float, default=CHECKOUT_TIMEOUT)
     runner.add_argument("--poll-interval", type=float, default=30)

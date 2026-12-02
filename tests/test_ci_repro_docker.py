@@ -17,16 +17,29 @@ from agents.ci.task import Task
 
 
 CID = "a" * 64
-MOUNTS = json.dumps([{"Type": "bind", "Destination": docker.WORKDIR},
-                     {"Type": "volume", "Destination": docker.CACHE_DIR}]).encode()
+MOUNTS = json.dumps(
+    [{"Type": "bind", "Destination": docker.WORKDIR}, {"Type": "volume", "Destination": docker.CACHE_DIR}]
+).encode()
 
 
 @pytest.fixture
 def task():
-    return Task(id="ci-sample-12345678", source="crb", split="dev", language="python", repo="fork/demo",
-                failed_sha="a" * 40, failed_at="2025-01-01T00:00:00Z", workflow_path="ci.yml",
-                job_name=None, step_name=None, repro_command=None, env=None,
-                log_snapshot="logs/ci-sample-12345678.txt", reference_fix_sha="b" * 40)
+    return Task(
+        id="ci-sample-12345678",
+        source="crb",
+        split="dev",
+        language="python",
+        repo="fork/demo",
+        failed_sha="a" * 40,
+        failed_at="2025-01-01T00:00:00Z",
+        workflow_path="ci.yml",
+        job_name=None,
+        step_name=None,
+        repro_command=None,
+        env=None,
+        log_snapshot="logs/ci-sample-12345678.txt",
+        reference_fix_sha="b" * 40,
+    )
 
 
 @pytest.fixture
@@ -34,6 +47,7 @@ def control(monkeypatch):
     def reply(cmd, **kwargs):
         output = {"image": b"sha256:cached", "create": CID.encode(), "inspect": MOUNTS}.get(cmd[1], b"")
         return subprocess.CompletedProcess(cmd, 0, output, b"")
+
     command = Mock(side_effect=reply)
     monkeypatch.setattr(docker.subprocess, "run", command)
     return command
@@ -54,18 +68,36 @@ def exec_mock(monkeypatch, output, status):
 def test_isolated_prepare_and_explicit_environment(task, tmp_path, control, monkeypatch):
     checkout = tmp_path / "src+\u6d4b\u8bd5, checkout"
     checkout.mkdir()
-    secrets = {key: f"dummy-{i}-not-for-docker" for i, key in enumerate(
-        ("GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "APIKEY"))}
+    secrets = {
+        key: f"dummy-{i}-not-for-docker"
+        for i, key in enumerate(("GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "APIKEY"))
+    }
     for key, value in secrets.items():
         monkeypatch.setenv(key, value)
-    backend = DockerBackend(checkout, image="test-image:1", network="none", environment={"BUILD_MODE": "ci"},
-                            pids_limit=31, memory="350m", cpus=.75)
+    backend = DockerBackend(
+        checkout,
+        image="test-image:1",
+        network="none",
+        environment={"BUILD_MODE": "ci"},
+        pids_limit=31,
+        memory="350m",
+        cpus=0.75,
+    )
     env = backend.prepare(replace(task, env={"image": "ignored-image"}))
-    assert (env.task_id, env.container_id, env.checkout, env.image) == (task.id, CID, checkout.resolve(), "test-image:1")
+    assert (env.task_id, env.container_id, env.checkout, env.image) == (
+        task.id,
+        CID,
+        checkout.resolve(),
+        "test-image:1",
+    )
     create = next(c.args[0] for c in control.call_args_list if c.args[0][1] == "create")
-    mounts = [dict(field.split("=", 1) for field in next(csv.reader([m])) if "=" in field) for m in options(create, "--mount")]
-    assert mounts == [dict(type="bind", source=str(checkout.resolve()), target="/workspace"),
-                      dict(type="volume", source=docker.cache_volume(task.repo), target=docker.CACHE_DIR)]
+    mounts = [
+        dict(field.split("=", 1) for field in next(csv.reader([m])) if "=" in field) for m in options(create, "--mount")
+    ]
+    assert mounts == [
+        dict(type="bind", source=str(checkout.resolve()), target="/workspace"),
+        dict(type="volume", source=docker.cache_volume(task.repo), target=docker.CACHE_DIR),
+    ]
     assert "--privileged" not in create and "--env-file" not in create and "-v" not in create
     assert options(create, "--security-opt") == ["no-new-privileges"]
     assert options(create, "--pids-limit") == ["31"] and options(create, "--memory") == ["350m"]
@@ -87,8 +119,21 @@ def test_isolated_prepare_and_explicit_environment(task, tmp_path, control, monk
             assert all(name not in arg and value not in arg for arg in argv)
 
 
-@pytest.mark.parametrize("forbidden", ["GitHub_USER", "ANTHROPIC_BASE", "OpenAI_model", "myToKen",
-                                       "secret_folder", "ACCESS_KEY", "db_password", "APIKEY", "API", "PAT"])
+@pytest.mark.parametrize(
+    "forbidden",
+    [
+        "GitHub_USER",
+        "ANTHROPIC_BASE",
+        "OpenAI_model",
+        "myToKen",
+        "secret_folder",
+        "ACCESS_KEY",
+        "db_password",
+        "APIKEY",
+        "API",
+        "PAT",
+    ],
+)
 def test_reject_credential_like_names(tmp_path, forbidden):
     with pytest.raises(ValueError, match="credential") as error:
         DockerBackend(tmp_path, environment={forbidden: "private-test-value"})
@@ -111,7 +156,18 @@ def test_posix_cache_initialization(task, tmp_path, control, monkeypatch):
     DockerBackend(tmp_path).prepare(task)
     cmds = [c.args[0] for c in control.call_args_list]
     assert options(next(c for c in cmds if c[1] == "create"), "--user") == ["1234:4321"]
-    assert ["docker", "exec", "--user", "0:0", "--workdir", "/", CID, "/bin/chown", "1234:4321", docker.CACHE_DIR] in cmds
+    assert [
+        "docker",
+        "exec",
+        "--user",
+        "0:0",
+        "--workdir",
+        "/",
+        CID,
+        "/bin/chown",
+        "1234:4321",
+        docker.CACHE_DIR,
+    ] in cmds
 
 
 def test_repository_dotfiles_do_not_prevent_mount(task, tmp_path, control):
@@ -189,7 +245,9 @@ def test_session_cleanup_and_missing_container(task, tmp_path, control):
 
 
 def test_stale_cleanup_only_removes_filtered_ids(control):
-    control.side_effect = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b"id1\nid2\n" if cmd[1] == "ps" else b"", b"")
+    control.side_effect = lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, b"id1\nid2\n" if cmd[1] == "ps" else b"", b""
+    )
     cleanup_labeled()
     cmds = [c.args[0] for c in control.call_args_list]
     assert options(cmds[0], "--filter") == ["label=noema-ci=1"]
@@ -199,8 +257,10 @@ def test_stale_cleanup_only_removes_filtered_ids(control):
 def test_prepare_failure_removes_created_container(task, tmp_path, control):
     control.side_effect = [
         subprocess.CompletedProcess([], 0, b"sha256:cached", b""),
-        subprocess.CompletedProcess([], 0, CID.encode(), b""), subprocess.CompletedProcess([], 0, MOUNTS, b""),
-        subprocess.CompletedProcess([], 1, b"", b"start failed"), subprocess.CompletedProcess([], 0, b"", b""),
+        subprocess.CompletedProcess([], 0, CID.encode(), b""),
+        subprocess.CompletedProcess([], 0, MOUNTS, b""),
+        subprocess.CompletedProcess([], 1, b"", b"start failed"),
+        subprocess.CompletedProcess([], 0, b"", b""),
     ]
     with pytest.raises(DockerError, match="start failed"):
         DockerBackend(tmp_path).prepare(task)
@@ -224,7 +284,8 @@ def test_create_timeout_only_reconciles_its_unique_label(task, tmp_path, control
     control.side_effect = [
         subprocess.CompletedProcess([], 0, b"sha256:cached", b""),
         subprocess.TimeoutExpired("docker create", 120),
-        subprocess.CompletedProcess([], 0, CID.encode(), b""), subprocess.CompletedProcess([], 0, b"", b""),
+        subprocess.CompletedProcess([], 0, CID.encode(), b""),
+        subprocess.CompletedProcess([], 0, b"", b""),
     ]
     with pytest.raises(DockerError, match="timed out"):
         DockerBackend(tmp_path).prepare(task)
@@ -236,8 +297,11 @@ def test_create_timeout_only_reconciles_its_unique_label(task, tmp_path, control
 
 @pytest.mark.parametrize("missing_binary", [True, False])
 def test_unavailable_docker(task, tmp_path, control, missing_binary):
-    control.side_effect = (FileNotFoundError("docker") if missing_binary else
-                           lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, b"", b"Cannot connect to daemon"))
+    control.side_effect = (
+        FileNotFoundError("docker")
+        if missing_binary
+        else lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, b"", b"Cannot connect to daemon")
+    )
     with pytest.raises(DockerError, match="Docker CLI unavailable|Cannot connect to daemon"):
         DockerBackend(tmp_path).prepare(task)
     assert len(control.call_args_list) == 1
@@ -276,7 +340,9 @@ def test_pull_only_on_cache_miss_with_separate_timeout(task, tmp_path, control, 
 def test_pull_errors_are_environment_errors(task, tmp_path, control, times_out):
     control.side_effect = [
         subprocess.CompletedProcess([], 1, b"", b"Error: No such object: image"),
-        subprocess.TimeoutExpired("docker pull", 955) if times_out else subprocess.CompletedProcess([], 1, b"", b"registry denied"),
+        subprocess.TimeoutExpired("docker pull", 955)
+        if times_out
+        else subprocess.CompletedProcess([], 1, b"", b"registry denied"),
     ]
     with pytest.raises(ImagePullError, match="955s" if times_out else "registry denied"):
         DockerBackend(tmp_path, pull_timeout=955).prepare(task)
@@ -395,12 +461,26 @@ def test_setup_commands_require_matching_network_state(task, tmp_path, control, 
 @pytest.mark.parametrize("live", ["setup"], indirect=True)
 def test_live_setup_disconnect_and_reconnect(live):
     backend, env = live
-    peer = docker_cli("run", "-d", "--rm", "--pull=never", "--network", "bridge", "--label", "noema-ci-test=related",
-                      "--entrypoint", "python", env.image, "-m", "http.server", "8000")
+    peer = docker_cli(
+        "run",
+        "-d",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "bridge",
+        "--label",
+        "noema-ci-test=related",
+        "--entrypoint",
+        "python",
+        env.image,
+        "-m",
+        "http.server",
+        "8000",
+    )
     peer.check_returncode()
     cid = peer.stdout.decode().strip()
     try:
-        address = docker_cli("inspect", "--format", "{{(index .NetworkSettings.Networks \"bridge\").IPAddress}}", cid)
+        address = docker_cli("inspect", "--format", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', cid)
         address.check_returncode()
         ip = address.stdout.decode().strip()
         probe = f"""python - <<'PY'
@@ -421,8 +501,10 @@ PY"""
         assert backend.run(env, probe, 10, network=True)[0] == 0
         backend.offline(env)
         assert backend.run(env, probe, 10)[0] == 7
-        loopback = ("import socket; assert [n for _, n in socket.if_nameindex()] == ['lo']; "
-                    "s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); socket.create_connection(s.getsockname())")
+        loopback = (
+            "import socket; assert [n for _, n in socket.if_nameindex()] == ['lo']; "
+            "s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); socket.create_connection(s.getsockname())"
+        )
         assert backend.run(env, f'python -c "{loopback}"', 5)[0] == 0
         backend.online(env)
         assert backend.run(env, probe, 10, network=True)[0] == 0
@@ -434,7 +516,9 @@ PY"""
 @pytest.mark.skipif(os.name != "posix", reason="POSIX bind mount ownership")
 def test_live_posix_ownership_and_offline_install(live):
     backend, env = live
-    code, output = backend.run(env, 'umask 077; test "$(id -u)" = 0 && mkdir root-setup && echo ready > root-setup/file', 30, root=True)
+    code, output = backend.run(
+        env, 'umask 077; test "$(id -u)" = 0 && mkdir root-setup && echo ready > root-setup/file', 30, root=True
+    )
     assert code == 0, output
     created = env.checkout / "root-setup/file"
     assert created.stat().st_uid == created.parent.stat().st_uid == os.getuid()
@@ -442,10 +526,12 @@ def test_live_posix_ownership_and_offline_install(live):
     created.unlink()
     created.parent.rmdir()
     make_probe_wheel(env.checkout)
-    command = ('set -e; test "$USER" = noema; test "$LOGNAME" = noema; test -w "$HOME"; test -w "$PIP_CACHE_DIR"; '
-               'mkdir created; echo one > created/item; '
-               'python -m pip install --disable-pip-version-check --no-index --no-deps --target=installed ./*.whl; '
-               'PYTHONPATH=installed python -c "import ci_probe; assert ci_probe.value == 42"')
+    command = (
+        'set -e; test "$USER" = noema; test "$LOGNAME" = noema; test -w "$HOME"; test -w "$PIP_CACHE_DIR"; '
+        "mkdir created; echo one > created/item; "
+        "python -m pip install --disable-pip-version-check --no-index --no-deps --target=installed ./*.whl; "
+        'PYTHONPATH=installed python -c "import ci_probe; assert ci_probe.value == 42"'
+    )
     code, output = backend.run(env, command, 30)
     assert code == 0, output
     item = env.checkout / "created/item"
@@ -456,9 +542,11 @@ def test_live_posix_ownership_and_offline_install(live):
 
 
 def make_probe_wheel(checkout):
-    files = {"ci_probe.py": "value = 42\n",
-             "ci_probe-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: ci-probe\nVersion: 1.0\n",
-             "ci_probe-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
+    files = {
+        "ci_probe.py": "value = 42\n",
+        "ci_probe-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: ci-probe\nVersion: 1.0\n",
+        "ci_probe-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
     record = "ci_probe-1.0.dist-info/RECORD"
     files[record] = "".join(f"{name},,\n" for name in [*files, record])
     with zipfile.ZipFile(checkout / "ci_probe-1.0-py3-none-any.whl", "w") as wheel:

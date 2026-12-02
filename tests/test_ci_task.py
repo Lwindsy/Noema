@@ -9,11 +9,21 @@ from agents.ci.task import Task, read_tasks, utc_timestamp, write_tasks
 @pytest.fixture
 def record():
     return dict(
-        id="crb-example-aaaaaaaa", source="crb", split="dev", language="python",
-        repo="owner/example", failed_sha="a" * 40, failed_at="2025-03-30T00:00:00Z",
-        workflow_path=".github/workflows/ci.yml", job_name="build", step_name="tests",
-        repro_command=None, env=None, log_snapshot="logs/crb-example-aaaaaaaa.txt",
-        reference_fix_sha="b" * 40, failed_jobs=[{"job_name": "build", "steps": ["tests"]}],
+        id="crb-example-aaaaaaaa",
+        source="crb",
+        split="dev",
+        language="python",
+        repo="owner/example",
+        failed_sha="a" * 40,
+        failed_at="2025-03-30T00:00:00Z",
+        workflow_path=".github/workflows/ci.yml",
+        job_name="build",
+        step_name="tests",
+        repro_command=None,
+        env=None,
+        log_snapshot="logs/crb-example-aaaaaaaa.txt",
+        reference_fix_sha="b" * 40,
+        failed_jobs=[{"job_name": "build", "steps": ["tests"]}],
     )
 
 
@@ -25,16 +35,24 @@ def test_task_round_trip(tmp_path, record):
     assert b"\r" not in path.read_bytes()
 
 
-@pytest.mark.parametrize(("field", "invalid"), [
-    ("split", "validation"), ("failed_sha", "a" * 39),
-    ("reference_fix_sha", "x" * 40), ("failed_at", "2025-02-30T00:00:00Z"),
-    ("env", []), ("repro_command", 123),
-    ("failed_jobs", None), ("failed_jobs", {"job_name": "build", "steps": []}),
-    ("failed_jobs", [{}]), ("failed_jobs", [{"job_name": 1, "steps": []}]),
-    ("failed_jobs", [{"job_name": "build", "steps": "tests"}]),
-    ("failed_jobs", [{"job_name": "build", "steps": [4]}]),
-    ("failed_jobs", [{"job_name": "build", "steps": [], "diff": "patch"}]),
-])
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("split", "validation"),
+        ("failed_sha", "a" * 39),
+        ("reference_fix_sha", "x" * 40),
+        ("failed_at", "2025-02-30T00:00:00Z"),
+        ("env", []),
+        ("repro_command", 123),
+        ("failed_jobs", None),
+        ("failed_jobs", {"job_name": "build", "steps": []}),
+        ("failed_jobs", [{}]),
+        ("failed_jobs", [{"job_name": 1, "steps": []}]),
+        ("failed_jobs", [{"job_name": "build", "steps": "tests"}]),
+        ("failed_jobs", [{"job_name": "build", "steps": [4]}]),
+        ("failed_jobs", [{"job_name": "build", "steps": [], "diff": "patch"}]),
+    ],
+)
 def test_invalid_field(tmp_path, record, field, invalid):
     path = tmp_path / "tasks.jsonl"
     path.write_text(json.dumps(dict(record, **{field: invalid})), encoding="utf-8")
@@ -55,7 +73,7 @@ def test_read_first_version_without_failed_jobs(tmp_path, record):
     del record["failed_jobs"]
     path = tmp_path / "tasks.jsonl"
     path.write_text(json.dumps(record), encoding="utf-8")
-    task, = read_tasks(path)
+    (task,) = read_tasks(path)
     assert task.failed_jobs == []
 
 

@@ -33,10 +33,14 @@ def local_config():
     return configuration() | dict(inner=INNER.copy(), backend=dict(kind="docker", network="setup"))
 
 
-@pytest.mark.parametrize("inner,backend", [
-    (INNER, {"kind": "none"}), (dict(kind="local", setup_timeout_seconds=20), dict(kind="docker", network="setup")),
-    (INNER | {"command_timeout_seconds": 0}, dict(kind="docker", network="setup")),
-])
+@pytest.mark.parametrize(
+    "inner,backend",
+    [
+        (INNER, {"kind": "none"}),
+        (dict(kind="local", setup_timeout_seconds=20), dict(kind="docker", network="setup")),
+        (INNER | {"command_timeout_seconds": 0}, dict(kind="docker", network="setup")),
+    ],
+)
 def test_invalid_local_config(inner, backend):
     with pytest.raises(ValueError):
         validate_config(configuration() | dict(inner=inner, backend=backend))
@@ -93,7 +97,7 @@ def trial(tmp_path, monkeypatch):
     git(work, "add", ".")
     git(work, "commit", "-m", "fixture")
     base = git(work, "rev-parse", "HEAD")
-    record = task(base, "d"*40)
+    record = task(base, "d" * 40)
     (tmp_path / "workflows").mkdir()
     (tmp_path / "workflows/fixture.yml").touch()
     cfg = local_config()
@@ -102,9 +106,17 @@ def trial(tmp_path, monkeypatch):
     backend = Backend(work, image=DEFAULT_IMAGE)
     monkeypatch.setattr(local, "DockerBackend", Mock(return_value=backend))
     adapter = Mock(wraps=get_adapter("python"))
-    spec = dict(image=DEFAULT_IMAGE, setup=[dict(name="check", run="pip check", env={"CHECK": "a b"},
-                                                  working_directory="pkg dir")], env={}, blockers=[], notes=[],
-                repro_command="reproduce-probe", repro_env={}, repro_working_directory=None, pypi_wayback=None)
+    spec = dict(
+        image=DEFAULT_IMAGE,
+        setup=[dict(name="check", run="pip check", env={"CHECK": "a b"}, working_directory="pkg dir")],
+        env={},
+        blockers=[],
+        notes=[],
+        repro_command="reproduce-probe",
+        repro_env={},
+        repro_working_directory=None,
+        pypi_wayback=None,
+    )
     adapter.env_spec.return_value = spec
     monkeypatch.setattr(local, "locate_failure", lambda *_: {})
 
@@ -140,16 +152,25 @@ def test_prepare_states_and_prompt(trial, status):
         assert all(not online and seconds == 15 for _, seconds, online in backend.calls[1:])
 
 
-@pytest.mark.parametrize("log,diagnostics,codes,matches,status", [
-    (RUFF_LOG, [WEBUI_F821] * 2, [1, 1], [True, True], "reproduced"),
-    (RUFF_LOG, [WEBUI_F821.replace("F821", "F822")] * 2, [1, 1], [False, False], "not_reproduced"),
-    (RUFF_LOG, [WEBUI_F821.replace("Undefined name", "Different message")] * 2, [1, 1], [False, False], "not_reproduced"),
-    (ARCHIVED, [LINT, LINT], [1, 1], [True, True], "reproduced"),
-    (ARCHIVED, [OFFLINE_PIP, OFFLINE_PIP], [1, 1], [False, False], "not_reproduced"),
-    (ARCHIVED, [LINT, OFFLINE_PIP], [1, 1], [True, False], "not_reproduced"),
-    ("", [LINT, LINT], [1, 1], [False, False], "not_reproduced"),
-    (ARCHIVED, [LINT, LINT], [1, 124], [True, True], "not_reproduced"),
-])
+@pytest.mark.parametrize(
+    "log,diagnostics,codes,matches,status",
+    [
+        (RUFF_LOG, [WEBUI_F821] * 2, [1, 1], [True, True], "reproduced"),
+        (RUFF_LOG, [WEBUI_F821.replace("F821", "F822")] * 2, [1, 1], [False, False], "not_reproduced"),
+        (
+            RUFF_LOG,
+            [WEBUI_F821.replace("Undefined name", "Different message")] * 2,
+            [1, 1],
+            [False, False],
+            "not_reproduced",
+        ),
+        (ARCHIVED, [LINT, LINT], [1, 1], [True, True], "reproduced"),
+        (ARCHIVED, [OFFLINE_PIP, OFFLINE_PIP], [1, 1], [False, False], "not_reproduced"),
+        (ARCHIVED, [LINT, OFFLINE_PIP], [1, 1], [True, False], "not_reproduced"),
+        ("", [LINT, LINT], [1, 1], [False, False], "not_reproduced"),
+        (ARCHIVED, [LINT, LINT], [1, 124], [True, True], "not_reproduced"),
+    ],
+)
 def test_reproduction_matches_dossier_on_both_runs(trial, log, diagnostics, codes, matches, status):
     env, backend, _, work, base, prepare = trial
     backend.diagnostics, backend.repro = iter(diagnostics), codes.copy()
@@ -175,16 +196,37 @@ def test_proxy_lifecycle_and_rewrite(trial, monkeypatch, install):
     ensure, remove = Mock(), Mock()
     monkeypatch.setattr(local, "_ensure_image", ensure)
     monkeypatch.setattr(local, "_remove", remove)
-    control = Mock(side_effect=["task-instance", "proxy", '[{"Mounts":[],"Config":{"Env":[]}}]', "[]", "", "172.17.0.5"])
+    control = Mock(
+        side_effect=["task-instance", "proxy", '[{"Mounts":[],"Config":{"Env":[]}}]', "[]", "", "172.17.0.5"]
+    )
     monkeypatch.setattr(local, "_control", control)
     prepare()
     ensure.assert_called_once_with(local.WAYBACK, 30)
     assert local.WAYBACK.endswith("@sha256:9f8e60cb4dcc03e5e27b37bacc809492e755ad39b95641aa9d90db3127cd36fd")
     args = control.call_args_list[1].args
     name = args[args.index("--name") + 1]
-    assert args == ("create", "--pull=never", "--name", name, "--network", "bridge", "--label", "noema-ci=1",
-                    "--label", "noema-ci-instance=task-instance", "--memory", "512m", "--cpus", "1",
-                    "--pids-limit", "256", "--security-opt", "no-new-privileges", "--", local.WAYBACK)
+    assert args == (
+        "create",
+        "--pull=never",
+        "--name",
+        name,
+        "--network",
+        "bridge",
+        "--label",
+        "noema-ci=1",
+        "--label",
+        "noema-ci-instance=task-instance",
+        "--memory",
+        "512m",
+        "--cpus",
+        "1",
+        "--pids-limit",
+        "256",
+        "--security-opt",
+        "no-new-privileges",
+        "--",
+        local.WAYBACK,
+    )
     assert backend.calls[1][0].count("http://172.17.0.5:8080/") == 2
     for variable in ("PIP_TRUSTED_HOST", "UV_INSECURE_HOST"):
         assert f"{variable}=172.17.0.5 " in backend.calls[1][0]
@@ -194,8 +236,9 @@ def test_proxy_lifecycle_and_rewrite(trial, monkeypatch, install):
     assert env.record["status"] == ("reproduced" if install == 0 else "setup_failed")
 
 
-@pytest.mark.parametrize("original,expected", [("PASSED " + NODE, "fail"), ("FAILED " + NODE, "pass"),
-                                               ("SKIPPED example", "pass")])
+@pytest.mark.parametrize(
+    "original,expected", [("PASSED " + NODE, "fail"), ("FAILED " + NODE, "pass"), ("SKIPPED example", "pass")]
+)
 def test_baseline_requires_positive_pass_and_restores_candidate(trial, original, expected):
     env, backend, _, work, base, prepare = trial
     prepare()
@@ -229,18 +272,21 @@ def test_restore_failure_stops_gate_and_preserves_original(trial, monkeypatch):
     monkeypatch.setattr(Path, "rename", fail_restore)
     verdict = env.gate(work, base, None)
     assert verdict["status"] == "error" and "restore" in verdict["reason"] and KEY not in verdict["reason"]
-    held, = work.parent.glob("candidate-*/app.py")
+    (held,) = work.parent.glob("candidate-*/app.py")
     assert held.read_text() == "fixed"
 
 
 MISSING_PYTEST = (1, "/usr/local/bin/python: No module named pytest")
 
 
-@pytest.mark.parametrize("candidate,original,expected", [
-    (MISSING_PYTEST, MISSING_PYTEST, "pass"),
-    ((2, "ImportError: broken import\nERROR test_app.py - collection interrupted"), (0, "1 passed"), "fail"),
-    ((124, "timeout"), (1, "FAILED " + NODE + " - AssertionError: old\n1 failed"), "fail"),
-])
+@pytest.mark.parametrize(
+    "candidate,original,expected",
+    [
+        (MISSING_PYTEST, MISSING_PYTEST, "pass"),
+        ((2, "ImportError: broken import\nERROR test_app.py - collection interrupted"), (0, "1 passed"), "fail"),
+        ((124, "timeout"), (1, "FAILED " + NODE + " - AssertionError: old\n1 failed"), "fail"),
+    ],
+)
 def test_incomplete_related_tests_compare_baseline(trial, candidate, original, expected):
     env, backend, _, work, base, prepare = trial
     prepare()
@@ -307,7 +353,7 @@ def test_live_local_setup_reproduction_and_gate(tmp_path):
     git(work, "add", ".")
     git(work, "commit", "-m", "fixture")
     base = git(work, "rev-parse", "HEAD")
-    record = replace(task(base, "a"*40), job_name="build", step_name="Test", repo="noema-ci-fixture/" + uuid4().hex)
+    record = replace(task(base, "a" * 40), job_name="build", step_name="Test", repo="noema-ci-fixture/" + uuid4().hex)
     archive = tmp_path / "workflows"
     archive.mkdir()
     (archive / "fixture.yml").write_text("""jobs:
@@ -322,8 +368,10 @@ def test_live_local_setup_reproduction_and_gate(tmp_path):
     env = local.LocalEnvironment(cfg, credential_cleaner(cfg))
     volume = cache_volume(record.repo)
     try:
-        ci_log = ('Traceback (most recent call last):\n  File "/ci/check.py", line 2, in <module>\n'
-                  '    assert ci_probe.value == 1\nAssertionError')
+        ci_log = (
+            'Traceback (most recent call last):\n  File "/ci/check.py", line 2, in <module>\n'
+            "    assert ci_probe.value == 1\nAssertionError"
+        )
         env.prepare(record, work, tmp_path, get_adapter("python"), dossier=build_dossier(record, [("build", ci_log)]))
         assert env.record["image"] == DEFAULT_IMAGE and env.record["status"] == "reproduced", env.record
         assert [r["exit_code"] for r in env.record["reproduction"]] == [1, 1]

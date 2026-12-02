@@ -70,13 +70,16 @@ def price_for(model: str) -> tuple[Price, bool]:
     return DEFAULT_PRICE, False
 
 
-def estimate_cost(model: str, input_tokens: int, output_tokens: int,
-                  cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> tuple[float, bool]:
+def estimate_cost(
+    model: str, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0, cache_write_tokens: int = 0
+) -> tuple[float, bool]:
     """USD estimate. ``input_tokens`` is the total prompt size, including cached tokens."""
     price, known = price_for(model)
     uncached = max(0, input_tokens - cache_read_tokens - cache_write_tokens)
-    cost = (uncached * price.input
-            + cache_write_tokens * price.input * price.cache_write
-            + cache_read_tokens * price.input * price.cache_read
-            + output_tokens * price.output) / 1_000_000
+    cost = (
+        uncached * price.input
+        + cache_write_tokens * price.input * price.cache_write
+        + cache_read_tokens * price.input * price.cache_read
+        + output_tokens * price.output
+    ) / 1_000_000
     return cost, known

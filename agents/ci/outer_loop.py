@@ -30,9 +30,7 @@ from .workspace import WorkspaceError, _git, _remove_readonly, _transport_error
 
 
 _ON = re.compile(r"""^(?:on|'on'|"on")[ \t]*:(?=[ \t\r\n#]|$)""")
-_USES = re.compile(
-    r"""^\s*(?:-\s+)?(?:uses|'uses'|"uses")\s*:\s*(?:"([^"]+)"|'([^']+)'|([^#]+?))\s*(?:#.*)?$"""
-)
+_USES = re.compile(r"""^\s*(?:-\s+)?(?:uses|'uses'|"uses")\s*:\s*(?:"([^"]+)"|'([^']+)'|([^#]+?))\s*(?:#.*)?$""")
 _BLOCK = re.compile(r"""^(\s*)(?:-\s+)?[^#:\n]+:\s*[|>][0-9+-]*\s*(?:#.*)?$""")
 _INFRA = ("cancelled", "timed_out", "startup_failure", "stale", "action_required")
 _ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
@@ -44,13 +42,31 @@ _MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}")
 _ROUTING_MATRIX = r"matrix\.([\w-]+(?:\.[\w-]+)*)"
 _ROUTING_SUFFIX = re.compile(r"\$\{\{\s*" + _ROUTING_MATRIX + r"\s*\}\}(-[\w.-]+)")
 _ROUTING_FALLBACK = re.compile(r"\$\{\{\s*" + _ROUTING_MATRIX + r"\s*\|\|\s*'([\w.-]+)'\s*\}\}")
-_STANDARD_RUNNERS = frozenset({
-    "ubuntu-slim", "ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04",
-    "ubuntu-22.04-arm", "ubuntu-24.04-arm", "ubuntu-26.04-arm",
-    "windows-latest", "windows-2022", "windows-2025", "windows-2025-vs2026",
-    "windows-11-arm", "windows-11-vs2026-arm",
-    "macos-latest", "macos-14", "macos-15", "macos-15-intel", "macos-26", "macos-26-intel", "xcode-27",
-})
+_STANDARD_RUNNERS = frozenset(
+    {
+        "ubuntu-slim",
+        "ubuntu-latest",
+        "ubuntu-22.04",
+        "ubuntu-24.04",
+        "ubuntu-26.04",
+        "ubuntu-22.04-arm",
+        "ubuntu-24.04-arm",
+        "ubuntu-26.04-arm",
+        "windows-latest",
+        "windows-2022",
+        "windows-2025",
+        "windows-2025-vs2026",
+        "windows-11-arm",
+        "windows-11-vs2026-arm",
+        "macos-latest",
+        "macos-14",
+        "macos-15",
+        "macos-15-intel",
+        "macos-26",
+        "macos-26-intel",
+        "xcode-27",
+    }
+)
 
 
 class NonstandardRunnerError(ValueError):
@@ -260,8 +276,11 @@ def _references(text):
 def _ensure_standard_runners(text, runner_map=None):
     mapping = runner_map or {}
     fields = list(_runner_fields(text))
-    routings = [(path, pos, value) for path, pos, value in fields
-                if len(path) >= 3 and path[0] == "jobs" and path[2] == "runs-on"]
+    routings = [
+        (path, pos, value)
+        for path, pos, value in fields
+        if len(path) >= 3 and path[0] == "jobs" and path[2] == "runs-on"
+    ]
     calls = [value for path, _, value in fields if len(path) == 3 and path[0] == "jobs" and path[2] == "uses"]
     if any(not call.startswith("./.github/workflows/") for call in calls) or not (routings or calls):
         raise NonstandardRunnerError("Workflow runner routing cannot be verified")
@@ -278,19 +297,26 @@ def _ensure_standard_runners(text, runner_map=None):
             prefix = (*path[:2], "strategy", "matrix")
             key = tuple(reference[1].split("."))
             variants = ((*prefix, *key), (*prefix, "include", *key))
-            opaque = any(field[:len(prefix)] == prefix and any(
-                candidate[:len(field)] == field and candidate != field for candidate in variants
-            ) for field, _, _ in fields)
+            opaque = any(
+                field[: len(prefix)] == prefix
+                and any(candidate[: len(field)] == field and candidate != field for candidate in variants)
+                for field, _, _ in fields
+            )
             if opaque:
                 raise NonstandardRunnerError("Workflow has an opaque runner matrix")
-            entries = [(offset, label) for field, offset, label in fields if field in (
-                (*prefix, *key), (*prefix, "include", *key)
-            )]
+            entries = [
+                (offset, label)
+                for field, offset, label in fields
+                if field in ((*prefix, *key), (*prefix, "include", *key))
+            ]
             labels = [label for _, label in entries]
             if suffix and labels:
                 labels = [label + suffix[2] for label in labels]
-                substitutions = [(label[:-len(suffix[2])], mapping[label.casefold()])
-                                 for label in dict.fromkeys(labels) if label.casefold() in mapping]
+                substitutions = [
+                    (label[: -len(suffix[2])], mapping[label.casefold()])
+                    for label in dict.fromkeys(labels)
+                    if label.casefold() in mapping
+                ]
                 if substitutions:
                     subject = "matrix." + suffix[1]
                     clauses = [f"{subject} == '{base}' && '{mapped}'" for base, mapped in substitutions]
@@ -312,7 +338,7 @@ def _ensure_standard_runners(text, runner_map=None):
         if not labels or any(label.casefold() not in _STANDARD_RUNNERS for label in labels):
             raise NonstandardRunnerError("Workflow requests a nonstandard or unverified runner")
     for pos, (length, replacement) in sorted(edits.items(), reverse=True):
-        text = text[:pos] + replacement + text[pos + length:]
+        text = text[:pos] + replacement + text[pos + length :]
     return text, len(edits)
 
 
@@ -374,11 +400,7 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
     staged = git("ls-files", "-z", "--", ".github/workflows/", binary=True).stdout
     if staged:
         git("update-index", "--force-remove", "-z", "--stdin", binary=True, input_data=staged)
-    oid = (
-        git("hash-object", "-w", "--stdin", binary=True, input_data=rewritten.encode("utf-8"))
-        .stdout.strip()
-        .decode()
-    )
+    oid = git("hash-object", "-w", "--stdin", binary=True, input_data=rewritten.encode("utf-8")).stdout.strip().decode()
     git("update-index", "--add", "--replace", "--cacheinfo", "100644", oid, workflow)
     kept, todo = {workflow}, list(_references(rewritten))
     while todo:
@@ -394,11 +416,7 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
         content = git("cat-file", "blob", oid, binary=True).stdout.decode("utf-8")
         pinned = pin(content)
         if pinned != content:
-            oid = (
-                git("hash-object", "-w", "--stdin", binary=True, input_data=pinned.encode())
-                .stdout.strip()
-                .decode()
-            )
+            oid = git("hash-object", "-w", "--stdin", binary=True, input_data=pinned.encode()).stdout.strip().decode()
         git("update-index", "--add", "--cacheinfo", mode, oid, path)
         todo.extend(_references(content))
     tree = git("write-tree").stdout.strip()
@@ -410,9 +428,7 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
 
 def _quoted_git_path(path: Path) -> str:
     """Quote an absolute alternate object directory using Git's C-style syntax."""
-    value = (
-        path.as_posix().replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
-    )
+    value = path.as_posix().replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
     return '"' + value + '"'
 
 
@@ -603,8 +619,11 @@ def _read_jobs(api, target, run_id, deadline, *, require_complete=False):
 
 def _validity_runs(api, target, sha, workflow_path, seen, deadline):
     def matches(run):
-        return (run.get("head_sha") == sha and run.get("event") == REPLAY_EVENT
-                and run.get("path", "").split("@", 1)[0] == workflow_path)
+        return (
+            run.get("head_sha") == sha
+            and run.get("event") == REPLAY_EVENT
+            and run.get("path", "").split("@", 1)[0] == workflow_path
+        )
 
     endpoint = f"/repos/{target}/actions/runs?head_sha={sha}&event={REPLAY_EVENT}"
     listed = _pages(api, endpoint, "workflow_runs", deadline, require_complete=True)
@@ -835,8 +854,23 @@ def _run_url(target, value, *, job=False):
     return match[1] if match else None
 
 
-def _publish(task, workspace, workflow, target, run_id, branch, token, mapping, runner_stats,
-             push_lock, deepen_on_rejection, clock, validity, sleep, push_record):
+def _publish(
+    task,
+    workspace,
+    workflow,
+    target,
+    run_id,
+    branch,
+    token,
+    mapping,
+    runner_stats,
+    push_lock,
+    deepen_on_rejection,
+    clock,
+    validity,
+    sleep,
+    push_record,
+):
     workspace = Path(workspace).resolve()
     scratch = workspace.parent / f".noema-eval-{uuid4().hex}"
     scratch.mkdir()
@@ -927,8 +961,21 @@ def run_outer_loop(
         reason, deepened, deepen_seconds = None, False, 0
     else:
         sha, start, reason, deepened, deepen_seconds = _publish(
-            task, workspace, workflow_text, eval_repo, run_id, branch, token, mapping, runner_stats,
-            push_lock, deepen_on_rejection, clock, validity, sleep, push_record,
+            task,
+            workspace,
+            workflow_text,
+            eval_repo,
+            run_id,
+            branch,
+            token,
+            mapping,
+            runner_stats,
+            push_lock,
+            deepen_on_rejection,
+            clock,
+            validity,
+            sleep,
+            push_record,
         )
         if validity is not None and validity.get("after_push") is not None:
             validity["after_push"]()
@@ -1022,11 +1069,7 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
 
     def safe(value):
-        return (
-            str(value).replace(encoded, "[REDACTED]").replace(token, "[REDACTED]")
-            if value is not None
-            else None
-        )
+        return str(value).replace(encoded, "[REDACTED]").replace(token, "[REDACTED]") if value is not None else None
 
     public = [{k: safe(c.get(k)) for k in ("name", "status", "conclusion")} for c in checks]
     workflows = [
@@ -1041,9 +1084,7 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
         )
         for r in runs
     ]
-    urls = [r["html_url"] for r in workflows] + [
-        safe(_run_url(eval_repo, c.get("details_url"))) for c in checks
-    ]
+    urls = [r["html_url"] for r in workflows] + [safe(_run_url(eval_repo, c.get("details_url"))) for c in checks]
     jobs = None
     job_errors = 0
 
@@ -1067,10 +1108,14 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
             completed_at=safe(job.get("completed_at")),
         )
         if validity is not None:
-            record.update(run_id=job.get("run_id"), failed_steps=[
-                safe(step["name"]) for step in job.get("steps", [])
-                if step.get("conclusion") == "failure" and isinstance(step.get("name"), str)
-            ])
+            record.update(
+                run_id=job.get("run_id"),
+                failed_steps=[
+                    safe(step["name"])
+                    for step in job.get("steps", [])
+                    if step.get("conclusion") == "failure" and isinstance(step.get("name"), str)
+                ],
+            )
         return record
 
     if validity is not None:
@@ -1099,8 +1144,10 @@ def _observation_record(api, eval_repo, token, clock, start, snapshot, *, reatta
             jobs, job_errors = None, 1
     completed = bool(runs) and all(r.get("status") == "completed" for r in runs)
     if (
-        verdict in {"failed", "infra", "passed", "no_signal"} or (verdict == "timeout" and completed)
-    ) and reason != "run_missing" and validity is None:
+        (verdict in {"failed", "infra", "passed", "no_signal"} or (verdict == "timeout" and completed))
+        and reason != "run_missing"
+        and validity is None
+    ):
         if any(r.get("conclusion") == "failure" for r in [*checks, *(jobs or [])]):
             verdict, reason = "failed", None
         elif completed:

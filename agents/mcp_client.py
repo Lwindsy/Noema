@@ -62,8 +62,9 @@ class McpConnection:
     """Manage one MCP server subprocess and its JSON-RPC communication."""
 
     # Store launch parameters and communication state; defer process creation until connect.
-    def __init__(self, server_name: str, command: str, args: list[str] | None = None,
-                 env: dict[str, str] | None = None):
+    def __init__(
+        self, server_name: str, command: str, args: list[str] | None = None, env: dict[str, str] | None = None
+    ):
         # Configured MCP server name, used for tool-name prefixes and routing.
         self.server_name = server_name
         # Command to launch the MCP server, such as node, python, or an executable path.
@@ -91,7 +92,8 @@ class McpConnection:
         # - stderr: keep a separate error pipe instead of inheriting the current terminal output.
         command, args = _resolve_command(self.command, self.args)
         self._process = await asyncio.create_subprocess_exec(
-            command, *args,
+            command,
+            *args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -122,9 +124,7 @@ class McpConnection:
                 if "error" in msg:
                     # When the server returns a JSON-RPC error, fail the waiting Future.
                     e = msg["error"]
-                    fut.set_exception(
-                        RuntimeError(f"MCP error {e.get('code')}: {e.get('message')}")
-                    )
+                    fut.set_exception(RuntimeError(f"MCP error {e.get('code')}: {e.get('message')}"))
                 else:
                     # For normal responses, return only the result to the caller.
                     fut.set_result(msg.get("result"))
@@ -165,11 +165,14 @@ class McpConnection:
     async def initialize(self) -> None:
         """Perform the MCP initialization handshake."""
         # initialize is the first connection step, negotiating protocol version and client information.
-        await self._send_request("initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "noema", "version": "1.0.0"},
-        })
+        await self._send_request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "noema", "version": "1.0.0"},
+            },
+        )
         # After initialization succeeds, send the initialized notification required by MCP.
         self._send_notification("notifications/initialized")
 
@@ -194,9 +197,7 @@ class McpConnection:
         result = await self._send_request("tools/call", {"name": name, "arguments": args})
         if isinstance(result, dict) and isinstance(result.get("content"), list):
             # MCP tool results are usually lists of content blocks; this agent consumes only text blocks.
-            return "\n".join(
-                c["text"] for c in result["content"] if c.get("type") == "text"
-            )
+            return "\n".join(c["text"] for c in result["content"] if c.get("type") == "text")
         # For nonstandard content, fall back to a JSON string to avoid losing data.
         return json.dumps(result)
 

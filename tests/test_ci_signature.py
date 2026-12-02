@@ -16,7 +16,8 @@ def test_names_are_separate_from_signature_and_in_source_order():
 @pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\u2028"])
 def test_only_first_line_contributes_to_key_and_variables(separator):
     assert failure_signature("tool", "failure", "failed at 3" + separator + "additional detail 9") == (
-        "tool::failure::failed at <N>", ["3"]
+        "tool::failure::failed at <N>",
+        ["3"],
     )
 
 
@@ -53,7 +54,9 @@ def test_pip_local_versions_and_release_lists():
     rules = get_adapter("python").signature_rules()
     prefix = "No matching distribution found for libdemo=="
     for version, releases in [("2.1.0+cu118", ["1.0", "1.1", "1.2"]), ("3.1+cpu.2", ["0.1"])]:
-        sig, values = failure_signature("pip", "missing", prefix + version + " (from versions: " + ", ".join(releases) + ")", rules)
+        sig, values = failure_signature(
+            "pip", "missing", prefix + version + " (from versions: " + ", ".join(releases) + ")", rules
+        )
         assert sig == "pip::missing::No matching distribution found for <NAME>==<VER> (from versions: <VER>)"
         assert values == ["libdemo", version, *releases]
 

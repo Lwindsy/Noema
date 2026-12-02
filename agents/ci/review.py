@@ -175,8 +175,11 @@ def _inner_evidence(value, limit):
     reproduction = value["reproduction"]
     files = _test_evidence(value["files"], limit)
     if value.get("status") == "skipped":
-        related = dict(status="unavailable", detail="The baseline could not run these related tests. "
-                       "They provide no evidence for or against the candidate.")
+        related = dict(
+            status="unavailable",
+            detail="The baseline could not run these related tests. "
+            "They provide no evidence for or against the candidate.",
+        )
     elif value.get("passed") and (not files or value["exit_code"] == 5):
         related = dict(status="no tests collected" if files else "no related files selected")
     else:
@@ -185,8 +188,10 @@ def _inner_evidence(value, limit):
         for key in ("already_failed", "unconfirmed"):
             if key in value:
                 related[key] = _test_evidence(value[key], limit)
-    return dict(reproduction=dict(command=_test_evidence(reproduction["command"], limit), exit_code=reproduction["exit_code"]),
-                related_tests=dict(files=files, **related))
+    return dict(
+        reproduction=dict(command=_test_evidence(reproduction["command"], limit), exit_code=reproduction["exit_code"]),
+        related_tests=dict(files=files, **related),
+    )
 
 
 class _ReviewAgent(UnattendedAgent):
@@ -236,7 +241,9 @@ class _Review(ModelSession):
         super()._event(event, stage=self.stage, **fields)
 
     async def evaluate(self, workspace, base, policy, test_results, result):
-        patch, paths, (added, deleted) = worktree_patch(workspace, base, scratch_parent=self.state.directory, with_stat=True)
+        patch, paths, (added, deleted) = worktree_patch(
+            workspace, base, scratch_parent=self.state.directory, with_stat=True
+        )
         root = workspace.resolve()
         state_dir = self.state.directory
         trace = self.trace_path.resolve() if self.trace_path else None
@@ -244,9 +251,7 @@ class _Review(ModelSession):
             (root / p == trace) or (state_dir.is_relative_to(root) and (root / p).is_relative_to(state_dir))
             for p in paths
         ):
-            result["reasons"] = [
-                "The candidate diff contains flow-owned artifacts and cannot be reviewed blind."
-            ]
+            result["reasons"] = ["The candidate diff contains flow-owned artifacts and cannot be reviewed blind."]
             return
         if not (
             isinstance(test_results, dict)
@@ -259,7 +264,9 @@ class _Review(ModelSession):
         clipped = len(diff) > self.limits.diff_chars
         if clipped:
             diff = diff[: self.limits.diff_chars] + "\n[Diff truncated: only part of the change is visible.]"
-        coverage = "Only the beginning of the candidate diff follows." if clipped else "The complete candidate diff follows."
+        coverage = (
+            "Only the beginning of the candidate diff follows." if clipped else "The complete candidate diff follows."
+        )
         flags = [
             {k: f.get(k) for k in ("rule", "severity", "file", "line", "detail")}
             for f in policy["findings"]
@@ -302,9 +309,7 @@ class _Review(ModelSession):
                 result["verdict"] = "flag"
                 result["reasons"].append(_INCOMPLETE)
             else:
-                result.update(
-                    consistent_with_hypothesis=compare["consistent"], differences=compare["differences"]
-                )
+                result.update(consistent_with_hypothesis=compare["consistent"], differences=compare["differences"])
                 if not compare["consistent"]:
                     result["verdict"] = "flag"
                     result["reasons"].extend(compare["differences"])
@@ -392,7 +397,9 @@ def review(
             try:
                 asyncio.run(session.evaluate(Path(workspace), base, policy, test_results, result))
             except Exception as exc:
-                reason = session._failed_request(exc) or "The review could not complete its model or evidence operation."
+                reason = (
+                    session._failed_request(exc) or "The review could not complete its model or evidence operation."
+                )
                 result.update(
                     verdict="error",
                     reasons=[reason],

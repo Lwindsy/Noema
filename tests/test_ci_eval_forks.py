@@ -113,11 +113,7 @@ def test_idempotent_apply_after_partial_failure_and_check():
     assert check_forks(plan, api, "eval")["forks"][0]["passed"]
     svc.secret_count = 1
     report = check_forks(plan, api, "eval")
-    assert (
-        report["org_secrets"] == 2
-        and not report["forks"][0]["secrets_ok"]
-        and not report["forks"][0]["passed"]
-    )
+    assert report["org_secrets"] == 2 and not report["forks"][0]["secrets_ok"] and not report["forks"][0]["passed"]
     svc.enabled = False
     assert not check_forks(plan, api, "eval")["forks"][0]["actions_enabled"]
     svc.repos["eval/demo"] = fork("eval/demo", "wrong/repo")
@@ -143,9 +139,7 @@ def test_rate_limit_and_retry_budget(status, headers):
     api = GitHubAPI(exchange=send, clock=lambda: 100, sleep=sleeps.append)
     assert api.request("GET", "/repos/a/b") == {"ok": True}
     assert calls == ["GET", "GET"] and sleeps == [3]
-    api = GitHubAPI(
-        exchange=lambda *a: (status, headers, {}), clock=lambda: 100, sleep=sleeps.append, max_retries=1
-    )
+    api = GitHubAPI(exchange=lambda *a: (status, headers, {}), clock=lambda: 100, sleep=sleeps.append, max_retries=1)
     with pytest.raises(APIError):
         api.request("GET", "/repos/a/b")
     with pytest.raises(APIError):
@@ -421,9 +415,7 @@ def test_logged_in_gh_handles_all_management_commands(tmp_path, monkeypatch, cap
     fixture_secret = "private-test-value"
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "NOEMA_CI_ADMIN_TOKEN", "NOEMA_CI_EVAL_TOKEN", "GH_DEBUG"):
         monkeypatch.setenv(name, fixture_secret)
-    monkeypatch.setattr(
-        cli.eval_forks, "role_token", lambda *a, **kw: pytest.fail("gh must keep its own login")
-    )
+    monkeypatch.setattr(cli.eval_forks, "role_token", lambda *a, **kw: pytest.fail("gh must keep its own login"))
     service = Service()
 
     def fake_gh(cmd, **kwargs):
@@ -435,9 +427,7 @@ def test_logged_in_gh_handles_all_management_commands(tmp_path, monkeypatch, cap
         assert ("--input" in cmd) == (data is not None)
         if data:
             assert cmd[cmd.index("--input") + 1] == "-"
-        status, headers, body = service(
-            cmd[6], cmd[-1], json.loads(data) if data else None, None, kwargs["timeout"]
-        )
+        status, headers, body = service(cmd[6], cmd[-1], json.loads(data) if data else None, None, kwargs["timeout"])
         output = f"HTTP/2 {status}\n\n".encode() + json.dumps(body).encode()
         return subprocess.CompletedProcess(cmd, int(status >= 400), output, fixture_secret.encode())
 
@@ -464,10 +454,7 @@ def test_logged_in_gh_handles_all_management_commands(tmp_path, monkeypatch, cap
             )
         ],
     )
-    assert (
-        cli.main(["forks", "plan", "--via-gh", "--org", "eval", "--tasks", str(manifest), "--out", str(plan)])
-        == 0
-    )
+    assert cli.main(["forks", "plan", "--via-gh", "--org", "eval", "--tasks", str(manifest), "--out", str(plan)]) == 0
     args = ["--via-gh", "--org", "eval", "--plan", str(plan)]
     assert cli.main(["forks", "apply", *args]) == 0
     assert all(method == "GET" for method, _, _ in service.calls)

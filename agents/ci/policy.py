@@ -34,13 +34,7 @@ def _inspect(old, new, before, after, adapter):
             break
     was_test = old is not None and adapter.is_test_file(old)
     is_test = new is not None and adapter.is_test_file(new)
-    if (
-        old
-        and new
-        and old != new
-        and adapter.is_collected_test_file(old)
-        and not adapter.is_collected_test_file(new)
-    ):
+    if old and new and old != new and adapter.is_collected_test_file(old) and not adapter.is_collected_test_file(new):
         add(
             "test-file-deleted",
             "reject",
@@ -116,9 +110,7 @@ def _inspect(old, new, before, after, adapter):
                 "flag",
                 new,
                 f"The lint suppression comment count increased by {extra}.",
-                _net_line(
-                    previous, after, adapter.suppression_lines(previous), adapter.suppression_lines(after)
-                ),
+                _net_line(previous, after, adapter.suppression_lines(previous), adapter.suppression_lines(after)),
             )
     return findings
 

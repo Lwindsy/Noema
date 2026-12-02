@@ -83,7 +83,9 @@ def _preview(value: object, limit: int = 500) -> str:
 
 
 # Keep recent nonempty user/assistant messages with per-message limits for provenance and replay samples.
-def _compact_messages(messages: list[dict[str, Any]], *, max_messages: int = 12, max_chars: int = 4000) -> list[dict[str, str]]:
+def _compact_messages(
+    messages: list[dict[str, Any]], *, max_messages: int = 12, max_chars: int = 4000
+) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for item in list(messages or [])[-max_messages:]:
         if not isinstance(item, dict):
@@ -523,7 +525,12 @@ def _maybe_prune_stale_skill(skill_name: str, stats: dict[str, Any]) -> bool:
     max_used = _parse_int(os.environ.get("NOEMA_SKILL_USAGE_PRUNE_MAX_USED"), 0)
     source = str(stats.get("source") or "").strip().lower()
     # By default, automatically archive only low-usage user skills; project pruning requires explicit activation.
-    if source != "user" and os.environ.get("NOEMA_SKILL_PRUNE_PROJECT", "").strip().lower() not in {"1", "true", "yes", "on"}:
+    if source != "user" and os.environ.get("NOEMA_SKILL_PRUNE_PROJECT", "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
         return False
     if int(stats.get("retrieved", 0)) < min_retrieved:
         return False
@@ -606,7 +613,9 @@ def load_skill_stats() -> dict[str, dict[str, Any]]:
     history_root = get_evolution_dir() / HISTORY_DIR
     if history_root.is_dir():
         for path in history_root.glob("*.jsonl"):
-            count = len([line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()])
+            count = len(
+                [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+            )
             skill = path.stem
             item = stats.setdefault(skill, {"created": 0, "invocations": 0, "feedback": 0, "evolutions": 0})
             item["snapshots"] = count

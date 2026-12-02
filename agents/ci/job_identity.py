@@ -43,22 +43,29 @@ def _matrix_rows(strategy):
         return None
     axes = {key: values for key, values in matrix.items() if key not in {"include", "exclude"}}
     includes, excludes = matrix.get("include", []), matrix.get("exclude", [])
-    if not all(isinstance(items, list) and all(isinstance(item, dict) for item in items)
-               for items in (includes, excludes)) or any(not isinstance(values, list) for values in axes.values()):
+    if not all(
+        isinstance(items, list) and all(isinstance(item, dict) for item in items) for items in (includes, excludes)
+    ) or any(not isinstance(values, list) for values in axes.values()):
         return None
 
     def equal(left, right):
         return type(left) is type(right) and left == right
 
     originals = [dict(zip(axes, values)) for values in product(*axes.values())] if axes else []
-    rows = [(original, dict(original)) for original in originals if not any(
-        all(key in original and equal(original[key], value) for key, value in rule.items()) for rule in excludes
-    )]
+    rows = [
+        (original, dict(original))
+        for original in originals
+        if not any(
+            all(key in original and equal(original[key], value) for key, value in rule.items()) for rule in excludes
+        )
+    ]
     added = []
     for item in includes:
-        eligible = [merged for original, merged in rows if all(
-            key not in original or equal(original[key], value) for key, value in item.items()
-        )]
+        eligible = [
+            merged
+            for original, merged in rows
+            if all(key not in original or equal(original[key], value) for key, value in item.items())
+        ]
         if eligible:
             for merged in eligible:
                 merged.update(item)
@@ -72,9 +79,14 @@ def _contexts(matrix, env, runner_os, github):
     runner = Partial(os=runner_os, arch="X64", debug="", temp="/tmp", tool_cache="/opt/hostedtoolcache")
     if isinstance(env, dict):
         env = {k: _scalar(v) for k, v in env.items()}
-    return dict(matrix=matrix if matrix is not None else _UNKNOWN, env=env, runner=runner if runner_os else _UNKNOWN,
-                github=Partial(getattr(matrix, "github", {}) | (github or {})),
-                strategy=getattr(matrix, "strategy", _UNKNOWN), secrets=Partial(github_token=""))
+    return dict(
+        matrix=matrix if matrix is not None else _UNKNOWN,
+        env=env,
+        runner=runner if runner_os else _UNKNOWN,
+        github=Partial(getattr(matrix, "github", {}) | (github or {})),
+        strategy=getattr(matrix, "strategy", _UNKNOWN),
+        secrets=Partial(github_token=""),
+    )
 
 
 def normalize_job_name(name):
@@ -91,8 +103,10 @@ def _name_pattern(display, matrix, github=None):
     if _UNKNOWN not in literals:
         name = normalize_job_name("".join(literals))
         return re.escape(_mapped_job_name(name, DEFAULT_RUNNER_MAP)), False
-    return "".join(r"[\s\S]*" if value is _UNKNOWN else re.escape(_mapped_job_name(value, DEFAULT_RUNNER_MAP))
-                   for value in literals), True
+    return "".join(
+        r"[\s\S]*" if value is _UNKNOWN else re.escape(_mapped_job_name(value, DEFAULT_RUNNER_MAP))
+        for value in literals
+    ), True
 
 
 def _default_pattern(key, original, matrix, *, nested=False):
@@ -100,8 +114,11 @@ def _default_pattern(key, original, matrix, *, nested=False):
     # Try the merged values as well for include-provided display suffixes.
     variants = set()
     for values in (original.values(), matrix.values()):
-        parts = [_scalar(item) for value in values
-                 for item in (value.values() if nested and isinstance(value, dict) else [value])]
+        parts = [
+            _scalar(item)
+            for value in values
+            for item in (value.values() if nested and isinstance(value, dict) else [value])
+        ]
         if _UNKNOWN not in parts:
             parts = [part for part in parts if part != ""]
             display = f"{key} ({', '.join(parts)})" if parts else key
@@ -173,8 +190,11 @@ def _job_matches(names, parsed, *, locating=False, github=None):
                 uncertain |= rows is None
             patterns.append((re.compile(pattern), uncertain, matrix))
         for name, candidates in result.items():
-            candidates.extend((key, "possible" if uncertain else "exact", matrix)
-                              for pattern, uncertain, matrix in patterns if pattern.fullmatch(name))
+            candidates.extend(
+                (key, "possible" if uncertain else "exact", matrix)
+                for pattern, uncertain, matrix in patterns
+                if pattern.fullmatch(name)
+            )
             if "uses" in job and any(re.match(pattern.pattern + r" / ", name) for pattern, _, _ in patterns):
                 candidates.append((key, "possible", None))
     return result
@@ -223,7 +243,7 @@ def _infer_matrix(job, key, name):
         includes = axes.get("include", [])
         if not isinstance(includes, list) or any(not isinstance(row, dict) or list(row) != keys for row in includes):
             return matrix
-        values = name[len(display) + 2:-1].split(", ")
+        values = name[len(display) + 2 : -1].split(", ")
         if len(keys) == len(values) and all(values):
             matrix.update(zip(keys, map(DisplayValue, values)))
         return matrix
@@ -242,9 +262,9 @@ def _infer_matrix(job, key, name):
     captures = {}
     for i, expr in enumerate(parts[1::2]):
         ref = re.fullmatch(r"matrix((?:\.[\w-]+|\['[\w-]+'\])+)", expr[3:-2].strip(), re.I)
-        if ref and first[i:i + 2] == last[i:i + 2]:
+        if ref and first[i : i + 2] == last[i : i + 2]:
             path = tuple(re.findall(r"[\w-]+", ref[1]))
-            captures.setdefault(path, set()).add(name[first[i] + len(literals[i]):first[i + 1]])
+            captures.setdefault(path, set()).add(name[first[i] + len(literals[i]) : first[i + 1]])
     for path, values in captures.items():
         target = matrix
         for field in path[:-1]:
@@ -259,8 +279,11 @@ def _runner_blocker(runner, matrix):
         runner = evaluate(runner.strip()[3:-2], _contexts(matrix, _UNKNOWN, None, None))
     if isinstance(runner, dict):
         runner = runner.get("labels", [])
-    labels = [render_value(v, matrix, _UNKNOWN).lower() for v in (runner if isinstance(runner, list) else [runner])
-              if isinstance(v, str)]
+    labels = [
+        render_value(v, matrix, _UNKNOWN).lower()
+        for v in (runner if isinstance(runner, list) else [runner])
+        if isinstance(v, str)
+    ]
     if any(re.fullmatch(r"linux|ubuntu-[\w.-]+", label) for label in labels):
         return None
     if any(re.fullmatch(r"windows(?:-[\w.-]+)?|macos(?:-[\w.-]+)?", label) for label in labels):
@@ -277,8 +300,11 @@ def _env_map(value, matrix, env):
 
 
 def _step_scope(inherited, overrides, matrix):
-    return inherited | {k: render_value(v, matrix, inherited, runner_os="Linux")
-                        for k, v in overrides.items() if _scalar(v) is not _UNKNOWN}
+    return inherited | {
+        k: render_value(v, matrix, inherited, runner_os="Linux")
+        for k, v in overrides.items()
+        if _scalar(v) is not _UNKNOWN
+    }
 
 
 def _step_index(steps, recorded, matrix, env):
@@ -308,12 +334,19 @@ def _step_index(steps, recorded, matrix, env):
 def locate_failure(task, workflow):
     """Locate the first uniquely matched failed step in a Linux job."""
     parsed = _parse_workflow(workflow, preserve_versions=True)
-    failures = task.failed_jobs or [{"job_name": task.job_name or "", "steps": [task.step_name] if task.step_name else []}]
+    failures = task.failed_jobs or [
+        {"job_name": task.job_name or "", "steps": [task.step_name] if task.step_name else []}
+    ]
     names = [_mapped_job_name(normalize_job_name(f["job_name"]), DEFAULT_RUNNER_MAP) for f in failures]
     # The replay can run in a fork. Only the caller knows the executing repository.
-    github = {k: v for k, v in (("sha", getattr(task, "failed_sha", None)),
-                                 ("workflow", (parsed or {}).get("name") if isinstance(parsed, dict) else None))
-              if v is not None}
+    github = {
+        k: v
+        for k, v in (
+            ("sha", getattr(task, "failed_sha", None)),
+            ("workflow", (parsed or {}).get("name") if isinstance(parsed, dict) else None),
+        )
+        if v is not None
+    }
     if "workflow" not in github and getattr(task, "workflow_path", None):
         github["workflow"] = task.workflow_path
     matches = _job_matches(names, parsed, locating=True, github=github)
@@ -334,8 +367,9 @@ def locate_failure(task, workflow):
                 # Ambiguous static rows only establish values common to every row.
                 rows = [row for _, _, row in candidates]
                 matrix.clear()
-                matrix.update({k: v for k, v in rows[0].items()
-                               if all(k in r and repr(r[k]) == repr(v) for r in rows[1:])})
+                matrix.update(
+                    {k: v for k, v in rows[0].items() if all(k in r and repr(r[k]) == repr(v) for r in rows[1:])}
+                )
         matrix.github = dict(github, job=key)
         if blocker := _runner_blocker(job.get("runs-on"), matrix):
             reasons.append(blocker)
@@ -351,12 +385,17 @@ def locate_failure(task, workflow):
         if index is not None:
             # The environment adapter consumes mappings, including whole-object matrix substitutions.
             steps = list(steps)
-            for i, step in enumerate(steps[:index + 1]):
+            for i, step in enumerate(steps[: index + 1]):
                 if "env" in step and not isinstance(step["env"], dict):
                     mapping = _env_map(step["env"], matrix, env)
                     if mapping is not None:
                         steps[i] = dict(step, env=mapping)
-            return dict(workflow=dict(parsed, env=root_env), job=dict(job, env=job_env, steps=steps),
-                        matrix=matrix, step_index=index, blockers=[])
+            return dict(
+                workflow=dict(parsed, env=root_env),
+                job=dict(job, env=job_env, steps=steps),
+                matrix=matrix,
+                step_index=index,
+                blockers=[],
+            )
         reasons.append("step not located")
     return dict(blockers=list(dict.fromkeys(reasons)) or ["job not located"])

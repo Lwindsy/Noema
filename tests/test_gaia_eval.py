@@ -17,6 +17,7 @@ from eval.run_gaia import (
 
 # ----------------------------- scorer ------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "pred, gold, expected",
     [
@@ -51,10 +52,17 @@ def test_extract_final_answer_takes_last_marker_and_strips_wrappers():
 
 # ----------------------------- selection ---------------------------------- #
 
+
 def _tasks(n=30):
     return [
-        {"task_id": f"t{i:02d}", "question": "q", "answer": "a", "level": 1 + i % 3,
-         "type": ["text", "file", "mm"][i % 3], "file_name": ""}
+        {
+            "task_id": f"t{i:02d}",
+            "question": "q",
+            "answer": "a",
+            "level": 1 + i % 3,
+            "type": ["text", "file", "mm"][i % 3],
+            "file_name": "",
+        }
         for i in range(n)
     ]
 
@@ -70,26 +78,36 @@ def test_select_tasks_is_deterministic_and_filtered():
 
 # ----------------------------- dangling tool calls ------------------------ #
 
+
 def test_close_dangling_tool_calls_openai():
-    agent = SimpleNamespace(use_openai=True, _openai_messages=[
-        {"role": "system", "content": "s"},
-        {"role": "user", "content": "u"},
-        {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]},
-        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
-    ])
+    agent = SimpleNamespace(
+        use_openai=True,
+        _openai_messages=[
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ],
+    )
     _close_dangling_tool_calls(agent)
     tool_ids = [m["tool_call_id"] for m in agent._openai_messages if m["role"] == "tool"]
     assert tool_ids == ["c1", "c2"]
 
 
 def test_close_dangling_tool_calls_anthropic():
-    agent = SimpleNamespace(use_openai=False, _anthropic_messages=[
-        {"role": "user", "content": "u"},
-        {"role": "assistant", "content": [
-            {"type": "text", "text": "x"},
-            {"type": "tool_use", "id": "a1", "name": "read_file", "input": {}},
-        ]},
-    ])
+    agent = SimpleNamespace(
+        use_openai=False,
+        _anthropic_messages=[
+            {"role": "user", "content": "u"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "x"},
+                    {"type": "tool_use", "id": "a1", "name": "read_file", "input": {}},
+                ],
+            },
+        ],
+    )
     _close_dangling_tool_calls(agent)
     last = agent._anthropic_messages[-1]
     assert last["role"] == "user"
@@ -97,6 +115,7 @@ def test_close_dangling_tool_calls_anthropic():
 
 
 # ----------------------------- statistics --------------------------------- #
+
 
 def test_wilson_and_mcnemar():
     lo, hi = _wilson(25, 50)
@@ -118,12 +137,24 @@ def test_build_report_paired(tmp_path):
     nofold_correct = {"a": True, "b": False, "c": True, "d": False}
     for mode, table in (("fold", fold_correct), ("nofold", nofold_correct)):
         for tid in ids:
-            _write(tmp_path / mode / tid / "result.json", {
-                "task_id": tid, "mode": mode, "level": 1, "type": "text", "correct": table[tid],
-                "status": "ok", "input_tokens": 1000, "output_tokens": 100, "peak_input_tokens": 800,
-                "turns": 3, "wall_time_s": 10.0, "folds": 1 if (mode == "fold" and tid in "ab") else 0,
-                "fold_triggers": {"tool": 1} if (mode == "fold" and tid in "ab") else {},
-            })
+            _write(
+                tmp_path / mode / tid / "result.json",
+                {
+                    "task_id": tid,
+                    "mode": mode,
+                    "level": 1,
+                    "type": "text",
+                    "correct": table[tid],
+                    "status": "ok",
+                    "input_tokens": 1000,
+                    "output_tokens": 100,
+                    "peak_input_tokens": 800,
+                    "turns": 3,
+                    "wall_time_s": 10.0,
+                    "folds": 1 if (mode == "fold" and tid in "ab") else 0,
+                    "fold_triggers": {"tool": 1} if (mode == "fold" and tid in "ab") else {},
+                },
+            )
     report = build_report(tmp_path, price_in=1.0, price_out=2.0)
     assert report["modes"]["fold"]["correct"] == 2
     assert report["modes"]["nofold"]["correct"] == 2
@@ -136,11 +167,16 @@ def test_build_report_paired(tmp_path):
 
 # ----------------------------- cost & budget ------------------------------ #
 
+
 def test_task_cost_prices_cache_reads_and_writes():
     from eval.run_gaia import task_cost
 
-    r = {"input_tokens": 1_000_000, "cache_read_tokens": 800_000, "cache_write_tokens": 100_000,
-         "output_tokens": 100_000}
+    r = {
+        "input_tokens": 1_000_000,
+        "cache_read_tokens": 800_000,
+        "cache_write_tokens": 100_000,
+        "output_tokens": 100_000,
+    }
     # 100k uncached @0.10 + 100k writes @0.125 + 800k reads @0.01 + 100k output @0.50
     assert task_cost(r, 0.10, 0.50) == pytest.approx(0.0805)
     assert task_cost({"input_tokens": 1_000_000, "output_tokens": 0}, 0.10, 0.50) == pytest.approx(0.10)
@@ -149,25 +185,61 @@ def test_task_cost_prices_cache_reads_and_writes():
 def test_budget_stops_scheduling_and_keeps_complete_pairs(tmp_path, monkeypatch):
     import eval.run_gaia as rg
 
-    data = [{"task_id": f"t{i}", "Question": "q", "Level": 1, "file_name": "", "answer": "1",
-             "problem_type": "text"} for i in range(5)]
+    data = [
+        {"task_id": f"t{i}", "Question": "q", "Level": 1, "file_name": "", "answer": "1", "problem_type": "text"}
+        for i in range(5)
+    ]
     (tmp_path / "all.json").write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setattr(rg, "RUNS_DIR", tmp_path / "runs")
     calls = []
 
     def fake_run_one(task, mode, cfg, run_dir, workspace_root):
         calls.append((task["task_id"], mode))
-        r = {"task_id": task["task_id"], "mode": mode, "level": 1, "type": "text", "question": "q",
-             "answer": "1", "prediction": "1", "correct": True, "status": "ok", "error": None,
-             "forced_final": False, "wall_time_s": 1.0, "input_tokens": 1_000_000, "output_tokens": 0,
-             "cache_read_tokens": 0, "cache_write_tokens": 0, "peak_input_tokens": 0, "turns": 1,
-             "llm_calls": 1, "tool_calls": {}, "folds": 0, "fold_triggers": {}, "workspace": ""}
+        r = {
+            "task_id": task["task_id"],
+            "mode": mode,
+            "level": 1,
+            "type": "text",
+            "question": "q",
+            "answer": "1",
+            "prediction": "1",
+            "correct": True,
+            "status": "ok",
+            "error": None,
+            "forced_final": False,
+            "wall_time_s": 1.0,
+            "input_tokens": 1_000_000,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "peak_input_tokens": 0,
+            "turns": 1,
+            "llm_calls": 1,
+            "tool_calls": {},
+            "folds": 0,
+            "fold_triggers": {},
+            "workspace": "",
+        }
         _write(run_dir / mode / task["task_id"] / "result.json", r)
         return r
 
     monkeypatch.setattr(rg, "run_one", fake_run_one)
-    args = ["run", "--name", "b", "--data", str(tmp_path / "all.json"), "--modes", "fold,nofold",
-            "--price-in", "1", "--price-out", "1", "--budget-usd", "3.5", "--no-mcp"]
+    args = [
+        "run",
+        "--name",
+        "b",
+        "--data",
+        str(tmp_path / "all.json"),
+        "--modes",
+        "fold,nofold",
+        "--price-in",
+        "1",
+        "--price-out",
+        "1",
+        "--budget-usd",
+        "3.5",
+        "--no-mcp",
+    ]
     rg.main(args)
     # Each job costs $1: scheduling stops once $3.5 is reached, leaving two complete pairs.
     assert calls == [("t0", "fold"), ("t0", "nofold"), ("t1", "fold"), ("t1", "nofold")]
@@ -183,9 +255,20 @@ def test_compare_runs_pairs_arms_on_common_tasks(tmp_path, monkeypatch):
     monkeypatch.setattr(rg, "RUNS_DIR", tmp_path)
 
     def put(run, mode, tid, correct, turns=5, folds=0):
-        _write(tmp_path / run / mode / tid / "result.json", {
-            "task_id": tid, "correct": correct, "turns": turns, "input_tokens": 1000, "output_tokens": 10,
-            "peak_input_tokens": 500, "folds": folds, "status": "ok", "forced_final": False})
+        _write(
+            tmp_path / run / mode / tid / "result.json",
+            {
+                "task_id": tid,
+                "correct": correct,
+                "turns": turns,
+                "input_tokens": 1000,
+                "output_tokens": 10,
+                "peak_input_tokens": 500,
+                "folds": folds,
+                "status": "ok",
+                "forced_final": False,
+            },
+        )
 
     for tid, a, b in [("t1", True, True), ("t2", True, False), ("t3", False, True), ("t4", False, False)]:
         put("pilot", "fold", tid, a, folds=1)

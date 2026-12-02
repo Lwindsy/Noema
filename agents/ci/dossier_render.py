@@ -27,22 +27,37 @@ def primary_error(errors):
 
 def _blocks(data):
     failing = data["failing"]
-    yield None, "", "\n".join([
-        "Failure", f"Job: {_display(failing['job'])}", f"Step: {_display(failing['step'])}",
-        f"Command: {_display(failing['command'])}", f"Exit code: {_display(failing['exit_code'])}",
-        f"Located by: {failing['located_by']}", f"Task: {data['task_id']}",
-    ])
+    yield (
+        None,
+        "",
+        "\n".join(
+            [
+                "Failure",
+                f"Job: {_display(failing['job'])}",
+                f"Step: {_display(failing['step'])}",
+                f"Command: {_display(failing['command'])}",
+                f"Exit code: {_display(failing['exit_code'])}",
+                f"Located by: {failing['located_by']}",
+                f"Task: {data['task_id']}",
+            ]
+        ),
+    )
     errors = data["errors"]
     first = primary_error(errors)
     others = [(i, e) for i, e in enumerate(errors) if e is not first]
     if first is not None:
-        details = [f"{key}: {_display(first[key])}" for key in
-                   ("tool", "error_type", "file", "line", "signature", "variables", "count", "jobs", "context")]
+        details = [
+            f"{key}: {_display(first[key])}"
+            for key in ("tool", "error_type", "file", "line", "signature", "variables", "count", "jobs", "context")
+        ]
         yield errors.index(first), "\n\nPrimary error\n", _display(first["message"]) + "\n" + "\n".join(details)
     for number, error in others:
         yield number, f"\n\nError {number + 1}\n", _display(error["message"])
-    for title, key in (("Environment", "env"), ("Affected matrix", "matrix_affected"),
-                       ("Background — changes in the commit that triggered the CI failure", "changes")):
+    for title, key in (
+        ("Environment", "env"),
+        ("Affected matrix", "matrix_affected"),
+        ("Background — changes in the commit that triggered the CI failure", "changes"),
+    ):
         if data[key]:
             yield None, f"\n\n{title}\n", _display(data[key])
     if data["log_tail"]:

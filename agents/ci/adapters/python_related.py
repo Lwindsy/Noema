@@ -14,7 +14,7 @@ def _imports(tree, package):
             for alias in node.names:
                 yield tuple(alias.name.split("."))
         elif isinstance(node, ast.ImportFrom) and node.level <= len(package):
-            base = package[:len(package) + 1 - node.level] if node.level else ()
+            base = package[: len(package) + 1 - node.level] if node.level else ()
             if node.module:
                 base += tuple(node.module.split("."))
             yield base

@@ -129,8 +129,6 @@ def _load_agents_from_dir(directory: Path, agents: dict[str, dict]) -> None:
             pass
 
 
-
-
 def get_sub_agent_config(agent_type: str) -> dict:
     """Build runtime system_prompt and tools configuration for the selected agent type."""
     custom = _discover_custom_agents().get(agent_type)

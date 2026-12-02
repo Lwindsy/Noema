@@ -12,8 +12,21 @@ EARLY, LATE = "2025-01-01T00:00:00Z", "2025-01-02T00:00:00Z"
 def store(tmp_path):
     store = SkillStore(tmp_path, layered=True)
     for name in ("a", "b"):
-        store.add(Skill(name=name, description=name, signature="sig", variables=[], language="python",
-                        repo=ORIGIN, available_from=EARLY, provenance=[], forbidden=[], verify="pytest", body="step"))
+        store.add(
+            Skill(
+                name=name,
+                description=name,
+                signature="sig",
+                variables=[],
+                language="python",
+                repo=ORIGIN,
+                available_from=EARLY,
+                provenance=[],
+                forbidden=[],
+                verify="pytest",
+                body="step",
+            )
+        )
     return store
 
 
@@ -43,8 +56,9 @@ def test_override_and_adjustable_thresholds(store):
         return name == "b"
 
     for verdict, status in [("fixed", "candidate"), ("fixed", "active"), ("rejected", "retired")]:
-        update_lifecycle(store, ["a", "b"], [], verdict, ORIGIN, LATE, usage_judgment=judge,
-                         promote_after=2, retire_after=1)
+        update_lifecycle(
+            store, ["a", "b"], [], verdict, ORIGIN, LATE, usage_judgment=judge, promote_after=2, retire_after=1
+        )
         assert store.get("b").status == status
     assert store.get("a").stats == dict(retrieved=3, applied=0, succeeded=0)
     assert store.get("b").stats == dict(retrieved=3, applied=3, succeeded=2)

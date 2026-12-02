@@ -20,8 +20,15 @@ MAX_PATH_EXAMPLES = 6
 _WINDOWS_ILLEGAL = re.compile(r'[<>:"|?*\\\x00-\x1f]')
 _WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.ASCII | re.I)
 _ROOT_REFS = {
-    "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD",
-    "AUTO_MERGE", "BISECT_HEAD", "REBASE_HEAD", "MERGE_AUTOSTASH",
+    "FETCH_HEAD",
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "REVERT_HEAD",
+    "CHERRY_PICK_HEAD",
+    "AUTO_MERGE",
+    "BISECT_HEAD",
+    "REBASE_HEAD",
+    "MERGE_AUTOSTASH",
 }
 
 
@@ -34,11 +41,15 @@ class WorkspaceTimeoutError(WorkspaceError):
 
 
 def _transport_error(output):
-    return bool(re.search(
-        r"could not resolve|failed to connect|connection (?:reset|timed out)|"
-        r"returned error: (?:408|429|5\d\d)|early eof|remote end hung up|"
-        r"could not read from remote|rpc failed|tls.*(?:error|closed)", output, re.I,
-    ))
+    return bool(
+        re.search(
+            r"could not resolve|failed to connect|connection (?:reset|timed out)|"
+            r"returned error: (?:408|429|5\d\d)|early eof|remote end hung up|"
+            r"could not read from remote|rpc failed|tls.*(?:error|closed)",
+            output,
+            re.I,
+        )
+    )
 
 
 class HostFidelityError(WorkspaceError):
@@ -50,29 +61,62 @@ class HostFidelityError(WorkspaceError):
         super().__init__(f"Host cannot represent the failed commit: {details}")
 
 
-def _git(directory: Path, *args: str, ok: tuple[int, ...] | None = (0,), offline: bool = False,
-         timeout: float = GIT_TIMEOUT, binary: bool = False, extra_env: dict | None = None,
-         input_data=None) -> subprocess.CompletedProcess:
+def _git(
+    directory: Path,
+    *args: str,
+    ok: tuple[int, ...] | None = (0,),
+    offline: bool = False,
+    timeout: float = GIT_TIMEOUT,
+    binary: bool = False,
+    extra_env: dict | None = None,
+    input_data=None,
+) -> subprocess.CompletedProcess:
     # Ignore ambient repository selectors, URL rewrites, credential helpers, and netrc.
-    env = {k: v for k, v in os.environ.items() if k.upper() in {
-        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-    }}
-    env.update({
-        "HOME": os.devnull, "USERPROFILE": os.devnull, "CURL_HOME": os.devnull,
-        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
-        "GIT_ALLOW_PROTOCOL": "file:https", "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C",
-    })
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper()
+        in {
+            "PATH",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+        }
+    }
+    env.update(
+        {
+            "HOME": os.devnull,
+            "USERPROFILE": os.devnull,
+            "CURL_HOME": os.devnull,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_LFS_SKIP_SMUDGE": "1",
+            "GIT_ALLOW_PROTOCOL": "file:https",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "LC_ALL": "C",
+        }
+    )
     if offline:
         env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     if extra_env:
         env.update(extra_env)
     command = ["git", "-c", f"safe.directory={directory.resolve().as_posix()}", *args]
     try:
-        result = subprocess.run(command, cwd=directory, env=env, input=input_data,
-                                stdin=subprocess.DEVNULL if input_data is None else None,
-                                capture_output=True, encoding=None if binary else "utf-8",
-                                errors=None if binary else "replace", timeout=timeout)
+        result = subprocess.run(
+            command,
+            cwd=directory,
+            env=env,
+            input=input_data,
+            stdin=subprocess.DEVNULL if input_data is None else None,
+            capture_output=True,
+            encoding=None if binary else "utf-8",
+            errors=None if binary else "replace",
+            timeout=timeout,
+        )
     except subprocess.TimeoutExpired as exc:
         raise WorkspaceTimeoutError(f"git {' '.join(args)} timed out after {timeout:g}s") from exc
     if ok is not None and result.returncode not in ok:
@@ -97,14 +141,19 @@ def _source_url(task: Task, url: str | None) -> str:
         raise WorkspaceError("Invalid repository URL")
     if parts.scheme == "https" and parts.hostname and parts.path:
         return url
-    if (parts.scheme == "file" and not parts.netloc and parts.path.startswith("/")
-            and not unquote(parts.path).replace("\\", "/").startswith("//")):
+    if (
+        parts.scheme == "file"
+        and not parts.netloc
+        and parts.path.startswith("/")
+        and not unquote(parts.path).replace("\\", "/").startswith("//")
+    ):
         return url
     raise WorkspaceError("Expected an anonymous HTTPS or local file URL")
 
 
-def verify_workspace(directory: Path, task: Task, *, branch: str = DEFAULT_BRANCH,
-                     include_parents: bool | None = None) -> None:
+def verify_workspace(
+    directory: Path, task: Task, *, branch: str = DEFAULT_BRANCH, include_parents: bool | None = None
+) -> None:
     """Check the entire object store, refs and reflogs against the failed commit."""
     git_dir = directory / ".git"
     if not git_dir.is_dir() or git_dir.is_symlink():
@@ -185,9 +234,12 @@ def _case_sensitive(directory: Path) -> bool:
 
 
 def _invalid_windows_path(path: str) -> bool:
-    return any(part.endswith((".", " ")) or _WINDOWS_ILLEGAL.search(part)
-               or _WINDOWS_DEVICE.fullmatch(part.partition(".")[0].rstrip(" "))
-               for part in path.split("/"))
+    return any(
+        part.endswith((".", " "))
+        or _WINDOWS_ILLEGAL.search(part)
+        or _WINDOWS_DEVICE.fullmatch(part.partition(".")[0].rstrip(" "))
+        for part in path.split("/")
+    )
 
 
 def _check_tree(tree: bytes, *, symlinks: bool, case_sensitive: bool, windows: bool) -> None:
@@ -210,9 +262,11 @@ def _check_tree(tree: bytes, *, symlinks: bool, case_sensitive: bool, windows: b
                 collisions.extend([previous, path])
         if windows and len(invalid) < MAX_PATH_EXAMPLES and _invalid_windows_path(path):
             invalid.append(path)
-    reasons = [{"kind": kind, "paths": paths} for kind, paths in (
-        ("symlinks", unsupported), ("case_collision", collisions), ("windows_name", invalid)
-    ) if paths]
+    reasons = [
+        {"kind": kind, "paths": paths}
+        for kind, paths in (("symlinks", unsupported), ("case_collision", collisions), ("windows_name", invalid))
+        if paths
+    ]
     if reasons:
         raise HostFidelityError(reasons)
 
@@ -253,15 +307,20 @@ def _publish(stage: Path, directory: Path) -> None:
         raise
 
 
-def checkout_workspace(task: Task, directory: Path, *, url: str | None = None,
-                       branch: str = DEFAULT_BRANCH, include_parents: bool = True,
-                       timeout: float = CHECKOUT_TIMEOUT) -> Path:
+def checkout_workspace(
+    task: Task,
+    directory: Path,
+    *,
+    url: str | None = None,
+    branch: str = DEFAULT_BRANCH,
+    include_parents: bool = True,
+    timeout: float = CHECKOUT_TIMEOUT,
+) -> Path:
     """Publish a faithful, verified checkout. The extended timeout applies only to fetch and checkout."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
     source = _source_url(task, url)
-    if directory.is_symlink() or (directory.exists() and
-                                  (not directory.is_dir() or any(directory.iterdir()))):
+    if directory.is_symlink() or (directory.exists() and (not directory.is_dir() or any(directory.iterdir()))):
         raise WorkspaceError("Destination must be a new or empty directory")
     # An existing destination may have different filesystem capabilities from its parent.
     parent = directory.resolve() if directory.exists() else directory.resolve().parent
@@ -273,13 +332,25 @@ def checkout_workspace(task: Task, directory: Path, *, url: str | None = None,
         _git(stage, "config", "--local", "core.autocrlf", "false")
         _git(stage, "config", "--local", "core.longpaths", "true")
         depth = 2 if include_parents else 1
-        _git(stage, "fetch", f"--depth={depth}", "--no-tags", "--no-write-fetch-head",
-             "--no-recurse-submodules", "--", source, task.failed_sha, timeout=timeout)
+        _git(
+            stage,
+            "fetch",
+            f"--depth={depth}",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--",
+            source,
+            task.failed_sha,
+            timeout=timeout,
+        )
         _check_host_tree(stage, task.failed_sha, directory)
         _git(stage, "checkout", "--no-recurse-submodules", "-b", branch, task.failed_sha, "--", timeout=timeout)
         status = _git(stage, "status", "--porcelain", "--untracked-files=all").stdout
         if status:
-            raise WorkspaceError("Dirty worktree after checkout:\n" + "\n".join(status.splitlines()[:MAX_PATH_EXAMPLES]))
+            raise WorkspaceError(
+                "Dirty worktree after checkout:\n" + "\n".join(status.splitlines()[:MAX_PATH_EXAMPLES])
+            )
         verify_workspace(stage, task, branch=branch, include_parents=include_parents)
         _publish(stage, directory)
         return directory

@@ -18,15 +18,22 @@ def day(number):
 
 
 def skill(name, *, repo=REPOS[0], learned=1, **fields):
-    data = dict(description=f"Repair {name}", signature=SIGNATURE, variables=[], language="python",
-                provenance=[], forbidden=["skipping the test"], verify="pytest", body=f"Steps for {name}.")
+    data = dict(
+        description=f"Repair {name}",
+        signature=SIGNATURE,
+        variables=[],
+        language="python",
+        provenance=[],
+        forbidden=["skipping the test"],
+        verify="pytest",
+        body=f"Steps for {name}.",
+    )
     return Skill(name=name, repo=repo, available_from=day(learned), **(data | fields))
 
 
 def retrieve(store, *, repo=REPOS[0], when=20, variables=(), **options):
     options.setdefault("side_query", AsyncMock(return_value="[]"))
-    return asyncio.run(retrieve_skills(store, repo, day(when), SIGNATURE, list(variables),
-                                      "Import failed", **options))
+    return asyncio.run(retrieve_skills(store, repo, day(when), SIGNATURE, list(variables), "Import failed", **options))
 
 
 @pytest.mark.parametrize("layered", [False, True])
@@ -46,8 +53,11 @@ def test_timeline_excludes_future_sources_and_premature_global_access(tmp_path, 
     for when in range(1, 10):
         for repo in REPOS:
             result = retrieve(store, repo=repo, when=when, top_k=len(history))
-            expected = {name for name, source, learned, promotion in history
-                        if learned < when and (source == repo or layered and promotion and promotion < when)}
+            expected = {
+                name
+                for name, source, learned, promotion in history
+                if learned < when and (source == repo or layered and promotion and promotion < when)
+            }
             assert {name for name, _ in result.candidates} == expected
 
 
@@ -59,7 +69,12 @@ def test_rank_by_signature_status_overlap_and_name(tmp_path):
     store.add(skill("a", status="active"))
     store.add(skill("elsewhere", status="active", signature=SIGNATURE.lower(), variables=["x"]))
     assert retrieve(store, variables=["x", "x"]).candidates == [
-        ("a", 110), ("b", 101), ("c", 100), ("d", 100), ("e", 100)]
+        ("a", 110),
+        ("b", 101),
+        ("c", 100),
+        ("d", 100),
+        ("e", 100),
+    ]
 
 
 def test_no_candidates_skips_model(tmp_path):
@@ -82,17 +97,18 @@ def test_catalog_selection_metering_and_exact_lookup(tmp_path):
         assert payload["failure_summary"] == "Import failed" and payload["max_selected"] == 2
         assert payload["candidates"] == [
             dict(name=n, description=f"Repair {n}", signature=SIGNATURE, status="candidate")
-            for n in ("first", "second", "third")]
-        counters.update(input_tokens=20, output_tokens=5, cache_read_tokens=11, cache_write_tokens=4,
-                        cost_usd=1.125)
+            for n in ("first", "second", "third")
+        ]
+        counters.update(input_tokens=20, output_tokens=5, cache_read_tokens=11, cache_write_tokens=4, cost_usd=1.125)
         return '["unknown","third","third","first","second"]'
 
     query = AsyncMock(side_effect=choose)
     result = retrieve(store, side_query=query, usage_snapshot=lambda: counters)
     query.assert_awaited_once()
     assert result.skills_injected == ["third", "first"] and result.reason is None
-    assert result.usage == dict(input_tokens=10, output_tokens=5, cache_read_tokens=3, cache_write_tokens=4,
-                                cost_usd=0.125)
+    assert result.usage == dict(
+        input_tokens=10, output_tokens=5, cache_read_tokens=3, cache_write_tokens=4, cost_usd=0.125
+    )
     for name in result.skills_injected:
         full = result.skill_lookup(name)
         for text in (name, f"Repair {name}", f"Steps for {name}.", "skipping the test", "pytest"):
@@ -102,8 +118,9 @@ def test_catalog_selection_metering_and_exact_lookup(tmp_path):
     assert "Steps for" not in result.skill_lookup("second")
 
 
-@pytest.mark.parametrize("reply", ['```json\n["s"]\n```', 'My choice: ["s"]. Done.',
-                                   '{"selected":["s"]}', '[note] ["s"] followed by []'])
+@pytest.mark.parametrize(
+    "reply", ['```json\n["s"]\n```', 'My choice: ["s"]. Done.', '{"selected":["s"]}', '[note] ["s"] followed by []']
+)
 def test_first_json_array_in_wrapped_reply(tmp_path, reply):
     store = SkillStore(tmp_path, False)
     store.add(skill("s"))
@@ -111,10 +128,18 @@ def test_first_json_array_in_wrapped_reply(tmp_path, reply):
     assert result.skills_injected == ["s"] and result.reason is None and result.usage == ZERO_USAGE
 
 
-@pytest.mark.parametrize(("reply", "reason"), [
-    ('["s"', "invalid_selection"), ('{"selected":"s"}', "invalid_selection"),
-    ('["s",null]', "invalid_selection"), ("NaN", "invalid_selection"), ("[]", "none_selected"),
-    ('["elsewhere"]', "none_selected"), (OSError("unavailable"), "selection_failed: OSError")])
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        ('["s"', "invalid_selection"),
+        ('{"selected":"s"}', "invalid_selection"),
+        ('["s",null]', "invalid_selection"),
+        ("NaN", "invalid_selection"),
+        ("[]", "none_selected"),
+        ('["elsewhere"]', "none_selected"),
+        (OSError("unavailable"), "selection_failed: OSError"),
+    ],
+)
 def test_unusable_model_response_is_metered(tmp_path, reply, reason):
     store = SkillStore(tmp_path, False)
     store.add(skill("s"))

@@ -26,12 +26,30 @@ DEFAULT_PULL_TIMEOUT = 900
 TIMEOUT_EXIT = 124
 TRUNCATED = "\n[output truncated]\n"
 _CLIENT_VARS = {
-    "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR", "COMSPEC",
-    "PATHEXT", "TEMP", "TMP", "TMPDIR", "XDG_RUNTIME_DIR", "DOCKER_HOST", "DOCKER_CONTEXT",
-    "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
 }
-_SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|(?:^|_)PAT(?:_|$)|"
-                          r"^(?:GITHUB_|ANTHROPIC_|OPENAI_)|^(?:API|DOCKER_AUTH_CONFIG)$", re.I)
+_SECRET_NAME = re.compile(
+    r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|(?:^|_)PAT(?:_|$)|"
+    r"^(?:GITHUB_|ANTHROPIC_|OPENAI_)|^(?:API|DOCKER_AUTH_CONFIG)$",
+    re.I,
+)
 
 
 class DockerError(RuntimeError):
@@ -52,8 +70,9 @@ def _client_env() -> dict[str, str]:
 
 def _control(*args: str, timeout: float = CONTROL_TIMEOUT, missing: tuple[str, ...] = ()) -> str:
     try:
-        result = subprocess.run(["docker", *args], stdin=subprocess.DEVNULL, capture_output=True,
-                                env=_client_env(), timeout=timeout)
+        result = subprocess.run(
+            ["docker", *args], stdin=subprocess.DEVNULL, capture_output=True, env=_client_env(), timeout=timeout
+        )
     except OSError as exc:
         raise DockerError("Docker CLI unavailable; check that docker is installed and executable") from exc
     except subprocess.TimeoutExpired as exc:
@@ -138,10 +157,19 @@ class DockerBackend(ReproBackend):
     The output limit counts raw payload bytes, excluding the truncation marker.
     """
 
-    def __init__(self, checkout: Path, *, image: str | None = None, network: str = "bridge",
-                 environment: Mapping[str, str] | None = None, pids_limit: int = 256,
-                 memory: str = "2g", cpus: float = 2, max_output_bytes: int = 1024 * 1024,
-                 pull_timeout: float = DEFAULT_PULL_TIMEOUT):
+    def __init__(
+        self,
+        checkout: Path,
+        *,
+        image: str | None = None,
+        network: str = "bridge",
+        environment: Mapping[str, str] | None = None,
+        pids_limit: int = 256,
+        memory: str = "2g",
+        cpus: float = 2,
+        max_output_bytes: int = 1024 * 1024,
+        pull_timeout: float = DEFAULT_PULL_TIMEOUT,
+    ):
         if network not in {"bridge", "none", "setup"}:
             raise ValueError("network must be bridge, none or setup")
         if pids_limit < 1 or cpus <= 0 or not math.isfinite(cpus) or max_output_bytes < 0:
@@ -184,15 +212,49 @@ class DockerBackend(ReproBackend):
                 proxy_flags.extend(["--env", f"{key}="])
         instance_label = f"noema-ci-instance={instance}"
         create = (
-            "create", "--pull=never", "--name", name, "--label", CONTAINER_LABEL, "--label", instance_label, "--user", user,
-            "--network", "bridge" if self.network == "setup" else self.network, "--security-opt", "no-new-privileges",
-            "--pids-limit", str(self.pids_limit), "--memory", self.memory, "--cpus", str(self.cpus),
-            "--mount", _bind_mount(checkout),
-            "--mount", f"type=volume,source={cache_volume(task.repo)},target={CACHE_DIR},volume-nocopy",
-            "--workdir", WORKDIR, "--env", "HOME=/tmp", "--env", "USER=noema", "--env", "LOGNAME=noema",
-            "--env", f"PIP_CACHE_DIR={CACHE_DIR}",
-            "--env", "PYTHONUNBUFFERED=1", *proxy_flags, "--entrypoint", "/bin/sh", "--", image,
-            "-c", "exec tail -f /dev/null",
+            "create",
+            "--pull=never",
+            "--name",
+            name,
+            "--label",
+            CONTAINER_LABEL,
+            "--label",
+            instance_label,
+            "--user",
+            user,
+            "--network",
+            "bridge" if self.network == "setup" else self.network,
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            str(self.pids_limit),
+            "--memory",
+            self.memory,
+            "--cpus",
+            str(self.cpus),
+            "--mount",
+            _bind_mount(checkout),
+            "--mount",
+            f"type=volume,source={cache_volume(task.repo)},target={CACHE_DIR},volume-nocopy",
+            "--workdir",
+            WORKDIR,
+            "--env",
+            "HOME=/tmp",
+            "--env",
+            "USER=noema",
+            "--env",
+            "LOGNAME=noema",
+            "--env",
+            f"PIP_CACHE_DIR={CACHE_DIR}",
+            "--env",
+            "PYTHONUNBUFFERED=1",
+            *proxy_flags,
+            "--entrypoint",
+            "/bin/sh",
+            "--",
+            image,
+            "-c",
+            "exec tail -f /dev/null",
         )
         try:
             container_id = _control(*create)
@@ -247,8 +309,9 @@ class DockerBackend(ReproBackend):
     def offline(self, env):
         self._set_network(env, False)
 
-    def run(self, env: Env, cmd: str, timeout: float, *, root: bool = False,
-            network: bool | None = None) -> tuple[int, str]:
+    def run(
+        self, env: Env, cmd: str, timeout: float, *, root: bool = False, network: bool | None = None
+    ) -> tuple[int, str]:
         """Commands default to offline except in legacy bridge mode. Use root=True for trusted setup."""
         if timeout <= 0 or not math.isfinite(timeout):
             raise ValueError("timeout must be positive and finite")
@@ -262,14 +325,27 @@ class DockerBackend(ReproBackend):
         owner = _host_user() if root else "0:0"
         options = list(self._exec_env)
         if root:
-            options.extend(("--user", "0:0", "--env", "HOME=/root", "--env", "USER=root", "--env", "LOGNAME=root",
-                            "--env", "PIP_CACHE_DIR=/root/.cache/pip"))
+            options.extend(
+                (
+                    "--user",
+                    "0:0",
+                    "--env",
+                    "HOME=/root",
+                    "--env",
+                    "USER=root",
+                    "--env",
+                    "LOGNAME=root",
+                    "--env",
+                    "PIP_CACHE_DIR=/root/.cache/pip",
+                )
+            )
         else:
             cmd = 'export PATH="$HOME/.local/bin:$PATH"\n' + cmd
         command = ["docker", "exec", "--workdir", WORKDIR, *options, "--", env.container_id, "/bin/sh", "-c", cmd]
         try:
-            proc = subprocess.Popen(command, env=_client_env(), stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(
+                command, env=_client_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            )
         except OSError as exc:
             raise DockerError("Docker CLI unavailable when executing the command") from exc
         output = bytearray()
@@ -281,7 +357,7 @@ class DockerBackend(ReproBackend):
                 with proc.stdout as stream:
                     for block in iter(lambda: stream.read(65536), b""):
                         if len(output) <= limit:
-                            output.extend(block[:limit + 1 - len(output)])
+                            output.extend(block[: limit + 1 - len(output)])
             except OSError as exc:
                 read_errors.append(exc)
 
@@ -308,7 +384,9 @@ class DockerBackend(ReproBackend):
             finally:
                 if owner != "0:0":
                     # Change link ownership without following targets outside the checkout.
-                    _control("exec", "--user", "0:0", "--workdir", "/", env.container_id, "/bin/chown", "-hR", owner, WORKDIR)
+                    _control(
+                        "exec", "--user", "0:0", "--workdir", "/", env.container_id, "/bin/chown", "-hR", owner, WORKDIR
+                    )
         except BaseException:
             try:
                 if proc.poll() is None:

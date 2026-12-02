@@ -41,9 +41,7 @@ class ContextLimits:
     def __post_init__(self):
         if self.dossier_tokens < 1 or self.state_chars < 256 or self.trace_chars < 32:
             raise ValueError("Invalid dossier, state or trace size")
-        if not 0 < self.compression_fraction <= 1 or (
-            self.window_tokens is not None and self.window_tokens < 1
-        ):
+        if not 0 < self.compression_fraction <= 1 or (self.window_tokens is not None and self.window_tokens < 1):
             raise ValueError("Invalid context window or compression threshold")
 
 
@@ -98,9 +96,7 @@ def _state_block(state, budget, workspace, base, limit):
     for i, index in enumerate(sorted(range(len(sections)), key=lambda j: len(sections[j][1]))):
         sizes[index] = min(len(sections[index][1]), remaining // (len(sections) - i))
         remaining -= sizes[index]
-    return STATE_HEADING + "".join(
-        f"\n{title}\n{_tail(body, size)}" for (title, body), size in zip(sections, sizes)
-    )
+    return STATE_HEADING + "".join(f"\n{title}\n{_tail(body, size)}" for (title, body), size in zip(sections, sizes))
 
 
 def _compact_process(history):
@@ -252,8 +248,9 @@ class RepairSession(ModelSession):
             recorded = False
             if self.trace_path is not None and self.trace_path.is_file():
                 with self.trace_path.open("rb") as stream:
-                    recorded = any(json.loads(line).get("event") == "skill_injection"
-                                   for line in stream if line.endswith(b"\n"))
+                    recorded = any(
+                        json.loads(line).get("event") == "skill_injection" for line in stream if line.endswith(b"\n")
+                    )
             if not recorded:
                 self._event("skill_injection")
             self._injection_recorded = True
@@ -326,9 +323,7 @@ class RepairSession(ModelSession):
                     self.tools.reopen()
                     prompt = feedback
                 else:
-                    prompt = "Failure dossier\n" + render_dossier(
-                        self.state.dossier, self.limits.dossier_tokens
-                    )
+                    prompt = "Failure dossier\n" + render_dossier(self.state.dossier, self.limits.dossier_tokens)
                     prompt += "\n\nTriage\n" + _json(self.state.triage)
                     if self.local_environment:
                         prompt += "\n\nLocal environment\n" + self.local_environment
@@ -341,7 +336,9 @@ class RepairSession(ModelSession):
                 summary = f"The {budget_key} budget is exhausted."
             except Exception as exc:
                 outcome = "error"
-                summary = self._failed_request(exc) or "The repair session could not complete its model or tool operation."
+                summary = (
+                    self._failed_request(exc) or "The repair session could not complete its model or tool operation."
+                )
             self._outcome = outcome
             used = self.state.budget_used
             result = dict(
@@ -360,9 +357,12 @@ class RepairSession(ModelSession):
             return result
         except Exception:
             self._outcome = "error"
-            return dict(empty, summary="Could not persist the repair session.",
-                        finish_called=self.tools.declared_skills is not None,
-                        skills_used=list(self.tools.declared_skills or ()))
+            return dict(
+                empty,
+                summary="Could not persist the repair session.",
+                finish_called=self.tools.declared_skills is not None,
+                skills_used=list(self.tools.declared_skills or ()),
+            )
         finally:
             self._lock.release()
 

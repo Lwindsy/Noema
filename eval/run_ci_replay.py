@@ -40,8 +40,12 @@ def worker_env(config, *, envcheck=False):
         allowed.difference_update(name.upper() for name in credential_names(config))
     else:
         allowed.update(credential_names(config))
-    return {**{k: os.environ[k] for k in os.environ if k in allowed or k.upper() in allowed},
-            "PYTHONPATH": str(REPO_ROOT), "PYTHONUTF8": "1", "NOEMA_AUTO_SKILL_EVOLUTION": "0"}
+    return {
+        **{k: os.environ[k] for k in os.environ if k in allowed or k.upper() in allowed},
+        "PYTHONPATH": str(REPO_ROOT),
+        "PYTHONUTF8": "1",
+        "NOEMA_AUTO_SKILL_EVOLUTION": "0",
+    }
 
 
 def _remaining(path, start, timeout):
@@ -56,8 +60,9 @@ def _cleanup_worker(owned, config, failed):
     errors = []
     if failed and config["backend"]["kind"] == "docker":
         try:
-            ids = _control("ps", "-aq", "--filter", f"label={CONTAINER_LABEL}",
-                           "--filter", f"name=^/noema-ci-{owned.name}-")
+            ids = _control(
+                "ps", "-aq", "--filter", f"label={CONTAINER_LABEL}", "--filter", f"name=^/noema-ci-{owned.name}-"
+            )
             for cid in ids.splitlines():
                 _remove(cid, discard_anonymous=True)
         except Exception:
@@ -76,8 +81,20 @@ def run_one(task, config, root, out, work_root, *, url=None):
     start = monotonic()
     timer = directory / "outer_clock.json"
     timer.unlink(missing_ok=True)
-    cmd = [sys.executable, "-m", "eval.run_ci_replay", "worker", "--out", str(out), "--import-dir", str(root),
-           "--workspace-root", str(owned), "--task", task.id]
+    cmd = [
+        sys.executable,
+        "-m",
+        "eval.run_ci_replay",
+        "worker",
+        "--out",
+        str(out),
+        "--import-dir",
+        str(root),
+        "--workspace-root",
+        str(owned),
+        "--task",
+        task.id,
+    ]
     if url is not None:
         cmd += ["--url", url]
     status, reason = "error", ""
@@ -87,8 +104,13 @@ def run_one(task, config, root, out, work_root, *, url=None):
         # Only sanitized output may reach the persistent task directory.
         with TemporaryFile() as output:
             try:
-                status = run_worker(cmd, cwd=owned, env=worker_env(config), log_path=os.dup(output.fileno()),
-                                    remaining=lambda: _remaining(timer, start, config["task_timeout_seconds"]))
+                status = run_worker(
+                    cmd,
+                    cwd=owned,
+                    env=worker_env(config),
+                    log_path=os.dup(output.fileno()),
+                    remaining=lambda: _remaining(timer, start, config["task_timeout_seconds"]),
+                )
                 result = existing_result(directory)
                 if status == "ok" and result is None:
                     status = "crash"
@@ -133,15 +155,24 @@ def _check_base(config, identity, commit):
     run = _read_json(base / "run.json")
     ignored = {"run_name", "arm", "skills", "workers", "total_cost_usd"}
     comparable = lambda c: {k: v for k, v in c.items() if k not in ignored}
-    if (run["config"]["arm"] != "no-skill" or comparable(run["config"]) != comparable(identity["config"])
-            or not commit or run.get("git_commit") != commit or run.get("stop_reason") != "complete"
-            or any(run.get(k) != identity[k] for k in ("task_ids", "manifest_sha256"))):
+    if (
+        run["config"]["arm"] != "no-skill"
+        or comparable(run["config"]) != comparable(identity["config"])
+        or not commit
+        or run.get("git_commit") != commit
+        or run.get("stop_reason") != "complete"
+        or any(run.get(k) != identity[k] for k in ("task_ids", "manifest_sha256"))
+    ):
         raise ValueError("Incompatible or unfinished no-skill base run")
     for tid in identity["task_ids"]:
         r = existing_result(_artifact(base, "tasks", tid, ""))
-        if (not r or r.get("task_id") != tid or r.get("arm") != "no-skill"
-                or r.get("verdict") not in {"fixed", "rejected", "gave_up", "budget_exceeded", "error"}
-                or run["tasks"].get(tid) != r["verdict"]):
+        if (
+            not r
+            or r.get("task_id") != tid
+            or r.get("arm") != "no-skill"
+            or r.get("verdict") not in {"fixed", "rejected", "gave_up", "budget_exceeded", "error"}
+            or run["tasks"].get(tid) != r["verdict"]
+        ):
             raise ValueError(f"Missing or incompatible base result for {tid}")
 
 
@@ -170,8 +201,11 @@ def replay(config_path, root, out, work_root):
         (out / "tasks").mkdir(exist_ok=True)
         path = out / "run.json"
         identity = dict(config=config, manifest_sha256=parquet_sha256(manifest), task_ids=task_ids)
-        record = _read_json(path) if path.exists() else dict(**identity, git_commit=_git_commit(),
-                                                              platform=platform.platform(), started_at=_now())
+        record = (
+            _read_json(path)
+            if path.exists()
+            else dict(**identity, git_commit=_git_commit(), platform=platform.platform(), started_at=_now())
+        )
         if any(record.get(k) != v for k, v in identity.items()):
             raise ValueError("Cannot resume a different configuration or dataset in this directory")
         # Workers resolve configuration paths in the same context as the original invocation.
@@ -192,13 +226,15 @@ def replay(config_path, root, out, work_root):
             else:
                 results[task.id] = prev
         if "skills" in config:
-            if list(results) != task_ids[:len(results)]:
+            if list(results) != task_ids[: len(results)]:
                 raise ValueError("Skill results must form a chronological prefix")
-            for task in tasks[:len(results)]:
+            for task in tasks[: len(results)]:
                 if not results[task.id]["skill_updates_complete"]:
-                    if task.id != task_ids[len(results)-1]:
+                    if task.id != task_ids[len(results) - 1]:
                         raise ValueError("Later tasks exist after an unfinished skill update")
-                    results[task.id] = replay_skills.complete(task, config, out / "tasks" / task.id, credential_cleaner(config))
+                    results[task.id] = replay_skills.complete(
+                        task, config, out / "tasks" / task.id, credential_cleaner(config)
+                    )
         spent = sum(r["usage"]["cost_usd"] for r in results.values())
         limit = config["total_cost_usd"]
         reserve = (config["budget"]["cost_usd"] or 0) * 1.25
@@ -228,8 +264,13 @@ def replay(config_path, root, out, work_root):
         reason = "complete"
         if len(results) < len(tasks):
             reason = "cost_limit" if spent >= limit else "insufficient_headroom"
-        record.update(ended_at=_now(), stop_reason=reason, cost_usd=spent, cost_over_limit=spent > limit,
-                      tasks={i: results[i]["verdict"] if i in results else "not_started" for i in task_ids})
+        record.update(
+            ended_at=_now(),
+            stop_reason=reason,
+            cost_usd=spent,
+            cost_over_limit=spent > limit,
+            tasks={i: results[i]["verdict"] if i in results else "not_started" for i in task_ids},
+        )
         save(path, record)
         return record
 
@@ -239,10 +280,29 @@ def _check_one(task, config_path, config, root, work_root):
     result = {"status": "error"}
     deadline = monotonic() + config["task_timeout_seconds"]
     try:
-        cmd = [sys.executable, "-m", "eval.run_ci_replay", "worker", "--envcheck-config", str(config_path),
-               "--out", str(owned), "--import-dir", str(root), "--workspace-root", str(owned), "--task", task.id]
-        status = run_worker(cmd, cwd=owned, env=worker_env(config, envcheck=True), log_path=os.devnull,
-                            remaining=lambda: deadline - monotonic())
+        cmd = [
+            sys.executable,
+            "-m",
+            "eval.run_ci_replay",
+            "worker",
+            "--envcheck-config",
+            str(config_path),
+            "--out",
+            str(owned),
+            "--import-dir",
+            str(root),
+            "--workspace-root",
+            str(owned),
+            "--task",
+            task.id,
+        ]
+        status = run_worker(
+            cmd,
+            cwd=owned,
+            env=worker_env(config, envcheck=True),
+            log_path=os.devnull,
+            remaining=lambda: deadline - monotonic(),
+        )
         if status == "ok":
             result = _read_json(owned / "local_env.json")
         else:
@@ -268,11 +328,13 @@ def _blocker_category(reason):
 def _not_reproduced_reasons(record):
     runs = record["reproduction"]
     missing = NO_DOSSIER_SIGNATURE in record["notes"]
-    return {"timeout": any(r["exit_code"] == TIMEOUT_EXIT for r in runs),
-            "zero exit": any(r["exit_code"] == 0 for r in runs),
-            "signature mismatch": not missing and any(r["exit_code"] not in (0, TIMEOUT_EXIT, None)
-                                                      and not r["signature_matched"] for r in runs),
-            "no dossier signature": missing}
+    return {
+        "timeout": any(r["exit_code"] == TIMEOUT_EXIT for r in runs),
+        "zero exit": any(r["exit_code"] == 0 for r in runs),
+        "signature mismatch": not missing
+        and any(r["exit_code"] not in (0, TIMEOUT_EXIT, None) and not r["signature_matched"] for r in runs),
+        "no dossier signature": missing,
+    }
 
 
 def envcheck(config_path, root, out, work_root):
@@ -312,8 +374,14 @@ def envcheck(config_path, root, out, work_root):
                 else:
                     failures[None, None] += 1
         failed_steps = [dict(step=s, exit_code=code, count=n) for (s, code), n in failures.items()]
-        summary = dict(total=len(tasks), statuses=statuses, blockers=blockers, by_repo=by_repo, failed_steps=failed_steps,
-                       not_reproduced_reasons=not_reproduced)
+        summary = dict(
+            total=len(tasks),
+            statuses=statuses,
+            blockers=blockers,
+            by_repo=by_repo,
+            failed_steps=failed_steps,
+            not_reproduced_reasons=not_reproduced,
+        )
         save(out / "envcheck.json", summary)
         lines = ["# Environment check", "", f"Total: {len(tasks)}"]
 
@@ -325,7 +393,10 @@ def envcheck(config_path, root, out, work_root):
         table(["Blocker category", "Occurrences"], sorted(blockers.items()))
         table(["Not reproduced reason", "Tasks"], sorted(not_reproduced.items()))
         columns = sorted(statuses)
-        table(["Repository", *columns], ([repo, *(counts[s] for s in columns)] for repo, counts in sorted(by_repo.items())))
+        table(
+            ["Repository", *columns],
+            ([repo, *(counts[s] for s in columns)] for repo, counts in sorted(by_repo.items())),
+        )
         table(["Setup step", "Exit code", "Tasks"], ((r["step"], r["exit_code"], r["count"]) for r in failed_steps))
         (out / "envcheck.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary
@@ -357,10 +428,16 @@ def report(out):
     lines = ["| Verdict | Tasks |", "|---|---:|"]
     for v in ("fixed", "rejected", "gave_up", "budget_exceeded", "error"):
         lines.append(f"| {v} | {counts[v]} |")
-    lines += [f"| Not started | {n - len(rows)} |",
-              f"| Triage blocked | {sum(r['triage_blocked'] for r in rows)} |",
-              f"| Fixed / selected (95% Wilson) | {fixed}/{n} ({100*fixed/n:.2f}%, {100*lo:.2f}–{100*hi:.2f}%) |"
-              if n else "| Fixed / selected (95% Wilson) | — |", "", "| Gate | Fail | Error |", "|---|---:|---:|"]
+    lines += [
+        f"| Not started | {n - len(rows)} |",
+        f"| Triage blocked | {sum(r['triage_blocked'] for r in rows)} |",
+        f"| Fixed / selected (95% Wilson) | {fixed}/{n} ({100 * fixed / n:.2f}%, {100 * lo:.2f}–{100 * hi:.2f}%) |"
+        if n
+        else "| Fixed / selected (95% Wilson) | — |",
+        "",
+        "| Gate | Fail | Error |",
+        "|---|---:|---:|",
+    ]
     for gate in ("policy", "inner", "review", "outer"):
         fail, error = (sum(r["gate_counts"][gate][s] for r in rows) for s in ("fail", "error"))
         lines.append(f"| {gate} | {fail} | {error} |")
@@ -378,7 +455,7 @@ def report(out):
         stats = _timing_stats([r.get(key, r["usage"].get(key)) for r in rows])
         lines.append(f"| {key} | {stats['median']} | {stats['p90']} |" if rows else f"| {key} | — | — |")
     lines += ["", f"Total cost (USD): {sum(r['usage']['cost_usd'] for r in rows):.6f}"]
-    unknown = sorted({m for r in rows for m in r['unknown_prices']})
+    unknown = sorted({m for r in rows for m in r["unknown_prices"]})
     if unknown:
         lines.append("Estimated with default pricing: " + ", ".join(unknown))
     if record["config"]["split"] == "dev":
@@ -417,8 +494,16 @@ def main(argv=None):
         if args.envcheck_config:
             check_environment(task, config, args.import_dir, args.workspace_root, args.url)
             return 0
-        run_task(task, config, _artifact(args.out, "tasks", task.id, ""), args.workspace_root,
-                 import_dir=args.import_dir, url=args.url, container_tag=args.workspace_root.name, defer_skill_updates=True)
+        run_task(
+            task,
+            config,
+            _artifact(args.out, "tasks", task.id, ""),
+            args.workspace_root,
+            import_dir=args.import_dir,
+            url=args.url,
+            container_tag=args.workspace_root.name,
+            defer_skill_updates=True,
+        )
     else:
         if args.action == "run":
             replay(args.config, args.import_dir, args.out, args.workspace_root)

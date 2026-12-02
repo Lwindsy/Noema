@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ci = ["pyarrow", "PyYAML>=6.0.3"]
-dev = ["pytest>=7.4", "pyflakes>=3.0"]
+dev = ["pytest>=7.4", "pyflakes>=3.0", "ruff==0.17.4"]
 # Lets the agent open GAIA attachments (xlsx / pdf) from the shell during evaluation.
 eval = ["openpyxl", "pandas", "pypdf"]
 
@@ -27,6 +27,11 @@ noema = "agents.main:main"
 
 [tool.setuptools]
 packages = ["agents", "agents.ci", "agents.ci.adapters", "agents.ci.repro", "eval"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = [".noema", "wiki", "local-data", "data", "paper"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

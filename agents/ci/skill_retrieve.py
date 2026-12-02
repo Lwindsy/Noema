@@ -27,6 +27,7 @@ class Retrieval:
 def selected_lookup(entries):
     def lookup(name: str) -> str:
         return entries.get(name, "No selected skill with that name.")
+
     return lookup
 
 
@@ -44,8 +45,7 @@ def _rank(store, repo, t_fail, signature, variables, top_k):
 
 def _render(skill: Skill) -> str:
     forbidden = "\n".join(f"- {item}" for item in skill.forbidden) or "(none)"
-    return (f"# {skill.name}\n{skill.description}\nForbidden:\n{forbidden}\n"
-            f"Verify: {skill.verify}\nSteps:\n{skill.body}")
+    return f"# {skill.name}\n{skill.description}\nForbidden:\n{forbidden}\nVerify: {skill.verify}\nSteps:\n{skill.body}"
 
 
 def _bounded_text(entries, limit):
@@ -58,13 +58,12 @@ def _bounded_text(entries, limit):
     parts = []
     for entry, size in zip(entries, sizes):
         marker = "\n[truncated]" if size >= len("\n[truncated]") else "…"
-        parts.append(entry if len(entry) == size else entry[:size - len(marker)] + marker)
+        parts.append(entry if len(entry) == size else entry[: size - len(marker)] + marker)
     return "\n\n".join(parts)
 
 
 async def _select(catalog, summary, count, side_query):
-    user = json.dumps(dict(failure_summary=summary, candidates=catalog, max_selected=count),
-                      ensure_ascii=False)
+    user = json.dumps(dict(failure_summary=summary, candidates=catalog, max_selected=count), ensure_ascii=False)
     try:
         raw = await side_query(SELECTION_PROMPT, user)
     except Exception as exc:
@@ -86,10 +85,20 @@ async def _select(catalog, summary, count, side_query):
     return chosen, None if chosen else "none_selected"
 
 
-async def retrieve_skills(store: SkillStore, repo: str, t_fail: str, signature: str,
-                          variables: list[str], failure_summary: str, *, side_query: Callable[[str, str], Awaitable[str]],
-                          usage_snapshot: Callable[[], dict[str, int | float]] | None = None,
-                          top_k: int = 5, max_selected: int = 2, max_chars: int = 6000) -> Retrieval:
+async def retrieve_skills(
+    store: SkillStore,
+    repo: str,
+    t_fail: str,
+    signature: str,
+    variables: list[str],
+    failure_summary: str,
+    *,
+    side_query: Callable[[str, str], Awaitable[str]],
+    usage_snapshot: Callable[[], dict[str, int | float]] | None = None,
+    top_k: int = 5,
+    max_selected: int = 2,
+    max_chars: int = 6000,
+) -> Retrieval:
     """Return per-call usage deltas, treating absent counters and snapshots as zero."""
     if min(top_k, max_selected, max_chars) < 0:
         raise ValueError("Retrieval limits must be nonnegative")
@@ -102,8 +111,9 @@ async def retrieve_skills(store: SkillStore, repo: str, t_fail: str, signature: 
     if not candidates or not count:
         reason = "no_candidates" if not candidates else "injection_disabled"
     else:
-        catalog = [dict(name=s.name, description=s.description, signature=s.signature, status=s.status)
-                   for s, _ in ranked]
+        catalog = [
+            dict(name=s.name, description=s.description, signature=s.signature, status=s.status) for s, _ in ranked
+        ]
         snapshot = dict if usage_snapshot is None else usage_snapshot
         before = dict(snapshot())
         names, reason = await _select(catalog, failure_summary, count, side_query)
@@ -112,5 +122,11 @@ async def retrieve_skills(store: SkillStore, repo: str, t_fail: str, signature: 
         by_name = {skill.name: skill for skill, _ in ranked}
         selected = {name: _render(by_name[name]) for name in names}
 
-    return Retrieval(candidates, list(selected), _bounded_text(list(selected.values()), max_chars),
-                     usage, reason, selected_lookup(selected))
+    return Retrieval(
+        candidates,
+        list(selected),
+        _bounded_text(list(selected.values()), max_chars),
+        usage,
+        reason,
+        selected_lookup(selected),
+    )
