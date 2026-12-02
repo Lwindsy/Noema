@@ -12,11 +12,12 @@ from traceback import extract_tb
 from uuid import uuid4
 
 from .adapters import get_adapter
+from . import replay_skills
 from .crb_import import read_log_snapshot
 from .dossier import build_dossier
 from .eval_forks import _validated, fork_target
 from .fix_flow import initial_result, run_fix
-from .fix_state import Budget, FixState, _write
+from .fix_state import Budget, FixState
 from .github_api import DEFAULT_ORG, credential_forms
 from .local_env import LocalEnvironment
 from .outer_gate import make_outer_gate
@@ -26,13 +27,10 @@ from .redact import clean_fields, redact_text
 from .repair_session import RepairSession
 from .repair_tools import RepairTools
 from .replay_config import credential_names, validate_config
+from .replay_skills import save
 from .review import review
 from .triage import route, triage
 from .workspace import _remove_readonly, checkout_workspace
-
-
-def save(path, value):
-    _write(path, (json.dumps(value, ensure_ascii=True, allow_nan=False) + "\n").encode())
 
 
 def credential_cleaner(config):
@@ -150,13 +148,19 @@ def finish_result(result, out, start, cleanup):
             result.update(turns=used["turns"], outer_ci_runs=used["outer_ci_runs"])
         except (ValueError, OSError):
             cleanup.append("Incomplete state accounting.")
-    save(out / "result.json", result)
-    return result
+    return replay_skills.checkpoint(result, out)
 
 
 def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url=None, read_tests=None,
-             container_tag=None):
+             container_tag=None, defer_skill_updates=False):
     """Run one validated configuration. Snapshot paths are relative to the import directory."""
+    result = _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_tests, container_tag)
+    if "skills" in config and not defer_skill_updates and not result["skill_updates_complete"]:
+        return replay_skills.complete(task, config, Path(out_dir).resolve(), credential_cleaner(config))
+    return result
+
+
+def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_tests, container_tag):
     out, root = Path(out_dir).resolve(), Path(import_dir).resolve()
     if (out / "result.json").is_file():
         return json.loads((out / "result.json").read_bytes())
@@ -184,6 +188,13 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
         dossier = clean_fields(build_dossier(task, segments, work), clean)
         diagnosis = triage(dossier, read_tests=read_tests if config.get("triage") else None)
         result["triage"] = diagnosis
+        found = None
+        if "skills" in config:
+            found = replay_skills.select(task, config, out, dossier, clean)
+            if not found.skills_injected:
+                source = _artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "")
+                shared = replay_skills.read(source / "result.json")
+                return replay_skills.checkpoint(shared | dict(arm=config["arm"], shared_from="no-skill"), out)
         if config["triage_gate"] == "enforce" and route(diagnosis["category"], online=False) != "repair":
             result.update(verdict="gave_up", reason=f"{diagnosis['category']}: {diagnosis['reason']}",
                           triage_blocked=True)
@@ -196,9 +207,10 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
             trace = out / "trace.jsonl"
             budget = Budget(config["budget"])
             tools = RepairTools(work, state, local.backend, local.env, test_runner=local.tests if local.env else None,
-                                clean_output=clean)
+                                clean_output=clean, skill_lookup=found.skill_lookup if found else None)
             session = RepairSession(state=state, workspace=work, base=task.failed_sha, budget=budget,
-                                    tools=tools, local_environment=local.prompt(), trace_path=trace, **config["repair"])
+                                    tools=tools, local_environment=local.prompt(), trace_path=trace,
+                                    skills_text=found.skills_text if found else None, **config["repair"])
             gates = dict(policy=partial(check_policy, adapter=adapter),
                          inner=local.gate,
                          review=partial(review, trace_path=trace, **config["review"]),

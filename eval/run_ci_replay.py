@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryFile, mkdtemp
 from time import monotonic
 
+from agents.ci import replay_skills
 from agents.ci.crb_import import parquet_sha256
 from agents.ci.fix_flow import initial_result
 from agents.ci.locks import directory_lock
@@ -87,6 +88,8 @@ def run_one(task, config, root, out, work_root, *, url=None):
         except OSError:
             errors.append("Worker workspace cleanup failed.")
     if status != "ok":
+        if "skills" in config and (saved := existing_result(directory)) is not None:
+            return saved
         result = initial_result(task.id, config["arm"], config["repair"]["model"])
         result["reason"] = reason or f"Worker {status}. See worker.log."
         return finish_result(result, directory, start, errors)
@@ -98,6 +101,26 @@ def run_one(task, config, root, out, work_root, *, url=None):
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _skill_config(config, directory):
+    skills = config["skills"]
+    return config | dict(skills=skills | dict(base_run=str((Path(directory) / skills["base_run"]).resolve())))
+
+
+def _check_base(config, identity, commit):
+    base = Path(config["skills"]["base_run"])
+    run = _read_json(base / "run.json")
+    ignored = {"run_name", "arm", "skills", "workers", "total_cost_usd"}
+    comparable = lambda c: {k: v for k, v in c.items() if k not in ignored}
+    if (run["config"]["arm"] != "no-skill" or comparable(run["config"]) != comparable(config)
+            or not commit or run.get("git_commit") != commit or run.get("stop_reason") != "complete"
+            or any(run.get(k) != identity[k] for k in ("task_ids", "manifest_sha256"))):
+        raise ValueError("Incompatible or unfinished no-skill base run")
+    for tid in identity["task_ids"]:
+        r = existing_result(_artifact(base, "tasks", tid, ""))
+        if not r or r.get("task_id") != tid or r.get("arm") != "no-skill" or not r.get("verdict"):
+            raise ValueError(f"Missing or incompatible base result for {tid}")
 
 
 def replay(config_path, root, out, work_root):
@@ -125,6 +148,12 @@ def replay(config_path, root, out, work_root):
             raise ValueError("Cannot resume a different configuration or dataset in this directory")
         # Workers resolve configuration paths in the same context as the original invocation.
         record.setdefault("config_directory", str(Path(config_path).resolve().parent))
+        if "skills" in config:
+            config = _skill_config(config, record["config_directory"])
+            commit = _git_commit()
+            if record["git_commit"] != commit:
+                raise ValueError("Cannot resume a skill arm with different code")
+            _check_base(config, identity, commit)
         record.update(ended_at=None, stop_reason="running")
         save(path, record)
         results, pending = {}, []
@@ -134,6 +163,14 @@ def replay(config_path, root, out, work_root):
                 pending.append(task)
             else:
                 results[task.id] = prev
+        if "skills" in config:
+            if list(results) != task_ids[:len(results)]:
+                raise ValueError("Skill results must form a chronological prefix")
+            for task in tasks[:len(results)]:
+                if not results[task.id]["skill_updates_complete"]:
+                    if task.id != task_ids[len(results)-1]:
+                        raise ValueError("Later tasks exist after an unfinished skill update")
+                    results[task.id] = replay_skills.complete(task, config, out / "tasks" / task.id, credential_cleaner(config))
         spent = sum(r["usage"]["cost_usd"] for r in results.values())
         limit = config["total_cost_usd"]
         reserve = (config["budget"]["cost_usd"] or 0) * 1.25
@@ -148,12 +185,16 @@ def replay(config_path, root, out, work_root):
             except Exception as exc:
                 directory = _artifact(out, "tasks", task.id, "")
                 directory.mkdir(exist_ok=True, parents=True)
+                if "skills" in config and (saved := existing_result(directory)) is not None:
+                    return saved
                 result = initial_result(task.id, config["arm"], config["repair"]["model"])
                 result["reason"] = describe_error(exc, credential_cleaner(config))
                 return finish_result(result, directory, start, [])
 
         for task, future in completed_jobs(pending, config["workers"], execute, admit):
             result = future.result()
+            if "skills" in config:
+                result = replay_skills.complete(task, config, out / "tasks" / task.id, credential_cleaner(config))
             results[task.id] = result
             spent += result["usage"]["cost_usd"]
         reason = "complete"
@@ -238,12 +279,14 @@ def main(argv=None):
     if args.action == "worker":
         record = _read_json(args.out / "run.json")
         config = validate_config(record["config"])
+        if "skills" in config:
+            config = _skill_config(config, record["config_directory"])
         if config["outer"]["kind"] == "github":
             config["outer"]["forks_plan"] = str(Path(record["config_directory"]) / config["outer"]["forks_plan"])
         tasks = read_tasks(_artifact(args.import_dir, "tasks", config["split"], ".jsonl"))
         task = next(t for t in tasks if t.id == args.task)
         run_task(task, config, _artifact(args.out, "tasks", task.id, ""), args.workspace_root,
-                 import_dir=args.import_dir, url=args.url, container_tag=args.workspace_root.name)
+                 import_dir=args.import_dir, url=args.url, container_tag=args.workspace_root.name, defer_skill_updates=True)
     else:
         if args.action == "run":
             replay(args.config, args.import_dir, args.out, args.workspace_root)

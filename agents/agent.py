@@ -932,6 +932,8 @@ class Agent:
         else:
             self.total_input_tokens += getattr(usage, "prompt_tokens", 0) or 0
             self.total_output_tokens += getattr(usage, "completion_tokens", 0) or 0
+            details = getattr(usage, "prompt_tokens_details", None)
+            self.total_cache_read_tokens += getattr(details, "cached_tokens", 0) or getattr(usage, "prompt_cache_hit_tokens", 0) or 0
 
     async def aclose(self) -> None:
         """Finish background work and shut MCP servers down while the event loop still runs."""
