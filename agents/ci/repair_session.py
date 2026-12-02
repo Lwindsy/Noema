@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from agents.agent import _get_context_windows
+from agents.agent import get_context_windows
 from agents.pricing import price_for
 
 from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, render_dossier
@@ -150,7 +150,7 @@ class _RepairAgent(UnattendedAgent):
         s = self.session
         s._check_limit()
         self.block = _state_block(s.state, s.budget, s.workspace, s.base, s.limits.state_chars)
-        window = s.limits.window_tokens or _get_context_windows(s.model)
+        window = s.limits.window_tokens or get_context_windows(s.model)
         size = estimate_tokens(
             _json([self.tools, self.history, self.block] + ([] if self.use_openai else [SYSTEM_PROMPT]))
         )

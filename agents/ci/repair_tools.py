@@ -17,7 +17,7 @@ from threading import RLock
 from time import monotonic
 from uuid import uuid4
 
-from agents.tools import ToolDef, _find_actual_string, _generate_diff
+from agents.tools import ToolDef, find_actual_string, generate_diff
 
 
 @dataclass(frozen=True)
@@ -637,11 +637,11 @@ class RepairTools:
             if len(raw) > maximum:
                 raise ValueError("Edited file exceeds the write byte limit")
             content = raw.decode("utf-8")
-        actual = _find_actual_string(content, old_string)
+        actual = find_actual_string(content, old_string)
         if not actual and "\r\n" in content and "\n" in old_string:
             # Accept the LF spelling used by the runtime's universal-newline reader.
             crlf_old = old_string.replace("\r\n", "\n").replace("\n", "\r\n")
-            actual = _find_actual_string(content, crlf_old)
+            actual = find_actual_string(content, crlf_old)
             if actual:
                 new_string = new_string.replace("\r\n", "\n").replace("\n", "\r\n")
         if not actual:
@@ -649,7 +649,7 @@ class RepairTools:
         if content.count(actual) != 1:
             raise ValueError("old_string must match uniquely")
         self._store(path, content.replace(actual, new_string, 1).encode(), create=False)
-        return _generate_diff(content, actual, new_string)
+        return generate_diff(content, actual, new_string)
 
     def _run_command(self, cmd, timeout=None):
         if not cmd.strip():

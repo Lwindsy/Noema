@@ -19,6 +19,9 @@ from .skill_evolution import (
     SKILL_USAGE_STATS,
     get_evolution_dir,
     load_skill_stats,
+    read_json,
+    utc_now,
+    write_json,
 )
 
 DEFAULT_MIN_REPLAY_SAMPLES = 2
@@ -40,21 +43,6 @@ _RE_CONCLUSION = re.compile(r"(?i)\b(tl;dr|answer|conclusion|bottom line)\b|结�
 _RE_PARAGRAPH_LIMIT = re.compile(r"(不超过|少于|最多|within|less than|at most)\s*(\d+)\s*(段|paragraph)")
 
 
-# Use UTC generation timestamps consistently for reports and evaluation artifacts.
-def _utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-# Read configuration, indexes, or the champion registry, falling back to a default structure on failure.
-def _read_json(path: Path, default: Any) -> Any:
-    if not path.is_file():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
-
-
 # Read events or datasets line by line, tolerating errors and collecting only valid JSON objects.
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
@@ -70,12 +58,6 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         if isinstance(row, dict):
             rows.append(row)
     return rows
-
-
-# Write readable JSON with stable key ordering for rules, summaries, and champion registration.
-def _write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 # Rewrite complete sample or judgment lists as one JSON object per line for later analysis.
@@ -689,22 +671,6 @@ def _freeze_replay_pool(*, skill_name: str, samples: list[dict[str, Any]]) -> li
     return frozen
 
 
-# Score historical assistant answers with programmatic rules: two points per passed hard rule, one per other rule.
-def _summarize_rule_outcomes(rules: list[dict[str, Any]], samples: list[dict[str, Any]]) -> dict[str, Any]:
-    outcomes: list[dict[str, Any]] = []
-    for sample in samples:
-        response = str(sample.get("latest_assistant") or "")
-        for rule in rules:
-            outcome = _evaluate_rule(rule, response)
-            outcome["sample_id"] = sample.get("sample_id", "")
-            outcome["split"] = sample.get("split", "")
-            outcome["kind"] = rule.get("kind", "programmatic")
-            outcome["score"] = (2.0 if outcome.get("hard") else 1.0) if outcome.get("passed") else 0.0
-            outcomes.append(outcome)
-
-    return _summarize_outcomes_from_rows(rules=rules, samples=samples, outcomes=outcomes)
-
-
 # Evaluate all historical-answer rules asynchronously, attaching sample, split, and score metadata to each judgment.
 async def _summarize_rule_outcomes_async(
     rules: list[dict[str, Any]],
@@ -1220,7 +1186,7 @@ def _variant_summary(
 
 # Read the current champion for a lineage from the global registry.
 def _load_champion(lineage_id: str) -> dict[str, Any]:
-    registry = _read_json(_champions_registry_path(), {"champions": {}})
+    registry = read_json(_champions_registry_path(), {"champions": {}})
     if not isinstance(registry, dict):
         return {}
     champions = registry.get("champions") if isinstance(registry.get("champions"), dict) else {}
@@ -1231,7 +1197,7 @@ def _load_champion(lineage_id: str) -> dict[str, Any]:
 # Update the registry, lineage JSON, and readable SKILL.md snapshot without changing the active skill directory.
 def _set_champion(lineage_id: str, payload: dict[str, Any]) -> None:
     path = _champions_registry_path()
-    registry = _read_json(path, {"version": 1, "champions": {}})
+    registry = read_json(path, {"version": 1, "champions": {}})
     if not isinstance(registry, dict):
         registry = {"version": 1, "champions": {}}
     champions = registry.setdefault("champions", {})
@@ -1239,9 +1205,9 @@ def _set_champion(lineage_id: str, payload: dict[str, Any]) -> None:
         champions = {}
         registry["champions"] = champions
     champions[lineage_id] = payload
-    _write_json(path, registry)
+    write_json(path, registry)
     champion_dir = _lineage_champion_dir(lineage_id)
-    _write_json(champion_dir / "champion.json", payload)
+    write_json(champion_dir / "champion.json", payload)
     snapshot = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else {}
     if snapshot:
         _write_champion_skill_file(champion_dir / "SKILL.md", snapshot)
@@ -1336,7 +1302,7 @@ def _persist_eval_artifacts(
 ) -> dict[str, Any]:
     lineage_id = _lineage_id_for_skill(skill_name)
     eval_dir = _lineage_eval_dir(lineage_id)
-    _write_json(
+    write_json(
         eval_dir / "eval_spec.json",
         {
             "lineage_id": lineage_id,
@@ -1438,7 +1404,7 @@ def _persist_eval_artifacts(
                 "snapshot": promotion_snapshot,
                 "summary": promotion_candidate,
                 "promotion": promotion,
-                "updated_at": _utc_now(),
+                "updated_at": utc_now(),
             },
         )
 
@@ -1469,7 +1435,7 @@ def _persist_eval_artifacts(
             "judgments": str(run_dir / "judgments.jsonl"),
         },
     }
-    _write_json(run_dir / "summary.json", summary)
+    write_json(run_dir / "summary.json", summary)
     return {
         "run_id": run_id,
         "run_dir": str(run_dir),
@@ -1496,8 +1462,8 @@ async def _evaluate_online_skill_evolution_core(
 ) -> dict[str, Any]:
     root = get_evolution_dir()
     provenance_rows = _read_jsonl(root / ONLINE_PROVENANCE_LOG)
-    provenance_index = _read_json(root / ONLINE_PROVENANCE_INDEX, {})
-    usage_stats = _read_json(root / SKILL_USAGE_STATS, {})
+    provenance_index = read_json(root / ONLINE_PROVENANCE_INDEX, {})
+    usage_stats = read_json(root / SKILL_USAGE_STATS, {})
     lifecycle_stats = load_skill_stats()
     active_skills = _active_skill_snapshots()
     grouped_rows = _rows_by_skill(provenance_rows)
@@ -1684,7 +1650,7 @@ async def _evaluate_online_skill_evolution_core(
         total_candidate_variants += int(candidate_eval.get("candidate_count", 0) or 0)
 
     report = {
-        "generated_at": _utc_now(),
+        "generated_at": utc_now(),
         "mode": "online_skill_lineage_eval",
         "data_dir": str(root),
         "methodology": {

@@ -119,7 +119,7 @@ MODEL_CONTEXT = {
 
 
 # Read local context-window estimates; unknown models use the default, which does not reflect live server capabilities.
-def _get_context_windows(model: str) -> int:
+def get_context_windows(model: str) -> int:
     return MODEL_CONTEXT.get(model, 200000)
 
 
@@ -276,7 +276,7 @@ class Agent:
         self.max_turns = max_turns
         self.confirm_fn = confirm_fn
         self._custom_system_prompt = custom_system_prompt
-        self.effective_window = _get_context_windows(model) - 20000
+        self.effective_window = get_context_windows(model) - 20000
         self.session_id = uuid.uuid4().hex[:8]
         self.session_start_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -1709,24 +1709,22 @@ class Agent:
     def _model_response_recorded(self, stop_reason, message):
         """Observe a complete response after usage accounting and before tool execution."""
 
+    def _start_memory_prefetch(self, user_message: str) -> MemoryPrefetch | None:
+        # Prefetch memory asynchronously only for the main agent; subagents do not inject extra memory.
+        if self.is_sub_agent:
+            return None
+        sq = self._build_side_query()
+        if not sq:
+            return None
+        return start_memory_prefetch(user_message, sq, self._already_surfaced_memories, self._session_memory_bytes)
+
     async def _chat_anthropic(self, user_message: str) -> None:
         self._anthropic_messages = self._normalize_anthropic_messages(_sanitize_for_utf8(self._anthropic_messages))
         user_message = _safe_utf8_text(user_message)
         # Append this turn's user input to Anthropic history so subsequent model calls include it.
         self._anthropic_messages.append({"role": "user", "content": user_message})
 
-        # Prefetch memory asynchronously only for the main agent; subagents do not inject extra memory.
-        # Start a background task without blocking the current model request.
-        memory_prefetch: MemoryPrefetch | None = None
-        if not self.is_sub_agent:
-            sq = self._build_side_query()
-            if sq:
-                memory_prefetch = start_memory_prefetch(
-                    user_message,
-                    sq,
-                    self._already_surfaced_memories,
-                    self._session_memory_bytes,
-                )
+        memory_prefetch = self._start_memory_prefetch(user_message)
         while True:
             # End the agent loop when an external request aborts it.
             if self._aborted:
@@ -1995,17 +1993,7 @@ class Agent:
         user_message = _safe_utf8_text(user_message)
         self._openai_messages.append({"role": "user", "content": user_message})
 
-        # MemoryPrefetch handle.
-        memory_prefetch: MemoryPrefetch | None = None
-        if not self.is_sub_agent:
-            sq = self._build_side_query()
-            if sq:
-                memory_prefetch = start_memory_prefetch(
-                    user_message,
-                    sq,
-                    self._already_surfaced_memories,
-                    self._session_memory_bytes,
-                )
+        memory_prefetch = self._start_memory_prefetch(user_message)
 
         while True:
             if self._aborted:
