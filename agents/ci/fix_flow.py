@@ -70,7 +70,7 @@ def initial_result(task_id, arm, model, triage=None):
     return dict(
         task_id=task_id, arm=arm, model=model, triage=triage, verdict="error",
         gates=dict.fromkeys(_GATES, "not_run"), gate_reasons={}, policy=dict(reject=[], flag=[]),
-        review=dict(blind=None, consistent_with_hypothesis=None), hypotheses=0, skills_used=[],
+        review=dict(blind=None, consistent_with_hypothesis=None), hypotheses=0, skills_used=[], finish_called=False,
         usage={**_usage(), **{r: _usage() for r in _ROLES}}, turns=0, outer_ci_runs=0,
         wall_seconds=0.0, outer_wait_seconds=0.0, rounds=0, reason="", patch=None,
     )
@@ -124,6 +124,13 @@ class _Flow:
             )
         elif event == "flow_session":
             _add_usage(r["usage"]["repair"], row["usage"])
+            if row.get("finish_called", row["outcome"] in ("submit", "give_up")):
+                r["finish_called"] = True
+                r["skills_used"] = row.get("skills_used", r["skills_used"])
+        elif event == "tool_call" and row.get("name") == "finish" and row.get("ok"):
+            r["finish_called"] = True
+            if isinstance(row.get("skills_used"), list):
+                r["skills_used"] = row["skills_used"]
         elif event == "flow_gate":
             gate = row["gate"]
             r["gates"][gate] = row["status"]
@@ -368,7 +375,9 @@ class _Flow:
             self._event("flow_round_start", round=self.result["rounds"] + 1)
             session = self.session.run() if feedback is None else self.session.continue_with(feedback)
             outcome = session["outcome"]
-            self._event("flow_session", outcome=outcome, usage=self._returned_usage(session))
+            self._event("flow_session", outcome=outcome, usage=self._returned_usage(session),
+                        finish_called=session.get("finish_called", outcome in ("submit", "give_up")),
+                        skills_used=session.get("skills_used", self.result["skills_used"]))
             if outcome == "give_up":
                 return "gave_up", session.get("summary") or "The repair agent gave up."
             if outcome == "no_finish":

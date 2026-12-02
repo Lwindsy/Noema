@@ -106,12 +106,15 @@ class SkillStore:
     def list_all(self) -> list[Skill]:
         return [self.get(path.stem) for path in sorted(self._inside("").glob("*.md"))]
 
+    def modify(self, name, transform):
+        """Read, transform and publish one skill while holding the writer lock."""
+        with directory_lock(self._inside(".store.lock")):
+            return self._save(transform(self.get(name)))
+
     def update(self, name: str, *, status: str | None = None, stats: dict[str, int] | None = None) -> Skill:
         """Replace the supplied counter values and optionally set the lifecycle status."""
-        with directory_lock(self._inside(".store.lock")):
-            skill = self.get(name)
-            return self._save(replace(skill, status=skill.status if status is None else status,
-                                      stats=skill.stats | (stats or {})))
+        return self.modify(name, lambda skill: replace(skill, status=skill.status if status is None else status,
+                                                       stats=skill.stats | (stats or {})))
 
     def visible(self, repo: str, before: str) -> list[Skill]:
         boundary = _instant(before)
@@ -120,12 +123,16 @@ class SkillStore:
                 and (s.repo == repo or
                      self.layered and s.scope == "global" and _instant(s.global_from) < boundary)]
 
-    def record_helped(self, name: str, repo: str, at: str) -> Skill:
-        """Record independent evidence and retain the timestamp of the first promotion."""
+    def record_helped(self, name: str, repo: str, at: str, *, transform=None) -> Skill:
+        """Publish help evidence and optional lifecycle changes in the same write."""
         _instant(at)
-        with directory_lock(self._inside(".store.lock")):
-            skill = self.get(name)
+
+        def add_evidence(skill):
+            if transform is not None:
+                skill = transform(skill)
             updated = replace(skill, helped_repos=[*skill.helped_repos, repo])
             if self.layered and updated.scope == "repo" and len(updated.helped_repos) >= 2:
                 updated = replace(updated, scope="global", global_from=at)
-            return self._save(updated)
+            return updated
+
+        return self.modify(name, add_evidence)

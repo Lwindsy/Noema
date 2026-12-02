@@ -235,6 +235,7 @@ class RepairTools:
         test_runner=None,
         clean_output=None,
         skill_lookup=None,
+        skills_injected=(),
         limits=None,
         clock=monotonic,
     ):
@@ -243,6 +244,8 @@ class RepairTools:
             raise ValueError("Expected a workspace directory")
         self.state, self.backend, self.env = state, backend, env
         self.test_runner, self.skill_lookup = test_runner, skill_lookup
+        self.skills_injected = frozenset(skills_injected or ())
+        self.declared_skills = None
         self.clean_output = clean_output
         self.limits = limits if limits is not None else ToolLimits()
         self._clock = clock
@@ -258,6 +261,12 @@ class RepairTools:
             and not (d["name"] == "run_command" and backend is None)
             and not (d["name"] == "query_skill" and skill_lookup is None)
         }
+        if self.skills_injected:
+            finish = self._schemas["finish"] = deepcopy(self._schemas["finish"])
+            finish["input_schema"]["properties"]["skills_used"] = _arg(
+                "array", "List only the injected skills whose instructions you actually followed.",
+                items={"type": "string"},
+            )
 
     def definitions(self) -> list[ToolDef]:
         return deepcopy(list(self._schemas.values()))
@@ -683,10 +692,16 @@ class RepairTools:
     def _has_active_hypothesis(self):
         return any(h["status"] == "active" for h in self.state.hypotheses)
 
-    def _finish(self, outcome, summary):
+    def _finish(self, outcome, summary, skills_used=()):
         if not summary.strip():
             raise ValueError("Provide a finish summary")
         if outcome == "submit" and not self._has_active_hypothesis():
             raise ValueError("submit requires an active hypothesis")
         self.finished = dict(outcome=outcome, summary=summary)
+        declared = [name for name in skills_used if name in self.skills_injected]
+        if self.skills_injected:
+            self.finished["skills_used"] = declared
+        if self.declared_skills is None:
+            self.declared_skills = []
+        self.declared_skills.extend(declared)
         return self.finished

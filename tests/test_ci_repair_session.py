@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agents.ci import worktree_diff
+from agents.ci.fix_flow import run_fix
 from agents.ci.fix_state import BUDGET_KEYS, Budget, FixState
 from agents.ci.repair_session import ContextLimits, RepairSession, STATE_HEADING, SYSTEM_PROMPT
 from agents.ci.repair_tools import RepairTools
@@ -49,7 +50,7 @@ def make_session(env, tmp_path, monkeypatch):
     monkeypatch.delenv("NOEMA_PRICE_OUT", raising=False)
     servers = []
 
-    def make(protocol, script, *, limits=None, server_cls=MockLLM, **options):
+    def make(protocol, script, *, limits=None, server_cls=MockLLM, skills_injected=(), **options):
         mock = server_cls(script).start()
         servers.append(mock)
         dossier = dict(
@@ -64,7 +65,7 @@ def make_session(env, tmp_path, monkeypatch):
         state = FixState.create(tmp_path / "state", "test", dossier, {"category": "code"})
         backend = Mock()
         backend.run.return_value = (0, "done")
-        tools = RepairTools(repo, state, backend, object())
+        tools = RepairTools(repo, state, backend, object(), skills_injected=skills_injected)
         session = RepairSession(
             state=state,
             tools=tools,
@@ -84,6 +85,17 @@ def make_session(env, tmp_path, monkeypatch):
     for server in servers:
         server.stop()
         server._server.server_close()
+
+
+def test_finish_declarations_reach_result_json(make_session):
+    script = [call("finish", outcome="give_up", summary="Tried a", skills_used=["a", "unknown"])]
+    session, _ = make_session("openai", script, skills_injected=["a", "b"])
+    out = session.state.directory
+    run_fix(task=session.state.task_id, arm="repo-skill", model=session.model, state=session.state,
+            session=session, workspace=session.workspace, base=session.base, adapter=None, gates={},
+            budget=session.budget, max_rounds=1, out_dir=out)
+    result = json.loads((out / "result.json").read_bytes())
+    assert result["verdict"] == "gave_up" and result["finish_called"] is True and result["skills_used"] == ["a"]
 
 
 def history(request, protocol):
