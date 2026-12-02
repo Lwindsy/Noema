@@ -47,7 +47,7 @@ class _ControlTimeout(DockerError):
 
 
 def _client_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k.upper() in _CLIENT_VARS}
+    return {k: os.environ[k] for k in os.environ if k.upper() in _CLIENT_VARS}
 
 
 def _control(*args: str, timeout: float = CONTROL_TIMEOUT, missing: tuple[str, ...] = ()) -> str:

@@ -1,6 +1,7 @@
 """Assemble the isolated checkout, repair session and gates for one replay task."""
 
 from collections import Counter
+from contextlib import closing
 from functools import partial
 import json
 import os
@@ -170,6 +171,35 @@ def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url
     return result
 
 
+def _checkout_dossier(task, config, root, work, url, clean):
+    checkout_workspace(task, work, url=url, branch=f"noema/fix-{uuid4().hex}")
+    if task.log_snapshot != f"logs/{task.id}.txt" or task.split != config["split"]:
+        raise ValueError("Invalid snapshot or split")
+    segments = read_log_snapshot(_artifact(root, "logs", task.id, ".txt"))
+    return clean_fields(build_dossier(task, segments, work), clean)
+
+
+def _prepare_local(local, task, work, root, container_tag, dossier):
+    adapter = get_adapter(task.language, repo=work)
+    local.prepare(task, work, root, adapter, container_tag, dossier=dossier)
+    return adapter
+
+
+def check_environment(task, config, root, owned, url=None):
+    """Prepare a replay environment in the worker's disposable workspace."""
+    clean = lambda text: redact_text(text)[0]
+    local = LocalEnvironment(config, clean)
+    work = owned / "checkout"
+    work.mkdir()
+    try:
+        with closing(local):
+            dossier = _checkout_dossier(task, config, root, work, url, clean)
+            _prepare_local(local, task, work, root, owned.name, dossier)
+    except Exception as exc:
+        local.record.update(status="error", reason=describe_error(exc, clean))
+    save(owned / "local_env.json", local.record)
+
+
 def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_tests, container_tag):
     out, root = Path(out_dir).resolve(), Path(import_dir).resolve()
     if (out / "result.json").is_file():
@@ -194,11 +224,7 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
                 return finish_result(result, out, start, cleanup, config)
         Path(workspace_root).mkdir(parents=True, exist_ok=True)
         work = Path(mkdtemp(dir=workspace_root)).resolve()
-        checkout_workspace(task, work, url=url, branch=f"noema/fix-{uuid4().hex}")
-        if task.log_snapshot != f"logs/{task.id}.txt" or task.split != config["split"]:
-            raise ValueError("Invalid snapshot or split")
-        segments = read_log_snapshot(_artifact(root, "logs", task.id, ".txt"))
-        dossier = clean_fields(build_dossier(task, segments, work), clean)
+        dossier = _checkout_dossier(task, config, root, work, url, clean)
         diagnosis = triage(dossier, read_tests=read_tests if config.get("triage") else None)
         result["triage"] = diagnosis
         blocked = config["triage_gate"] == "enforce" and route(diagnosis["category"], online=False) != "repair"
@@ -216,8 +242,7 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
         else:
             state = (FixState.load(out) if (out / "state.json").exists()
                      else FixState.create(out, task.id, dossier, diagnosis))
-            adapter = get_adapter(task.language, repo=work)
-            local.prepare(task, work, root, adapter, container_tag, dossier=dossier)
+            adapter = _prepare_local(local, task, work, root, container_tag, dossier)
             save(out / "local_env.json", local.record)
             trace = out / "trace.jsonl"
             budget = Budget(config["budget"])

@@ -1,12 +1,13 @@
 """Chronological, resumable CI repair experiments."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import sys
 from tempfile import TemporaryFile, mkdtemp
@@ -14,25 +15,32 @@ from time import monotonic
 
 from agents.ci import replay_skills
 from agents.ci.crb_import import parquet_sha256
+from agents.ci.eval_forks import _validated, fork_target
+from agents.ci.github_api import DEFAULT_ORG
+from agents.ci.local_env import NO_DOSSIER_SIGNATURE
 from agents.ci.fix_flow import initial_result
 from agents.ci.locks import directory_lock
 from agents.ci.pilot import _artifact, _timing_stats
 from agents.ci.replay_config import credential_names, validate_config
-from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL
+from agents.ci.redact import redact_text
+from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL, TIMEOUT_EXIT
 from agents.ci.task import read_tasks
-from agents.ci.task_runner import credential_cleaner, describe_error, finish_result, run_task, save
+from agents.ci.task_runner import check_environment, credential_cleaner, describe_error, finish_result, run_task, save
 from agents.ci.workspace import _remove_readonly
 from eval.run_gaia import REPO_ROOT, _git_commit, _read_json, _wilson, completed_jobs, existing_result, run_worker
 
 
-def worker_env(config):
+def worker_env(config, *, envcheck=False):
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR"}
     if os.name == "nt":
         allowed.update(("USERPROFILE", "APPDATA"))
     if config["backend"]["kind"] == "docker":
         allowed.update(_CLIENT_VARS)
-    allowed.update(credential_names(config))
-    return {**{k: v for k, v in os.environ.items() if k in allowed or k.upper() in allowed},
+    if envcheck:
+        allowed.difference_update(name.upper() for name in credential_names(config))
+    else:
+        allowed.update(credential_names(config))
+    return {**{k: os.environ[k] for k in os.environ if k in allowed or k.upper() in allowed},
             "PYTHONPATH": str(REPO_ROOT), "PYTHONUTF8": "1", "NOEMA_AUTO_SKILL_EVOLUTION": "0"}
 
 
@@ -42,6 +50,23 @@ def _remaining(path, start, timeout):
     if since is not None:
         elapsed += now - since
     return timeout - (now - start - elapsed)
+
+
+def _cleanup_worker(owned, config, failed):
+    errors = []
+    if failed and config["backend"]["kind"] == "docker":
+        try:
+            ids = _control("ps", "-aq", "--filter", f"label={CONTAINER_LABEL}",
+                           "--filter", f"name=^/noema-ci-{owned.name}-")
+            for cid in ids.splitlines():
+                _remove(cid, discard_anonymous=True)
+        except Exception:
+            errors.append("Worker container cleanup failed.")
+    try:
+        shutil.rmtree(owned, onerror=_remove_readonly)
+    except OSError:
+        errors.append("Worker workspace cleanup failed.")
+    return errors
 
 
 def run_one(task, config, root, out, work_root, *, url=None):
@@ -55,7 +80,7 @@ def run_one(task, config, root, out, work_root, *, url=None):
            "--workspace-root", str(owned), "--task", task.id]
     if url is not None:
         cmd += ["--url", url]
-    errors, status, reason = [], "error", ""
+    status, reason = "error", ""
     log = directory / "worker.log"
     clean = credential_cleaner(config)
     try:
@@ -75,18 +100,7 @@ def run_one(task, config, root, out, work_root, *, url=None):
                 output.seek(0)
                 log.write_bytes(clean(output.read().decode("utf-8", "replace"))[-4000:].encode("utf-8"))
     finally:
-        if status != "ok" and config["backend"]["kind"] == "docker":
-            try:
-                ids = _control("ps", "-aq", "--filter", f"label={CONTAINER_LABEL}",
-                               "--filter", f"name=^/noema-ci-{owned.name}-")
-                for cid in ids.splitlines():
-                    _remove(cid, discard_anonymous=True)
-            except Exception:
-                errors.append("Worker container cleanup failed.")
-        try:
-            shutil.rmtree(owned, onerror=_remove_readonly)
-        except OSError:
-            errors.append("Worker workspace cleanup failed.")
+        errors = _cleanup_worker(owned, config, status != "ok")
     if status != "ok":
         result = existing_result(directory) if "skills" in config else None
         if result is None:
@@ -131,9 +145,7 @@ def _check_base(config, identity, commit):
             raise ValueError(f"Missing or incompatible base result for {tid}")
 
 
-def replay(config_path, root, out, work_root):
-    root, out, work_root = (Path(p).resolve() for p in (root, out, work_root))
-    config = validate_config(_read_json(config_path))
+def _selected_tasks(config_path, config, root):
     manifest = _artifact(root, "tasks", config["split"], ".jsonl")
     tasks = sorted(read_tasks(manifest), key=lambda t: (t.failed_at, t.id))
     if config.get("task_file"):
@@ -144,6 +156,14 @@ def replay(config_path, root, out, work_root):
     task_ids = [t.id for t in tasks]
     if len(set(task_ids)) != len(tasks) or any(t.split != config["split"] for t in tasks):
         raise ValueError("Invalid task manifest for the selected split")
+    return manifest, tasks
+
+
+def replay(config_path, root, out, work_root):
+    root, out, work_root = (Path(p).resolve() for p in (root, out, work_root))
+    config = validate_config(_read_json(config_path))
+    manifest, tasks = _selected_tasks(config_path, config, root)
+    task_ids = [t.id for t in tasks]
     out.mkdir(parents=True, exist_ok=True)
     work_root.mkdir(parents=True, exist_ok=True)
     with directory_lock(out / ".replay.lock"):
@@ -214,6 +234,103 @@ def replay(config_path, root, out, work_root):
         return record
 
 
+def _check_one(task, config_path, config, root, work_root):
+    owned = Path(mkdtemp(prefix="envcheck-", dir=work_root))
+    result = {"status": "error"}
+    deadline = monotonic() + config["task_timeout_seconds"]
+    try:
+        cmd = [sys.executable, "-m", "eval.run_ci_replay", "worker", "--envcheck-config", str(config_path),
+               "--out", str(owned), "--import-dir", str(root), "--workspace-root", str(owned), "--task", task.id]
+        status = run_worker(cmd, cwd=owned, env=worker_env(config, envcheck=True), log_path=os.devnull,
+                            remaining=lambda: deadline - monotonic())
+        if status == "ok":
+            result = _read_json(owned / "local_env.json")
+        else:
+            result["reason"] = f"Environment worker {status}."
+    finally:
+        errors = _cleanup_worker(owned, config, result["status"] == "error")
+    if errors:
+        result.update(status="error", reason=" ".join(filter(None, [result.get("reason"), *errors])))
+    return result
+
+
+def _blocker_category(reason):
+    kind, colon, detail = reason.partition(":")
+    action_kind = kind.partition("(")[0].strip()
+    if colon and action_kind in ("setup action", "failed action"):
+        action = re.split(r"[@(]", detail, maxsplit=1)[0].strip()
+        if re.fullmatch(r"(?:docker://)?[\w./-]+(?::[\w.-]+)?", action):
+            return f"{action_kind}: {action}"
+        return action_kind
+    return kind.strip()
+
+
+def _not_reproduced_reasons(record):
+    runs = record["reproduction"]
+    missing = NO_DOSSIER_SIGNATURE in record["notes"]
+    return {"timeout": any(r["exit_code"] == TIMEOUT_EXIT for r in runs),
+            "zero exit": any(r["exit_code"] == 0 for r in runs),
+            "signature mismatch": not missing and any(r["exit_code"] not in (0, TIMEOUT_EXIT, None)
+                                                      and not r["signature_matched"] for r in runs),
+            "no dossier signature": missing}
+
+
+def envcheck(config_path, root, out, work_root):
+    config_path, root, out, work_root = (Path(p).resolve() for p in (config_path, root, out, work_root))
+    config = validate_config(_read_json(config_path))
+    _, tasks = _selected_tasks(config_path, config, root)
+    plan = config["outer"].get("forks_plan")
+    forks = _validated(_read_json(config_path.parent / plan), DEFAULT_ORG) if plan else []
+    out.mkdir(parents=True, exist_ok=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+    statuses, blockers, by_repo, failures = Counter(), Counter(), defaultdict(Counter), Counter()
+    not_reproduced = Counter()
+    with directory_lock(out / ".replay.lock"):
+        for task in tasks:
+            path = _artifact(out, "tasks", task.id, "") / "local_env.json"
+            if path.exists():
+                record = _read_json(path)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    record = _check_one(task, config_path, config, root, work_root)
+                except Exception as exc:
+                    record = dict(status="error", reason=describe_error(exc, lambda s: redact_text(s)[0]))
+                save(path, record)
+            status = record["status"]
+            statuses[status] += 1
+            by_repo[fork_target(task, forks) or task.repo][status] += 1
+            if status == "blocked":
+                blockers.update(_blocker_category(reason) for reason in record["blockers"])
+            if status == "not_reproduced":
+                not_reproduced.update(_not_reproduced_reasons(record))
+            if status == "setup_failed":
+                for step, attempt in enumerate(record["setup"], 1):
+                    if attempt["exit_code"] != 0:
+                        failures[step, attempt["exit_code"]] += 1
+                        break
+                else:
+                    failures[None, None] += 1
+        failed_steps = [dict(step=s, exit_code=code, count=n) for (s, code), n in failures.items()]
+        summary = dict(total=len(tasks), statuses=statuses, blockers=blockers, by_repo=by_repo, failed_steps=failed_steps,
+                       not_reproduced_reasons=not_reproduced)
+        save(out / "envcheck.json", summary)
+        lines = ["# Environment check", "", f"Total: {len(tasks)}"]
+
+        def table(columns, rows):
+            lines.extend(["", "| " + " | ".join(columns) + " |", "| " + " | ".join("---" for _ in columns) + " |"])
+            lines.extend("| " + " | ".join(map(str, row)) + " |" for row in rows)
+
+        table(["Status", "Tasks"], sorted(statuses.items()))
+        table(["Blocker category", "Occurrences"], sorted(blockers.items()))
+        table(["Not reproduced reason", "Tasks"], sorted(not_reproduced.items()))
+        columns = sorted(statuses)
+        table(["Repository", *columns], ([repo, *(counts[s] for s in columns)] for repo, counts in sorted(by_repo.items())))
+        table(["Setup step", "Exit code", "Tasks"], ((r["step"], r["exit_code"], r["count"]) for r in failed_steps))
+        (out / "envcheck.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary
+
+
 def _review_outer_pairs(directory):
     trace = directory / "trace.jsonl"
     rounds = {}
@@ -272,23 +389,34 @@ def report(out):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="noema ci replay")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("run", "worker", "report"):
+    for name in ("run", "worker", "report", "envcheck"):
         sub = commands.add_parser(name)
         sub.add_argument("--out", type=Path, required=True)
         if name != "report":
             sub.add_argument("--import-dir", type=Path, required=True)
             sub.add_argument("--workspace-root", type=Path, required=True)
-        if name == "run":
+        if name in ("run", "envcheck"):
             sub.add_argument("--config", type=Path, required=True)
         elif name == "worker":
             sub.add_argument("--task", required=True)
             sub.add_argument("--url")
+            sub.add_argument("--envcheck-config", type=Path)
     args = parser.parse_args(argv)
-    if args.action == "worker":
-        record = _read_json(args.out / "run.json")
-        config = _runtime_config(validate_config(record["config"]), record["config_directory"])
+    if args.action == "envcheck":
+        summary = envcheck(args.config, args.import_dir, args.out, args.workspace_root)
+        print(args.out / "envcheck.md")
+        print(f"Total: {summary['total']}")
+    elif args.action == "worker":
+        if args.envcheck_config:
+            config = validate_config(_read_json(args.envcheck_config))
+        else:
+            record = _read_json(args.out / "run.json")
+            config = _runtime_config(validate_config(record["config"]), record["config_directory"])
         tasks = read_tasks(_artifact(args.import_dir, "tasks", config["split"], ".jsonl"))
         task = next(t for t in tasks if t.id == args.task)
+        if args.envcheck_config:
+            check_environment(task, config, args.import_dir, args.workspace_root, args.url)
+            return 0
         run_task(task, config, _artifact(args.out, "tasks", task.id, ""), args.workspace_root,
                  import_dir=args.import_dir, url=args.url, container_tag=args.workspace_root.name, defer_skill_updates=True)
     else:
