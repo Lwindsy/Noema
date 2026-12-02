@@ -202,6 +202,9 @@ def rewrite_runners(text, runner_map):
     return text, len(edits), unresolved
 
 
+REPLAY_EVENT = "push"
+
+
 def rewrite_trigger(text: str) -> str:
     """Replace only the top-level event mapping, preserving external comments and line endings."""
     bom = "\ufeff" if text.startswith("\ufeff") else ""
@@ -222,7 +225,7 @@ def rewrite_trigger(text: str) -> str:
     ending = newline[1] if newline else ""
     if end == len(lines) and not lines[-1].endswith(("\n", "\r")):
         ending = ""
-    return bom + "".join(lines[:start]) + "on: push" + ending + "".join(lines[end:])
+    return bom + "".join(lines[:start]) + f"on: {REPLAY_EVENT}" + ending + "".join(lines[end:])
 
 
 def _workflow_path(path: str) -> str:
@@ -600,10 +603,10 @@ def _read_jobs(api, target, run_id, deadline, *, require_complete=False):
 
 def _validity_runs(api, target, sha, workflow_path, seen, deadline):
     def matches(run):
-        return (run.get("head_sha") == sha and run.get("event") == "push"
+        return (run.get("head_sha") == sha and run.get("event") == REPLAY_EVENT
                 and run.get("path", "").split("@", 1)[0] == workflow_path)
 
-    endpoint = f"/repos/{target}/actions/runs?head_sha={sha}&event=push"
+    endpoint = f"/repos/{target}/actions/runs?head_sha={sha}&event={REPLAY_EVENT}"
     listed = _pages(api, endpoint, "workflow_runs", deadline, require_complete=True)
     runs = {str(run["id"]): run for run in listed if matches(run)}
     missing = set()
