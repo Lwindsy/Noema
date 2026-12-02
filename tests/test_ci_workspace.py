@@ -1,12 +1,12 @@
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
 
-from agents.ci.task import Task
 from agents.ci import workspace
+from agents.ci.task import Task
 from agents.ci.workspace import (
     HostFidelityError,
     WorkspaceError,

@@ -1,13 +1,13 @@
 """Prepare an offline repair container and verify candidates against the failed checkout."""
 
-from contextlib import contextmanager, nullcontext
-from dataclasses import replace
-from ipaddress import IPv4Address
 import json
-from pathlib import Path
 import re
 import shlex
 import shutil
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+from ipaddress import IPv4Address
+from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
 from urllib.parse import urlsplit
@@ -29,7 +29,6 @@ from .repro.docker import (
     _slug,
 )
 from .worktree_diff import worktree_patch
-
 
 WAYBACK = "ghcr.io/waleko/pypi-wayback@sha256:9f8e60cb4dcc03e5e27b37bacc809492e755ad39b95641aa9d90db3127cd36fd"
 NO_DOSSIER_SIGNATURE = "The dossier contains no error signature to compare."

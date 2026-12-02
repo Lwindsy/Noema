@@ -30,16 +30,15 @@ Example configuration:
 from __future__ import annotations
 
 import asyncio
-import shutil
-import sys
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from .ui import print_error, print_info
-
 
 # Single MCP connection: one McpConnection per MCP server subprocess.
 

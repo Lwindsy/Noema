@@ -5,7 +5,6 @@ import operator
 import re
 from string import Formatter
 
-
 UNKNOWN, _TRUTHY, _FALSY = object(), object(), object()
 _UNRESOLVED = (UNKNOWN, _TRUTHY, _FALSY)
 _NUMBER = r"-?(?:0[xX][0-9a-fA-F]+|(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"

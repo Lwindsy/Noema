@@ -1,13 +1,13 @@
 """Static inspection of Python tests, comments and tool configuration."""
 
 import ast
-from bisect import bisect_left, bisect_right
-from collections import defaultdict
 import configparser
 import io
-from pathlib import PurePosixPath
 import re
 import tokenize
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from pathlib import PurePosixPath
 
 try:
     import tomllib

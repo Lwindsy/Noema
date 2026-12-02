@@ -1,8 +1,8 @@
 """Select pytest files using repository-local imports and filename matches."""
 
 import ast
-from collections import defaultdict, deque
 import os
+from collections import defaultdict, deque
 from pathlib import Path
 
 from .python_policy import is_collected_test_file, is_test_file

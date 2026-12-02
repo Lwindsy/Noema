@@ -1,6 +1,7 @@
+import pytest
+
 from agents.ci.adapters import get_adapter
 from agents.ci.signature import failure_signature
-import pytest
 
 
 def test_names_are_separate_from_signature_and_in_source_order():

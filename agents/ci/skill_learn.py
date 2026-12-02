@@ -1,16 +1,16 @@
 """Learn one reusable CI skill from an independently verified repair."""
 
 import json
-from itertools import count
 import re
+from itertools import count
 
 from agents.online_skill_evolution import SideQuery
+
 from .dossier_render import primary_error
 from .redact import clean_fields, redact_text
 from .skill_store import Skill, SkillStore
 from .task import Task
 from .workspace import _invalid_windows_path
-
 
 EXTRACTOR = """Extract at most one reusable CI repair skill from the supplied evidence.
 Use the failure signature, primary error, confirmed and refuted hypotheses, patch and verification command.

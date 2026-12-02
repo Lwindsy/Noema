@@ -1,13 +1,12 @@
 import ast
+import shlex
 from collections import Counter
 from pathlib import Path
-import shlex
 
 import pytest
 
 from agents.ci.adapters import get_adapter
 from agents.ci.adapters.python import find_cheat_patterns
-
 
 adapter = get_adapter("Python")
 

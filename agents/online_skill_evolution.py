@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
-from typing import Any, Awaitable, Callable
-
+from typing import Any
 
 SideQuery = Callable[[str, str], Awaitable[str]]
 ConfirmWrite = Callable[[str], Awaitable[bool]]

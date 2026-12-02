@@ -1,12 +1,11 @@
-import json
 import io
+import json
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from agents.ci import cli
-from agents.ci import github_api
+from agents.ci import cli, github_api
 from agents.ci.eval_forks import apply_forks, check_forks, plan_forks
 from agents.ci.github_api import APIError, GitHubAPI
 from agents.ci.task import Task, write_tasks

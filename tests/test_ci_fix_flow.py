@@ -6,8 +6,8 @@ import pytest
 from agents.ci import fix_flow
 from agents.ci.fix_flow import run_fix
 from agents.ci.fix_state import BUDGET_KEYS, Budget, FixState
-from agents.ci.worktree_diff import worktree_patch
 from agents.ci.workspace import _git
+from agents.ci.worktree_diff import worktree_patch
 
 
 class FixtureFlow:

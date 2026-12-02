@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ci = ["pyarrow", "PyYAML>=6.0.3"]
-dev = ["pytest>=7.4", "pyflakes>=3.0", "ruff==0.17.4"]
+dev = ["pytest>=7.4", "ruff==0.17.4"]
 # Lets the agent open GAIA attachments (xlsx / pdf) from the shell during evaluation.
 eval = ["openpyxl", "pandas", "pypdf"]
 
@@ -32,6 +32,20 @@ packages = ["agents", "agents.ci", "agents.ci.adapters", "agents.ci.repro", "eva
 line-length = 120
 target-version = "py310"
 extend-exclude = [".noema", "wiki", "local-data", "data", "paper"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B"]
+ignore = [
+    "E501",   # Long string literals and comments; the formatter already wraps code.
+    "E731",   # Lambda assignments; rewriting them as functions is not a pure formatting change.
+    "E741",   # Short variable names such as `l`; renaming is out of scope.
+    "B023",   # Closures over loop variables; changing capture semantics would change behaviour.
+    "B905",   # zip() without strict=; adding strict= would change behaviour.
+    "UP031",  # %-formatting; rewriting it could change output.
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agents", "eval", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -2,16 +2,16 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
+from . import eval_forks, pilot, validity
+from .adapters import get_adapter
 from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha256, read_log_snapshot
 from .dossier import build_dossier, render_dossier
 from .dossier_render import DEFAULT_MAX_TOKENS
-from .task import read_tasks
-from . import eval_forks, pilot, validity
-from .adapters import get_adapter
 from .policy import check_policy
+from .task import read_tasks
 from .triage import route, triage
 
 

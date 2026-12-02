@@ -16,21 +16,9 @@ from urllib.parse import urlparse
 from dotenv import find_dotenv, load_dotenv
 
 from .agent import Agent
-from .ui import (
-    print_welcome,
-    print_user_prompt,
-    print_error,
-    print_info,
-    print_plan_for_approval,
-    print_plan_approval_options,
-    print_goodbye,
-    print_interrupted,
-    print_memory_entries,
-    print_skill_entries,
-    print_warning,
-)
-from .session import load_session, get_latest_session_id
 from .memory import list_memories
+from .online_skill_eval import format_online_skill_eval_async
+from .session import get_latest_session_id, load_session
 from .skills import (
     create_skill,
     discover_skills,
@@ -40,7 +28,19 @@ from .skills import (
     record_feedback,
     skill_stats,
 )
-from .online_skill_eval import format_online_skill_eval_async
+from .ui import (
+    print_error,
+    print_goodbye,
+    print_info,
+    print_interrupted,
+    print_memory_entries,
+    print_plan_approval_options,
+    print_plan_for_approval,
+    print_skill_entries,
+    print_user_prompt,
+    print_warning,
+    print_welcome,
+)
 
 
 # Collect startup options; parsing happens here, while _resolve_permission_mode determines permission precedence.

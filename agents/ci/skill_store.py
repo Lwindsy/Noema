@@ -1,17 +1,17 @@
 """Experiment-local CI skills with JSON-valued frontmatter and a verbatim Markdown body."""
 
+import json
+import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-import json
 from pathlib import Path
-import re
 
 from agents.frontmatter import format_frontmatter, parse_frontmatter
+
 from .fix_state import _write
 from .github_api import component, repository
 from .locks import directory_lock
 from .workspace import _invalid_windows_path
-
 
 _COLLECTIONS = {"variables", "helped_repos", "stats", "provenance", "forbidden"}
 

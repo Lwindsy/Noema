@@ -1,21 +1,20 @@
 """Python CI diagnostics and token-based checks for added skip directives."""
 
-from collections import defaultdict
-from dataclasses import dataclass
 import io
-from itertools import chain
-from pathlib import Path
 import re
 import shlex
 import tokenize
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import chain
+from pathlib import Path
 
-from .base import LanguageAdapter
+from ..signature import SignatureRule, failure_signature
 from . import python_policy
+from .base import LanguageAdapter
+from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
 from .python_env import env_spec
 from .python_related import related_tests
-from .logblocks import FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
-from ..signature import SignatureRule, failure_signature
-
 
 _NAME = r"[A-Za-z_][\w-]*(?:\.[\w-]+)*"
 _RULES = (

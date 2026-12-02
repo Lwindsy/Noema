@@ -1,13 +1,13 @@
 """Paired CI repair statistics. Run with python -m eval.ci_stats --help."""
 
 import argparse
+import json
+import math
+import ntpath
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import combinations
-import json
-import math
-import ntpath
 from pathlib import Path, PureWindowsPath
 from random import Random
 from statistics import mean, median, quantiles

@@ -1,12 +1,13 @@
 """Resolve candidate job names from the archived workflow's YAML values."""
 
-from itertools import product
 import re
+from itertools import product
 
-from .actions_expression import UNKNOWN as _UNKNOWN, DisplayValue, Partial, evaluate, scalar as _scalar, truth
+from .actions_expression import UNKNOWN as _UNKNOWN
+from .actions_expression import DisplayValue, Partial, evaluate, truth
+from .actions_expression import scalar as _scalar
 from .outer_loop import DEFAULT_RUNNER_MAP
 from .pilot import _mapped_job_name
-
 
 # Quoted text may itself contain the closing braces (e.g. format templates).
 _EXPRESSION = re.compile(r"(\$\{\{(?:'(?:[^']|'')*'|[^'}]|}(?!}))*}})", re.S)

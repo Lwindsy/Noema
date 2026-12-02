@@ -11,7 +11,6 @@ from agents.ci.dossier import build_dossier
 from agents.ci.github_api import GitHubAPI, job_log
 from agents.ci.task import Task
 
-
 REPO = "eval-org/private-fork"
 STORAGE = "https://example.blob.core.windows.net/logs/12?sig=temporary"
 TOKEN = "only-for-local-tests"

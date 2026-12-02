@@ -1,9 +1,9 @@
 """Build offline CI failure dossiers from the failed jobs, logs and commit."""
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
 from .adapters import get_adapter
 from .adapters.logblocks import EXIT_STATUS, FAILED_HOOK, HUNK_HEADER, TRACE_HEADER, after_hunk, trace_terminal
@@ -13,7 +13,6 @@ from .redact import redact_pem_blocks, redact_text
 from .signature import failure_signature
 from .task import Task
 from .workspace import _git
-
 
 __all__ = ["build_dossier", "render_dossier"]
 

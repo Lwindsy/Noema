@@ -1,20 +1,18 @@
 import csv
-from dataclasses import replace
 import io
 import json
 import os
 import subprocess
 import time
+import zipfile
+from dataclasses import replace
 from unittest.mock import Mock
 from uuid import uuid4
-import zipfile
 
 import pytest
 
-from agents.ci.repro import DockerBackend, DockerError, ImagePullError, cleanup_labeled
-from agents.ci.repro import docker
+from agents.ci.repro import DockerBackend, DockerError, ImagePullError, cleanup_labeled, docker
 from agents.ci.task import Task
-
 
 CID = "a" * 64
 MOUNTS = json.dumps(

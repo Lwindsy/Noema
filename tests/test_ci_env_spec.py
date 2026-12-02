@@ -9,7 +9,6 @@ from agents.ci.job_identity import evaluate_condition, job_name_candidates, loca
 from agents.ci.outer_loop import REPLAY_EVENT, rewrite_trigger
 from agents.ci.repro.docker import DEFAULT_IMAGE
 
-
 pytest.importorskip("yaml")
 adapter = get_adapter("python")
 

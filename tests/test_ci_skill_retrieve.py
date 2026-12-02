@@ -7,7 +7,6 @@ import pytest
 from agents.ci.skill_retrieve import retrieve_skills
 from agents.ci.skill_store import Skill, SkillStore
 
-
 REPOS = ["org/a", "org/b", "org/c"]
 SIGNATURE = "pytest::ImportError::cannot import <NAME>"
 ZERO_USAGE = dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, cost_usd=0.0)

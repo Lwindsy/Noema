@@ -1,7 +1,7 @@
-from dataclasses import replace
 import json
-from pathlib import Path
 import sys
+from dataclasses import replace
+from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,7 +14,6 @@ from agents.ci.job_identity import job_name_candidates
 from agents.ci.tag_diagnostics import failed_tag_steps
 from agents.ci.task import Task, write_tasks
 from agents.ci.workspace import WorkspaceError
-
 
 WORKFLOW = "jobs:\n  test:\n    name: Test (ubuntu-latest)\n  Other: {}\n"
 

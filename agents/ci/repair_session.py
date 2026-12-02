@@ -1,18 +1,18 @@
 """Unattended model sessions for proposing a CI repair. Gates run separately."""
 
 import asyncio
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 
 from agents.agent import _get_context_windows
 from agents.pricing import price_for
+
 from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, render_dossier
 from .session_runtime import ModelSession, UnattendedAgent, _json
 from .worktree_diff import worktree_patch
-
 
 SYSTEM_PROMPT = """Propose a repair for one CI failure. Read the failure dossier and triage first.
 Record a hypothesis with evidence, verification and expected scope before changing files.

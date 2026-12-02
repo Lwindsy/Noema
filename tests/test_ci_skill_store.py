@@ -7,7 +7,6 @@ import pytest
 from agents.ci.skill_store import Skill, SkillStore
 from agents.frontmatter import parse_frontmatter
 
-
 ORIGIN = "example/source"
 OTHER = "org/second"
 THIRD = "org/third"

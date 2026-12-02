@@ -1,15 +1,16 @@
 import asyncio
-from dataclasses import replace
 import json
+from dataclasses import replace
 
 import pytest
 
-from agents.ci import replay_skills as arms, task_runner as runner
-from agents.ci.replay_skills import _call as call_skill_model
+from agents.ci import replay_skills as arms
+from agents.ci import task_runner as runner
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_flow import initial_result, run_fix
 from agents.ci.github_api import DEFAULT_ORG
 from agents.ci.replay_config import validate_config
+from agents.ci.replay_skills import _call as call_skill_model
 from agents.ci.skill_learn import EXTRACTOR, MAINTAINER
 from agents.ci.skill_retrieve import SELECTION_PROMPT
 from agents.ci.skill_store import SkillStore
@@ -17,10 +18,9 @@ from agents.ci.task import write_tasks
 from agents.pricing import estimate_cost
 from eval import run_ci_replay as replay
 from eval.run_ci_replay import run_one as run_worker_task
+from tests.mock_llm import MockLLM
 from tests.test_ci_task_runner import configuration, local_task
 from tests.test_ci_workspace import task as make_task
-from tests.mock_llm import MockLLM
-
 
 SKILLS = dict(
     base_run="base", top_k=5, max_selected=2, max_chars=2000, promote_after=1, retire_after=1, repo_identity="task"

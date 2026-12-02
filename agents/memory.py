@@ -18,12 +18,12 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .frontmatter import parse_frontmatter, format_frontmatter
-from typing import Callable
+from .frontmatter import format_frontmatter, parse_frontmatter
 
 # A side query is an async function taking system and user prompts and returning model text.
 # Use Any here to avoid introducing complex Awaitable constraints at runtime.

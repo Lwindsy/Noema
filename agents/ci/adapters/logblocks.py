@@ -2,7 +2,6 @@
 
 import re
 
-
 EXIT_STATUS = re.compile(r"(?:error:\s*)?Process completed with exit code -?\d+\.?", re.I)
 HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 FAILED_HOOK = re.compile(r"^(.+?)\.{3,}\s*Failed$", re.I)

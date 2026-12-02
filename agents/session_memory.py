@@ -10,7 +10,6 @@ import json
 import re
 from typing import Any
 
-
 MAX_TRANSCRIPT_CHARS = 80_000
 MAX_BLOCK_CHARS = 12_000
 

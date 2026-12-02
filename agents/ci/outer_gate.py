@@ -1,9 +1,9 @@
 """Adapt a candidate's observed CI verdict and new diagnostics to the repair flow."""
 
-from dataclasses import replace
 import json
 import math
 import re
+from dataclasses import replace
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
@@ -25,7 +25,6 @@ from .job_identity import job_name_candidates, normalize_job_name
 from .logclean import runner_line
 from .outer_loop import DEFAULT_RUNNER_MAP, rewrite_runners, run_outer_loop
 from .redact import redact_text
-
 
 DEFAULT_LOG_JOBS = 3
 DEFAULT_LOG_BYTES = 256 * 1024

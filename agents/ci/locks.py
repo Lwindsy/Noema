@@ -1,8 +1,8 @@
 """Cross-platform advisory locking for directory writers."""
 
+import os
 from contextlib import contextmanager
 from functools import partial
-import os
 
 
 @contextmanager

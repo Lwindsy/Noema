@@ -1,10 +1,10 @@
-from contextlib import contextmanager
 import errno
-from hashlib import sha256
-from io import BytesIO
 import json
 import os
 import subprocess
+from contextlib import contextmanager
+from hashlib import sha256
+from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
@@ -13,7 +13,6 @@ from agents.ci.fix_state import FixState
 from agents.ci.repair_tools import RepairTools, ToolLimits
 from agents.ci.repro.base import Env, ReproBackend
 from agents.ci.workspace import _git
-
 
 CORE = {
     "read_file",

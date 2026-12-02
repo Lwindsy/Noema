@@ -1,21 +1,20 @@
 """Durable, append-only repair evidence and flow-owned stopping criteria."""
 
+import json
+import math
+import os
+import re
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal
 from fnmatch import fnmatchcase
-import json
-import math
-import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
-import re
 from uuid import uuid4
 
 from .locks import directory_lock
 from .redact import redact_text
 from .worktree_diff import worktree_patch
-
 
 MAX_TEXT = 2000
 MAX_EVIDENCE = 20

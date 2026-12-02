@@ -3,7 +3,6 @@
 import json
 import re
 
-
 DEFAULT_MAX_TOKENS = 8000
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 _TAIL_HEADING = "\n\nLog tail\n"
