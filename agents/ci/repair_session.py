@@ -191,6 +191,7 @@ class _RepairAgent(UnattendedAgent):
                 output=result,
                 ok=s.tools.calls[-1]["ok"],
                 seconds=s.clock() - begin,
+                **({"skills_used": s.tools.declared_skills} if call["name"] == "finish" and s.tools.finished else {}),
             )
         if s.tools.finished:
             self._aborted = True
@@ -338,12 +339,16 @@ class RepairSession(ModelSession):
                 price_known=self._price_known,
                 seconds=used["seconds"] - before["seconds"],
                 usage=self._round_usage,
+                finish_called=self.tools.declared_skills is not None,
+                skills_used=list(self.tools.declared_skills or ()),
             )
             self._event("session_end", **result)
             return result
         except Exception:
             self._outcome = "error"
-            return dict(empty, summary="Could not persist the repair session.")
+            return dict(empty, summary="Could not persist the repair session.",
+                        finish_called=self.tools.declared_skills is not None,
+                        skills_used=list(self.tools.declared_skills or ()))
         finally:
             self._lock.release()
 

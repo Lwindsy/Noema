@@ -382,6 +382,7 @@ def test_no_submission_no_gates(flow, outcome, expected):
     flow.outcomes = [outcome]
     r = flow.invoke()
     assert flow.calls == ["session"] and r["verdict"] == expected and r["patch"] is None
+    assert r["finish_called"] is (outcome == "give_up") and r["skills_used"] == []
     assert set(r["gates"].values()) == {"not_run"} and not (flow.out / "patch.diff").exists()
     assert (flow.out / "report.md").is_file()
     if outcome == "no_finish":

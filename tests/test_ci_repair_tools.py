@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import errno
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -80,6 +81,19 @@ def test_allowlist_and_definitions(setup, runner, lookup):
         assert tools.execute(name, {"arbitrary": "argument"}) == "Error: unknown tool"
     assert len(tools.calls) == len(forbidden) and not any(r["ok"] for r in tools.calls)
     assert not setup[2].mock_calls
+
+
+def test_finish_attribution_preserves_no_skill_tool_definitions(setup):
+    tools = RepairTools(*setup, skills_injected=["a", "b"])
+    schema = next(d["input_schema"] for d in tools.definitions() if d["name"] == "finish")
+    assert schema["properties"]["skills_used"]["type"] == "array" and "skills_used" not in schema["required"]
+    args = dict(outcome="give_up", summary="No fix", skills_used=["b", "other", "a", "b"])
+    assert json.loads(tools.execute("finish", args))["skills_used"] == ["b", "a", "b"]
+    for plain in (RepairTools(*setup), RepairTools(*setup, skills_injected=[])):
+        # Compact JSON of the no-skill tool definitions at baseline 9ab9fe7.
+        encoded = json.dumps(plain.definitions(), separators=(",", ":")).encode()
+        assert sha256(encoded).hexdigest() == "325ce5b95c58db4c3687a1bf3e662e15df4e823eecf37f331fc7ba2e52284a44"
+        assert plain.execute("finish", args).startswith("Error:") and plain.declared_skills is None
 
 
 def test_workspace_io_and_instance_freshness(setup, tmp_path, monkeypatch):
