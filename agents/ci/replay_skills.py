@@ -17,7 +17,7 @@ from .github_api import DEFAULT_ORG
 from .pilot import _artifact
 from .skill_learn import _gate as learning_gate, learn_skill
 from .skill_lifecycle import update_lifecycle
-from .skill_retrieve import retrieve_skills
+from .skill_retrieve import Retrieval, retrieve_skills, selected_lookup
 from .skill_store import Skill, SkillStore
 
 
@@ -99,14 +99,31 @@ def _cohort(store, run, when):
     return None
 
 
+def saved_selection(out):
+    path = out / "skill_selection.json"
+    saved = read(path) if path.is_file() else {}
+    return saved if "skills_selected" in saved else None
+
+
+def restore_selection(saved):
+    names = saved["skills_selected"]
+    texts = saved["skill_texts"]
+    if set(texts) != set(names):
+        raise ValueError("Completed skill selection is missing its injection context")
+    return Retrieval(
+        [tuple(candidate) for candidate in saved["skill_candidates"]], names, saved["skills_text"],
+        saved["selection_usage"], saved["selection_reason"], selected_lookup(texts),
+    )
+
+
 def select(task, config, out, dossier, clean):
     start = monotonic()
     selection = out / "skill_selection.json"
-    save(selection, dict(selection_started=start))
     repo = skill_repo(task, config)
     run = out.parent.parent
     store = _store(run, config)
     view = _cohort(store, run, task.failed_at)
+    save(selection, dict(selection_started=start))
     with TemporaryDirectory(dir=out) as tmp:
         if view is not None:
             store = SkillStore(tmp, store.layered)
@@ -116,6 +133,7 @@ def select(task, config, out, dossier, clean):
         found = _call(config["repair"], clean, retrieve_skills, store, repo, task.failed_at,
                       dossier.get("signature") or "", dossier.get("variables", []), error.get("message", ""), **options)
     save(selection, dict(skill_repo=repo, skill_candidates=found.candidates, skills_selected=found.skills_injected,
+                         skills_text=found.skills_text, skill_texts={n: found.skill_lookup(n) for n in found.skills_injected},
                          selection_seconds=monotonic() - start, selection_reason=found.reason, selection_usage=found.usage))
     return found
 
@@ -135,6 +153,8 @@ def checkpoint(result, out, config, *, injected=False):
     if result["arm"] != "no-skill":
         path = out / "skill_selection.json"
         selection = read(path) if path.exists() else {}
+        selection.pop("skills_text", None)
+        selection.pop("skill_texts", None)
         if "selection_started" in selection:
             elapsed = max(0, monotonic() - selection.pop("selection_started"))
             selection["selection_seconds"] = min(elapsed, result["wall_seconds"])

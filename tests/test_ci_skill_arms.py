@@ -7,7 +7,7 @@ import pytest
 from agents.ci import replay_skills as arms, task_runner as runner
 from agents.ci.replay_skills import _call as call_skill_model
 from agents.ci.crb_import import write_log_snapshot
-from agents.ci.fix_flow import initial_result
+from agents.ci.fix_flow import initial_result, run_fix
 from agents.ci.github_api import DEFAULT_ORG
 from agents.ci.replay_config import validate_config
 from agents.ci.skill_learn import EXTRACTOR, MAINTAINER
@@ -349,8 +349,7 @@ def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path, 
 
 
 @pytest.mark.parametrize("stage", ["checkout", "dossier", "selection", "environment", "worker_before", "worker_after",
-                                   "timeout_before", "timeout_after", "repair",
-                                   "restart_before", "restart_after"])
+                                   "timeout_before", "timeout_after", "repair"])
 def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch, stage):
     tasks, run, *_ = trial
     run("no-skill")
@@ -383,12 +382,6 @@ def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch,
                 fail()
             return repair(**kw)
         monkeypatch.setattr(runner, "run_fix", fixed)
-    elif stage.startswith("restart"):
-        directory.mkdir(parents=True)
-        runner.save(directory / "local_env.json", dict(status="none", blockers=[]))
-        runner.save(directory / "skill_selection.json", dict(skills_selected=["fix-import"], selection_seconds=2))
-        if stage == "restart_after":
-            (directory / "trace.jsonl").write_text('{"event":"skill_injection"}\n', encoding="utf-8")
     else:
         one = replay.run_one
         def crash(*args, **kw):
@@ -405,13 +398,97 @@ def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch,
     assert r["shared_from"] == ("no-skill" if pre else None)
     assert r["skills_injected"] == ([] if pre else ["fix-import"])
     if pre:
-        expected = {"worker_before": "Worker crash", "timeout_before": "Worker timeout", "restart_before": "previous worker"}
+        expected = {"worker_before": "Worker crash", "timeout_before": "Worker timeout"}
         assert r["selection_reason"].startswith("pre_injection_error: ")
         assert expected.get(stage, f"failure in {stage}") in r["selection_reason"]
         base = arms.read(tmp_path / "base/tasks" / t.id / "result.json")
         assert r["wall_seconds"] == base["wall_seconds"] + r["skill_seconds"]
         log = (tmp_path / "repo-skill/skill_events.jsonl").read_text()
         assert any(e.get("reason") == r["selection_reason"] for e in map(json.loads, log.splitlines()) if e["task_id"] == t.id)
+
+
+@pytest.mark.parametrize("selection_complete", [False, True])
+def test_replay_restart_uses_frozen_selection(trial, tmp_path, monkeypatch, selection_complete):
+    tasks, run, _, _, models, _ = trial
+    run("no-skill")
+    arm, t = "repo-skill", tasks[1]
+    settings = SKILLS | {"max_chars": 48}
+    out = tmp_path / arm
+    directory = out / "tasks" / t.id
+    with monkeypatch.context() as m:
+        if selection_complete:
+            prepare = runner.LocalEnvironment.prepare
+            def stop_before_repair(local, task, *args, **kwargs):
+                if task == t:
+                    raise KeyboardInterrupt
+                return prepare(local, task, *args, **kwargs)
+            m.setattr(runner.LocalEnvironment, "prepare", stop_before_repair)
+        else:
+            retrieve = arms.retrieve_skills
+            async def stop_during_selection(store, repo, when, signature, variables, summary, **kwargs):
+                if summary == t.id:
+                    raise KeyboardInterrupt
+                return await retrieve(store, repo, when, signature, variables, summary, **kwargs)
+            m.setattr(arms, "retrieve_skills", stop_during_selection)
+        with pytest.raises(KeyboardInterrupt):
+            run(arm, skills=settings)
+    saved = arms.read(directory / "skill_selection.json")
+    assert ("selection_started" not in saved) == selection_complete
+    assert not (directory / "result.json").exists()
+    SkillStore(out / "skills", False).update("fix-import", body="A different library body")
+    repair = runner.run_fix
+    contexts = []
+    def observe(**kw):
+        if kw["task"] == t.id:
+            session = kw["session"]
+            contexts.append((session.skills_text, session.tools.skill_lookup("fix-import")))
+        return repair(**kw)
+    monkeypatch.setattr(runner, "run_fix", observe)
+    run(arm, skills=settings)
+    complete = arms.read(directory / "skill_selection.json")
+    assert contexts == [(complete["skills_text"], complete["skill_texts"]["fix-import"])]
+    assert "[truncated]" in contexts[0][0] and "Fix the import." in contexts[0][1]
+    if selection_complete:
+        assert saved == complete
+    assert sum(s == SELECTION_PROMPT and p["failure_summary"] == t.id for s, p in models) == 1
+    result = arms.read(directory / "result.json")
+    assert result["skills_injected"] == ["fix-import"] and result["shared_from"] is None and result["verdict"] == "fixed"
+    assert "skills_text" not in result and "skill_texts" not in result
+    assert result["skill_seconds"] == 5 and result["wall_seconds"] == 15
+    assert result["usage"]["skills"]["cost_usd"] == pytest.approx(.03)
+
+
+def test_restart_during_repair_uses_the_same_flow_in_each_arm(trial, tmp_path, monkeypatch):
+    tasks, run, _, _, models, _ = trial
+    target = tasks[1]
+    fixture_repair = runner.run_fix
+    def repair(**kwargs):
+        return (run_fix if kwargs["task"] == target.id else fixture_repair)(**kwargs)
+    monkeypatch.setattr(runner, "run_fix", repair)
+    def interrupt(session):
+        session._record_injection()
+        session.state.charge(turns=1)
+        raise KeyboardInterrupt
+
+    for arm in ("no-skill", "repo-skill", "layered-skill"):
+        directory = tmp_path / ("base" if arm == "no-skill" else arm) / "tasks" / target.id
+        with monkeypatch.context() as m:
+            m.setattr(runner.RepairSession, "run", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                run(arm)
+        assert not (directory / "result.json").exists()
+        selections = len(models)
+        with monkeypatch.context() as m:
+            m.setattr(runner.RepairSession, "run", lambda self: pytest.fail("Interrupted repair was repeated"))
+            run(arm)
+        result = arms.read(directory / "result.json")
+        trace = [json.loads(line)["event"] for line in (directory / "trace.jsonl").read_bytes().splitlines()]
+        assert result["verdict"] == "error" and result["reason"] == "The previous repair run was interrupted."
+        assert result["turns"] == 1 and result["shared_from"] is None
+        assert trace.count("flow_round_start") == 1 and trace[-1] == "flow_end"
+        assert trace.count("skill_injection") == int(arm != "no-skill")
+        assert result["skills_injected"] == ([] if arm == "no-skill" else ["fix-import"])
+        assert not any(s == SELECTION_PROMPT and p["failure_summary"] == target.id for s, p in models[selections:])
 
 
 def test_exhausted_skill_model_retries_reach_events(trial, tmp_path, monkeypatch, env):

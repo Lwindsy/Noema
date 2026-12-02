@@ -24,6 +24,12 @@ class Retrieval:
     skill_lookup: Callable[[str], str]
 
 
+def selected_lookup(entries):
+    def lookup(name: str) -> str:
+        return entries.get(name, "No selected skill with that name.")
+    return lookup
+
+
 def _rank(store, repo, t_fail, signature, variables, top_k):
     terms = set(variables)
     ranked = []
@@ -106,8 +112,5 @@ async def retrieve_skills(store: SkillStore, repo: str, t_fail: str, signature: 
         by_name = {skill.name: skill for skill, _ in ranked}
         selected = {name: _render(by_name[name]) for name in names}
 
-    def lookup(name: str) -> str:
-        return selected.get(name, "No selected skill with that name.")
-
     return Retrieval(candidates, list(selected), _bounded_text(list(selected.values()), max_chars),
-                     usage, reason, lookup)
+                     usage, reason, selected_lookup(selected))

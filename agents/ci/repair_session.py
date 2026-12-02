@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -248,7 +249,13 @@ class RepairSession(ModelSession):
 
     def _record_injection(self):
         if self.skills_text and self.tools.skills_injected and not self._injection_recorded:
-            self._event("skill_injection")
+            recorded = False
+            if self.trace_path is not None and self.trace_path.is_file():
+                with self.trace_path.open("rb") as stream:
+                    recorded = any(json.loads(line).get("event") == "skill_injection"
+                                   for line in stream if line.endswith(b"\n"))
+            if not recorded:
+                self._event("skill_injection")
             self._injection_recorded = True
 
     def _check_limit(self):

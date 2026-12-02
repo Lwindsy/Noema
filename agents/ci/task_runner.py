@@ -181,11 +181,11 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
     start, cleanup = monotonic(), []
     work = None
     local = LocalEnvironment(config, clean)
-    if "skills" in config and (out / "local_env.json").is_file():
-        result["reason"] = "The previous worker ended before recording its result."
-        return finish_result(result, out, start, cleanup, config)
     save(out / "local_env.json", local.record)
     try:
+        saved = replay_skills.saved_selection(out) if "skills" in config else None
+        if saved is not None:
+            start -= saved["selection_seconds"]
         target = None
         if config["outer"]["kind"] == "github":
             target = _fork_target(task, config["outer"]["forks_plan"])
@@ -204,7 +204,9 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
         blocked = config["triage_gate"] == "enforce" and route(diagnosis["category"], online=False) != "repair"
         found = None
         if "skills" in config:
-            found = None if blocked else replay_skills.select(task, config, out, dossier, clean)
+            if not blocked:
+                found = (replay_skills.restore_selection(saved) if saved is not None else
+                         replay_skills.select(task, config, out, dossier, clean))
             if found is None or not found.skills_injected:
                 result["selection_reason"] = "triage_blocked" if blocked else found.reason or "none_selected"
                 return replay_skills.checkpoint(result, out, config)
