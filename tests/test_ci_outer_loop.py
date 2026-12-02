@@ -273,6 +273,7 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
 
 
 @pytest.mark.parametrize(("messages", "validity", "verdict", "reason"), [
+    ([None], False, "passed", None),
     (["Connection reset", None], False, "passed", None),
     (["Remote busy", "Remote still busy"], False, "push_rejected", "remote_rejected"),
     (["noema: branch exists"], False, "push_rejected", "branch_exists"),
@@ -310,11 +311,12 @@ def test_push_retry_record(repos, monkeypatch, messages, validity, verdict, reas
         assert "push_attempts" not in result and "push_output" not in result
     else:
         assert result["push_attempts"] == len(messages)
-        if reason is None:
+        failures = [message for message in messages if message is not None]
+        if not failures:
             assert "push_output" not in result
         else:
             output = result["push_output"]
-            assert len(output) == 2000 and messages[-1] in output and output.endswith("Done")
+            assert len(output) == 2000 and failures[-1] in output and output.endswith("Done")
             assert "[REDACTED:authorization]" in output
             assert all(secret not in json.dumps(result) for secret in (token, encoded, "other-secret"))
 

@@ -454,8 +454,6 @@ def _push(scratch, target, sha, branch, token, validity=False):
     if record is not None:
         record["push_attempts"] = record.get("push_attempts", 0) + 1
     if result.returncode == 0 and any(line.startswith("*\t") for line in result.stdout.splitlines()):
-        if record is not None:
-            record.pop("push_output", None)
         return None
     output = result.stderr + result.stdout
     if record is not None:
