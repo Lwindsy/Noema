@@ -10,6 +10,7 @@ from agents.ci.skill_store import Skill, SkillStore
 
 REPOS = ["org/a", "org/b", "org/c"]
 SIGNATURE = "pytest::ImportError::cannot import <NAME>"
+ZERO_USAGE = dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, cost_usd=0.0)
 
 
 def day(number):
@@ -24,7 +25,6 @@ def skill(name, *, repo=REPOS[0], learned=1, **fields):
 
 def retrieve(store, *, repo=REPOS[0], when=20, variables=(), **options):
     options.setdefault("side_query", AsyncMock(return_value="[]"))
-    options.setdefault("usage_snapshot", lambda: {"input_tokens": 0, "cost_usd": 0.0})
     return asyncio.run(retrieve_skills(store, repo, day(when), SIGNATURE, list(variables),
                                       "Import failed", **options))
 
@@ -68,14 +68,14 @@ def test_no_candidates_skips_model(tmp_path):
     query.assert_not_awaited()
     assert result.candidates == result.skills_injected == []
     assert result.skills_text == "" and result.reason == "no_candidates"
-    assert result.usage == {"input_tokens": 0, "cost_usd": 0}
+    assert result.usage == ZERO_USAGE
 
 
 def test_catalog_selection_metering_and_exact_lookup(tmp_path):
     store = SkillStore(tmp_path, False)
     for name in ["first", "second", "third"]:
         store.add(skill(name))
-    counters = dict(input_tokens=10, cost_usd=1.0)
+    counters = dict(input_tokens=10, cache_read_tokens=8, cost_usd=1.0)
 
     async def choose(system, user):
         payload = json.loads(user)
@@ -83,14 +83,16 @@ def test_catalog_selection_metering_and_exact_lookup(tmp_path):
         assert payload["candidates"] == [
             dict(name=n, description=f"Repair {n}", signature=SIGNATURE, status="candidate")
             for n in ("first", "second", "third")]
-        counters.update(input_tokens=20, output_tokens=5, cost_usd=1.125)
+        counters.update(input_tokens=20, output_tokens=5, cache_read_tokens=11, cache_write_tokens=4,
+                        cost_usd=1.125)
         return '["unknown","third","third","first","second"]'
 
     query = AsyncMock(side_effect=choose)
     result = retrieve(store, side_query=query, usage_snapshot=lambda: counters)
     query.assert_awaited_once()
     assert result.skills_injected == ["third", "first"] and result.reason is None
-    assert result.usage == {"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.125}
+    assert result.usage == dict(input_tokens=10, output_tokens=5, cache_read_tokens=3, cache_write_tokens=4,
+                                cost_usd=0.125)
     for name in result.skills_injected:
         full = result.skill_lookup(name)
         for text in (name, f"Repair {name}", f"Steps for {name}.", "skipping the test", "pytest"):
@@ -108,10 +110,10 @@ def test_unusable_model_response_is_metered(tmp_path, reply, reason):
     store = SkillStore(tmp_path, False)
     store.add(skill("s"))
     query = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
-    snapshots = iter([dict(output_tokens=9), dict(output_tokens=12)])
+    snapshots = iter([dict(output_tokens=9), dict(output_tokens=12, cost_usd=0.125)])
     result = retrieve(store, side_query=query, usage_snapshot=lambda: next(snapshots))
     assert result.reason == reason and result.skills_injected == [] and result.skills_text == ""
-    assert result.usage == {"output_tokens": 3}
+    assert result.usage == ZERO_USAGE | dict(output_tokens=3, cost_usd=0.125)
 
 
 def test_truncated_entries_share_budget_and_lookup_retains_full_text(tmp_path):
@@ -120,6 +122,7 @@ def test_truncated_entries_share_budget_and_lookup_retains_full_text(tmp_path):
         store.add(skill(name, body=name * 7000))
     query = AsyncMock(return_value='["a","b"]')
     result = retrieve(store, side_query=query)
+    assert result.usage == ZERO_USAGE
     assert len(result.skills_text) == 6000 and result.skills_text.count("[truncated]") == 2
     for name in ("a", "b"):
         assert f"# {name}" in result.skills_text and name * 7000 in result.skill_lookup(name)
