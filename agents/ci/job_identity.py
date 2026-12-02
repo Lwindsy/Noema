@@ -6,11 +6,12 @@ from itertools import product
 from .actions_expression import UNKNOWN as _UNKNOWN
 from .actions_expression import DisplayValue, Partial, evaluate, truth
 from .actions_expression import scalar as _scalar
-from .outer_loop import DEFAULT_RUNNER_MAP
-from .pilot import _mapped_job_name
+
+DEFAULT_RUNNER_MAP = {"ubuntu-latest": "ubuntu-24.04"}
+REPLAY_EVENT = "push"
 
 # Quoted text may itself contain the closing braces (e.g. format templates).
-_EXPRESSION = re.compile(r"(\$\{\{(?:'(?:[^']|'')*'|[^'}]|}(?!}))*}})", re.S)
+EXPRESSION_PATTERN = re.compile(r"(\$\{\{(?:'(?:[^']|'')*'|[^'}]|}(?!}))*}})", re.S)
 
 
 class _Matrix(dict):
@@ -90,6 +91,15 @@ def _contexts(matrix, env, runner_os, github):
     )
 
 
+def mapped_job_name(name, mapping):
+    if not mapping:
+        return name
+    pattern = "|".join(re.escape(key) for key in sorted(mapping, key=len, reverse=True))
+    return re.sub(
+        r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])", lambda match: mapping[match[0].casefold()], name, flags=re.I
+    )
+
+
 def normalize_job_name(name):
     # Compare display text after trimming outer whitespace on both sides. PyYAML
     # still decodes YAML block chomping and indentation before this comparison.
@@ -97,16 +107,15 @@ def normalize_job_name(name):
 
 
 def _name_pattern(display, matrix, github=None):
-    parts = _EXPRESSION.split(normalize_job_name(display))
+    parts = EXPRESSION_PATTERN.split(normalize_job_name(display))
     literals = [parts[0]]
     for expression, literal in zip(parts[1::2], parts[2::2], strict=True):
         literals.extend((_scalar(evaluate(expression[3:-2], _contexts(matrix, _UNKNOWN, None, github))), literal))
     if _UNKNOWN not in literals:
         name = normalize_job_name("".join(literals))
-        return re.escape(_mapped_job_name(name, DEFAULT_RUNNER_MAP)), False
+        return re.escape(mapped_job_name(name, DEFAULT_RUNNER_MAP)), False
     return "".join(
-        r"[\s\S]*" if value is _UNKNOWN else re.escape(_mapped_job_name(value, DEFAULT_RUNNER_MAP))
-        for value in literals
+        r"[\s\S]*" if value is _UNKNOWN else re.escape(mapped_job_name(value, DEFAULT_RUNNER_MAP)) for value in literals
     ), True
 
 
@@ -123,17 +132,17 @@ def _default_pattern(key, original, matrix, *, nested=False):
         if _UNKNOWN not in parts:
             parts = [part for part in parts if part != ""]
             display = f"{key} ({', '.join(parts)})" if parts else key
-            variants.add(re.escape(_mapped_job_name(display, DEFAULT_RUNNER_MAP)))
+            variants.add(re.escape(mapped_job_name(display, DEFAULT_RUNNER_MAP)))
     return "(?:" + "|".join(sorted(variants)) + ")" if variants else None
 
 
 def job_name_candidates(names, workflow):
     """Return compatible job IDs, including unresolved candidates and repeated variants."""
-    matches = _job_matches(names, _parse_workflow(workflow))
+    matches = _job_matches(names, parse_workflow(workflow))
     return {name: [(key, kind) for key, kind, _ in rows] for name, rows in matches.items()}
 
 
-def _parse_workflow(workflow, *, preserve_versions=False):
+def parse_workflow(workflow, *, preserve_versions=False):
     yaml = require_yaml()
     loader = yaml.SafeLoader
     if preserve_versions:
@@ -174,7 +183,7 @@ def _job_matches(names, parsed, *, locating=False, github=None):
                     matrix.strategy = Partial({"job-index": index, "job-total": len(rows)})
             if display is None or "${{" not in display:
                 label = normalize_job_name(display if display is not None else key)
-                literal = re.escape(_mapped_job_name(label, DEFAULT_RUNNER_MAP))
+                literal = re.escape(mapped_job_name(label, DEFAULT_RUNNER_MAP))
                 pattern = _default_pattern(label, original, matrix, nested=locating) if matrix is not None else None
                 uncertain = pattern is None
                 if uncertain:
@@ -210,7 +219,7 @@ def render_value(value, matrix, env, *, runner_os=None, github=None, inputs=_UNK
         resolved = _scalar(evaluate(match[0][3:-2], contexts))
         return match[0] if resolved is _UNKNOWN else resolved
 
-    return _EXPRESSION.sub(replace, _scalar(value))
+    return EXPRESSION_PATTERN.sub(replace, _scalar(value))
 
 
 def evaluate_condition(expression, *, matrix, env, github=None, before_failure=True, inputs=_UNKNOWN):
@@ -218,7 +227,7 @@ def evaluate_condition(expression, *, matrix, env, github=None, before_failure=T
     if not isinstance(expression, str):
         return None if isinstance(expression, (dict, list)) else truth(expression)
     text = expression.strip()
-    if _EXPRESSION.fullmatch(text):
+    if EXPRESSION_PATTERN.fullmatch(text):
         text = text[3:-2]
     contexts = _contexts(matrix, env, "Linux", github)
     contexts["inputs"] = inputs
@@ -233,7 +242,7 @@ def _infer_matrix(job, key, name):
     display = job.get("name", key)
     if not isinstance(display, str):
         return matrix
-    parts = _EXPRESSION.split(display.strip())
+    parts = EXPRESSION_PATTERN.split(display.strip())
     if len(parts) == 1:
         strategy = job.get("strategy")
         axes = strategy.get("matrix") if isinstance(strategy, dict) else None
@@ -276,7 +285,7 @@ def _infer_matrix(job, key, name):
 
 
 def _runner_blocker(runner, matrix):
-    if isinstance(runner, str) and _EXPRESSION.fullmatch(runner.strip()):
+    if isinstance(runner, str) and EXPRESSION_PATTERN.fullmatch(runner.strip()):
         runner = evaluate(runner.strip()[3:-2], _contexts(matrix, _UNKNOWN, None, None))
     if isinstance(runner, dict):
         runner = runner.get("labels", [])
@@ -293,7 +302,7 @@ def _runner_blocker(runner, matrix):
 
 
 def _env_map(value, matrix, env):
-    if isinstance(value, str) and _EXPRESSION.fullmatch(value.strip()):
+    if isinstance(value, str) and EXPRESSION_PATTERN.fullmatch(value.strip()):
         value = evaluate(value.strip()[3:-2], _contexts(matrix, env, "Linux", None))
     if isinstance(value, Partial) or getattr(value, "partial", False):
         return None
@@ -323,7 +332,7 @@ def _step_index(steps, recorded, matrix, env):
             command = render_value(step["run"], matrix, scope, runner_os="Linux")
             labels.add("Run " + command.strip().partition("\n")[0])
         names.append(labels)
-        parts = _EXPRESSION.split(rendered)
+        parts = EXPRESSION_PATTERN.split(rendered)
         possible.append(re.compile(r"[\s\S]*".join(map(re.escape, parts[::2]))) if len(parts) > 1 else None)
     for name in recorded:
         hits = [i for i, labels in enumerate(names) if name.strip() in labels]
@@ -334,11 +343,11 @@ def _step_index(steps, recorded, matrix, env):
 
 def locate_failure(task, workflow):
     """Locate the first uniquely matched failed step in a Linux job."""
-    parsed = _parse_workflow(workflow, preserve_versions=True)
+    parsed = parse_workflow(workflow, preserve_versions=True)
     failures = task.failed_jobs or [
         {"job_name": task.job_name or "", "steps": [task.step_name] if task.step_name else []}
     ]
-    names = [_mapped_job_name(normalize_job_name(f["job_name"]), DEFAULT_RUNNER_MAP) for f in failures]
+    names = [mapped_job_name(normalize_job_name(f["job_name"]), DEFAULT_RUNNER_MAP) for f in failures]
     # The replay can run in a fork. Only the caller knows the executing repository.
     github = {
         k: v

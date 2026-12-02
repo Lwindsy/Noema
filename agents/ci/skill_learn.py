@@ -10,7 +10,7 @@ from .dossier_render import primary_error
 from .redact import clean_fields, redact_text
 from .skill_store import Skill, SkillStore
 from .task import Task
-from .workspace import _invalid_windows_path
+from .workspace import invalid_windows_path
 
 EXTRACTOR = """Extract at most one reusable CI repair skill from the supplied evidence.
 Use the failure signature, primary error, confirmed and refuted hypotheses, patch and verification command.
@@ -31,7 +31,7 @@ For a merge return {"action":"merge","reason":"...","target_skill":"existing nam
 PATCH_LIMIT = 12000
 
 
-def _gate(result, minimum, baseline_reproduced):
+def learning_gate(result, minimum, baseline_reproduced):
     if result.get("verdict") != "fixed":
         return "The repair was not fixed."
     if result.get("policy", {}).get("reject") != []:
@@ -105,7 +105,7 @@ async def _extract(query, dossier, hypotheses, patch, verify):
     item = items[0]
     content = _content(item, verify)
     name = re.sub(r"[^a-z0-9]+", "-", _text(item.get("name")).lower()).strip("-")[:120].rstrip("-") or "skill"
-    if _invalid_windows_path(name):
+    if invalid_windows_path(name):
         name = "skill-" + name
     return dict(name=name, **content)
 
@@ -197,7 +197,7 @@ async def learn_skill(
     """
     if type(min_ci_passes) is not int or min_ci_passes < 1:
         raise ValueError("min_ci_passes must be a positive integer")
-    reason = _gate(result, min_ci_passes, baseline_reproduced)
+    reason = learning_gate(result, min_ci_passes, baseline_reproduced)
     if not reason and not dossier.get("signature"):
         reason = "The dossier has no failure signature."
     action, name = "none", None

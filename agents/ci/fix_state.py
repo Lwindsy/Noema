@@ -2,7 +2,6 @@
 
 import json
 import math
-import os
 import re
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -10,8 +9,8 @@ from copy import deepcopy
 from decimal import Decimal
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from uuid import uuid4
 
+from .fileio import atomic_write
 from .locks import directory_lock
 from .redact import redact_text
 from .worktree_diff import worktree_patch
@@ -157,18 +156,6 @@ def _read(directory):
     return data
 
 
-def _write(path, content):
-    temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        with temp.open("xb") as out:
-            out.write(content)
-            out.flush()
-            os.fsync(out.fileno())
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
-
-
 def _fields(record, keys, label):
     if not isinstance(record, dict) or set(record) != keys:
         raise ValueError(f"Invalid {label} fields")
@@ -270,7 +257,7 @@ class FixState:
             path = directory / "state.json"
             if path.exists() or path.is_symlink():
                 raise ValueError("Repair state already exists")
-            _write(path, _encode(data))
+            atomic_write(path, _encode(data))
         return cls(directory, data)
 
     @classmethod
@@ -328,7 +315,7 @@ class FixState:
                 raise ValueError("Repair state changed on disk; reload before writing")
             data = self.to_dict()
             yield data
-            _write(self._directory / "state.json", _encode(data))
+            atomic_write(self._directory / "state.json", _encode(data))
             self._data = data
 
     def save(self):
@@ -388,7 +375,7 @@ class FixState:
                 if dest.read_bytes() != patch:
                     raise ValueError(f"A different diff already exists for attempt {number}")
             else:
-                _write(dest, patch)
+                atomic_write(dest, patch)
             record = dict(
                 round=number,
                 hypothesis_id=hypothesis["id"],

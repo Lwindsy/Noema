@@ -39,7 +39,7 @@ class WorkspaceTimeoutError(WorkspaceError):
     """A Git command exceeded the configured time limit."""
 
 
-def _transport_error(output):
+def is_transport_error(output):
     return bool(
         re.search(
             r"could not resolve|failed to connect|connection (?:reset|timed out)|"
@@ -60,7 +60,7 @@ class HostFidelityError(WorkspaceError):
         super().__init__(f"Host cannot represent the failed commit: {details}")
 
 
-def _git(
+def run_git(
     directory: Path,
     *args: str,
     ok: tuple[int, ...] | None = (0,),
@@ -158,14 +158,14 @@ def verify_workspace(
     if not git_dir.is_dir() or git_dir.is_symlink():
         raise WorkspaceError("Expected a standalone Git worktree")
     expected_ref = f"refs/heads/{branch}"
-    if _git(directory, "symbolic-ref", "HEAD").stdout.strip() != expected_ref:
+    if run_git(directory, "symbolic-ref", "HEAD").stdout.strip() != expected_ref:
         raise WorkspaceError("HEAD is not attached to the expected work branch")
     failed = task.failed_sha.lower()
-    if _git(directory, "rev-parse", "HEAD").stdout.strip() != failed:
+    if run_git(directory, "rev-parse", "HEAD").stdout.strip() != failed:
         raise WorkspaceError("HEAD does not point to the failed commit")
-    if _git(directory, "remote").stdout.strip():
+    if run_git(directory, "remote").stdout.strip():
         raise WorkspaceError("Workspace has a configured remote")
-    refs = set(_git(directory, "for-each-ref", "--format=%(refname)").stdout.splitlines())
+    refs = set(run_git(directory, "for-each-ref", "--format=%(refname)").stdout.splitlines())
     if refs != {expected_ref}:
         raise WorkspaceError(f"Unexpected refs: {sorted(refs - {expected_ref})}")
     for path in git_dir.iterdir():
@@ -176,16 +176,16 @@ def verify_workspace(
         if path.name in _ROOT_REFS or re.match(rb"^(ref: |[0-9a-f]{40}(?:\s|$))", prefix):
             raise WorkspaceError(f"Unexpected pseudo-ref: {path.name}")
     for key, expected in (("core.autocrlf", "false"), ("core.longpaths", "true")):
-        value = _git(directory, "config", "--local", "--bool", "--get", key, ok=(0, 1)).stdout.strip()
+        value = run_git(directory, "config", "--local", "--bool", "--get", key, ok=(0, 1)).stdout.strip()
         if value != expected:
             raise WorkspaceError(f"{key} must be set to {expected}")
-    if _git(directory, "cat-file", "-e", task.reference_fix_sha, ok=(0, 1)).returncode == 0:
+    if run_git(directory, "cat-file", "-e", task.reference_fix_sha, ok=(0, 1)).returncode == 0:
         raise WorkspaceError("Reference fix object is present")
 
-    header = _git(directory, "cat-file", "-p", failed).stdout.partition("\n\n")[0]
+    header = run_git(directory, "cat-file", "-p", failed).stdout.partition("\n\n")[0]
     parents = {line[7:] for line in header.splitlines() if line.startswith("parent ")}
     allowed = {failed} if include_parents is False else {failed, *parents}
-    objects = _git(directory, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+    objects = run_git(directory, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
     commits = {line.split()[0] for line in objects.stdout.splitlines() if line.endswith(" commit")}
     if failed not in commits:
         raise WorkspaceError("Object store is missing the failed commit")
@@ -203,7 +203,7 @@ def verify_workspace(
                         raise WorkspaceError(f"Unexpected commit in reflog {path.relative_to(git_dir)}")
 
 
-def _remove_readonly(func, path, exc_info):
+def remove_readonly(func, path, exc_info):
     # Git packfiles can be read-only on Windows.
     if os.name != "nt" or not isinstance(exc_info[1], PermissionError):
         raise exc_info[1]
@@ -232,7 +232,7 @@ def _case_sensitive(directory: Path) -> bool:
         probe.unlink()
 
 
-def _invalid_windows_path(path: str) -> bool:
+def invalid_windows_path(path: str) -> bool:
     return any(
         part.endswith((".", " "))
         or _WINDOWS_ILLEGAL.search(part)
@@ -259,7 +259,7 @@ def _check_tree(tree: bytes, *, symlinks: bool, case_sensitive: bool, windows: b
             previous = seen.setdefault(path.casefold(), path)
             if previous != path:
                 collisions.extend([previous, path])
-        if windows and len(invalid) < MAX_PATH_EXAMPLES and _invalid_windows_path(path):
+        if windows and len(invalid) < MAX_PATH_EXAMPLES and invalid_windows_path(path):
             invalid.append(path)
     reasons = [
         {"kind": kind, "paths": paths}
@@ -271,7 +271,7 @@ def _check_tree(tree: bytes, *, symlinks: bool, case_sensitive: bool, windows: b
 
 
 def _check_host_tree(stage: Path, failed_sha: str, destination: Path) -> None:
-    tree = _git(stage, "ls-tree", "-r", "-t", "-z", "--full-tree", failed_sha, binary=True).stdout
+    tree = run_git(stage, "ls-tree", "-r", "-t", "-z", "--full-tree", failed_sha, binary=True).stdout
     symlinks = _supports_symlinks(stage)
     case_sensitive = _case_sensitive(stage)
     if destination.exists():
@@ -279,7 +279,7 @@ def _check_host_tree(stage: Path, failed_sha: str, destination: Path) -> None:
         case_sensitive = case_sensitive and _case_sensitive(destination)
     _check_tree(tree, symlinks=symlinks, case_sensitive=case_sensitive, windows=os.name == "nt")
     if symlinks:
-        _git(stage, "config", "--local", "core.symlinks", "true")
+        run_git(stage, "config", "--local", "core.symlinks", "true")
 
 
 def _publish(stage: Path, directory: Path) -> None:
@@ -327,11 +327,11 @@ def checkout_workspace(
     stage = parent / f".ci-checkout-{uuid4().hex}"
     stage.mkdir()
     try:
-        _git(stage, "init", "--template=", "--initial-branch", branch)
-        _git(stage, "config", "--local", "core.autocrlf", "false")
-        _git(stage, "config", "--local", "core.longpaths", "true")
+        run_git(stage, "init", "--template=", "--initial-branch", branch)
+        run_git(stage, "config", "--local", "core.autocrlf", "false")
+        run_git(stage, "config", "--local", "core.longpaths", "true")
         depth = 2 if include_parents else 1
-        _git(
+        run_git(
             stage,
             "fetch",
             f"--depth={depth}",
@@ -344,8 +344,8 @@ def checkout_workspace(
             timeout=timeout,
         )
         _check_host_tree(stage, task.failed_sha, directory)
-        _git(stage, "checkout", "--no-recurse-submodules", "-b", branch, task.failed_sha, "--", timeout=timeout)
-        status = _git(stage, "status", "--porcelain", "--untracked-files=all").stdout
+        run_git(stage, "checkout", "--no-recurse-submodules", "-b", branch, task.failed_sha, "--", timeout=timeout)
+        status = run_git(stage, "status", "--porcelain", "--untracked-files=all").stdout
         if status:
             raise WorkspaceError(
                 "Dirty worktree after checkout:\n" + "\n".join(status.splitlines()[:MAX_PATH_EXAMPLES])
@@ -355,4 +355,4 @@ def checkout_workspace(
         return directory
     finally:
         if stage.exists():
-            shutil.rmtree(stage, onerror=_remove_readonly)
+            shutil.rmtree(stage, onerror=remove_readonly)

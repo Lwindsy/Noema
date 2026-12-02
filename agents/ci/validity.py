@@ -14,14 +14,14 @@ from pathlib import Path
 from threading import Condition, Lock
 from uuid import uuid4
 
-from . import pilot
-from .eval_forks import _network, _state
+from . import fileio, pilot
+from .eval_forks import fork_network, fork_state
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, APIError, GitHubAPI, component, repository, role_token
-from .job_identity import job_name_candidates, normalize_job_name, require_yaml
-from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, run_outer_loop
+from .job_identity import DEFAULT_RUNNER_MAP, job_name_candidates, mapped_job_name, normalize_job_name, require_yaml
+from .outer_loop import NonstandardRunnerError, run_outer_loop
 from .tag_diagnostics import failed_tag_steps
 from .task import read_tasks
-from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, _transport_error, checkout_workspace
+from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, checkout_workspace, is_transport_error
 
 CATEGORIES = (
     "usable",
@@ -110,8 +110,7 @@ def _proven_name_collisions(names, workflow):
 
 def _baseline_jobs(task, jobs, *, complete, workflow):
     originals = [
-        (job, pilot._mapped_job_name(normalize_job_name(job["job_name"]), DEFAULT_RUNNER_MAP))
-        for job in task.failed_jobs
+        (job, mapped_job_name(normalize_job_name(job["job_name"]), DEFAULT_RUNNER_MAP)) for job in task.failed_jobs
     ]
     if not originals:
         return {}
@@ -213,7 +212,7 @@ def _delete_checkout(work, identifier):
     if owned.is_symlink() or owned.resolve().parent != work:
         raise ValueError("Owned checkout is outside the validity workspace")
     if owned.exists():
-        shutil.rmtree(owned, onerror=pilot._remove_readonly if os.name == "nt" else None)
+        shutil.rmtree(owned, onerror=pilot.remove_readonly if os.name == "nt" else None)
 
 
 def _confirm_push(state, task, api, delay):
@@ -413,7 +412,7 @@ def _checkout(task, checkout, label, timeout):
     except WorkspaceTimeoutError:
         return dict(verdict="timeout", reason="checkout_timeout")
     except WorkspaceError as exc:
-        if _transport_error(str(exc)):
+        if is_transport_error(str(exc)):
             return dict(verdict="api_error", reason="checkout_transport")
         return dict(verdict="checkout_failed", reason=pilot._checkout_error(exc)["reason"])
     except (ValueError, OSError, RuntimeError) as exc:
@@ -449,7 +448,7 @@ def _retry_fork_lookup(task, sources, api, org, retries, delay, *, allocation=No
             raise ValueError("Allocated fork target outside the evaluation organisation")
     for attempt in range(retries + 1):
         try:
-            source = _network(api.request("GET", f"/repos/{repository(task.repo)}"))
+            source = fork_network(api.request("GET", f"/repos/{repository(task.repo)}"))
             owner, name = source.split("/")
             if allocated_target:
                 if source.casefold() != repository(allocation["source"]).casefold():
@@ -460,7 +459,7 @@ def _retry_fork_lookup(task, sources, api, org, retries, delay, *, allocation=No
             else:
                 candidates = [f"{org}/{name}", f"{org}/{owner}-{name}"]
             for target in candidates:
-                if _state(api, target, source) == "ready":
+                if fork_state(api, target, source) == "ready":
                     return target, None
             return None, "fork_mapping"
         except APIError as exc:
@@ -474,7 +473,7 @@ def _retry_fork_lookup(task, sources, api, org, retries, delay, *, allocation=No
 
 
 def _workflow_snapshot(root, task):
-    return pilot._artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+    return fileio.artifact_path(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
 
 
 def _transient_fork_lookup(item):

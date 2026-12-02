@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from agents.ci.adapters import get_adapter
-from agents.ci.job_identity import evaluate_condition, job_name_candidates, locate_failure, render_value
-from agents.ci.outer_loop import REPLAY_EVENT, rewrite_trigger
+from agents.ci.job_identity import REPLAY_EVENT, evaluate_condition, job_name_candidates, locate_failure, render_value
+from agents.ci.outer_loop import rewrite_trigger
 from agents.ci.repro.docker import DEFAULT_IMAGE
 
 pytest.importorskip("yaml")

@@ -12,7 +12,7 @@ import pytest
 from agents.ci.fix_state import FixState
 from agents.ci.repair_tools import RepairTools, ToolLimits
 from agents.ci.repro.base import Env, ReproBackend
-from agents.ci.workspace import _git
+from agents.ci.workspace import run_git
 
 CORE = {
     "read_file",
@@ -36,7 +36,7 @@ HYPOTHESIS = dict(
 def setup(tmp_path):
     repo = tmp_path / "work"
     repo.mkdir()
-    _git(repo, "init", "--template=")
+    run_git(repo, "init", "--template=")
     state = FixState.create(tmp_path / "state", "id", {}, {})
     backend = Mock(spec=ReproBackend)
     backend.run.return_value = (0, "done")

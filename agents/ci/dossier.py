@@ -12,7 +12,7 @@ from .logclean import clean_log, runner_line
 from .redact import redact_pem_blocks, redact_text
 from .signature import failure_signature
 from .task import Task
-from .workspace import _git
+from .workspace import run_git
 
 __all__ = ["build_dossier", "render_dossier"]
 
@@ -215,13 +215,13 @@ def _changes(workspace: Path | None, sha: str):
         return None
     if not (workspace / ".git").is_dir():
         raise ValueError("Expected a Git workspace directory")
-    history = _git(workspace, "rev-list", "--parents", "-n", "1", sha, "--", offline=True).stdout.split()
+    history = run_git(workspace, "rev-list", "--parents", "-n", "1", sha, "--", offline=True).stdout.split()
     if len(history) < 2:
         return None
     diff = ("diff", "--no-ext-diff", "--no-textconv")
     pair = (history[1], sha, "--")
-    stat = _git(workspace, *diff, "--stat", *pair, offline=True).stdout.rstrip().splitlines()
-    names = _git(workspace, *diff, "--name-only", "-z", *pair, offline=True).stdout.split("\0")
+    stat = run_git(workspace, *diff, "--stat", *pair, offline=True).stdout.rstrip().splitlines()
+    names = run_git(workspace, *diff, "--name-only", "-z", *pair, offline=True).stdout.split("\0")
     return {
         "parent_diffstat": stat[-1].strip() if stat else "",
         "changed_files": [n for n in names if n][:MAX_CHANGED_FILES],

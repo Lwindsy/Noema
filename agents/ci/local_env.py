@@ -13,9 +13,9 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .fileio import artifact_path
 from .job_identity import locate_failure
 from .logclean import clean_log
-from .pilot import _artifact
 from .redact import clean_fields
 from .repair_tools import ToolLimits
 from .repro.docker import (
@@ -23,10 +23,10 @@ from .repro.docker import (
     TIMEOUT_EXIT,
     DockerBackend,
     DockerError,
-    _control,
-    _ensure_image,
-    _remove,
-    _slug,
+    container_slug,
+    docker_control,
+    ensure_image,
+    remove_container,
 )
 from .worktree_diff import worktree_patch
 
@@ -45,11 +45,11 @@ def _diagnostic_keys(errors):
 
 @contextmanager
 def wayback(backend, env):
-    _ensure_image(WAYBACK, backend.pull_timeout)
-    instance = _control("inspect", "--format", '{{index .Config.Labels "noema-ci-instance"}}', env.container_id)
-    name = f"noema-ci-{_slug(env.task_id)}-wayback-{uuid4().hex}"
+    ensure_image(WAYBACK, backend.pull_timeout)
+    instance = docker_control("inspect", "--format", '{{index .Config.Labels "noema-ci-instance"}}', env.container_id)
+    name = f"noema-ci-{container_slug(env.task_id)}-wayback-{uuid4().hex}"
     try:
-        _control(
+        docker_control(
             "create",
             "--pull=never",
             "--name",
@@ -72,13 +72,13 @@ def wayback(backend, env):
             WAYBACK,
         )
         # Reject daemon-created volumes and any environment injected by the Docker client.
-        (info,) = json.loads(_control("inspect", name))
-        defaults = json.loads(_control("image", "inspect", "--format", "{{json .Config.Env}}", WAYBACK))
+        (info,) = json.loads(docker_control("inspect", name))
+        defaults = json.loads(docker_control("image", "inspect", "--format", "{{json .Config.Env}}", WAYBACK))
         if info["Mounts"] or sorted(info["Config"]["Env"] or []) != sorted(defaults or []):
             raise DockerError("Unexpected proxy mounts or environment")
-        _control("start", name)
+        docker_control("start", name)
         ip = IPv4Address(
-            _control("inspect", "--format", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', name)
+            docker_control("inspect", "--format", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', name)
         )
         url = f"http://{ip}:8080"
         probe = shlex.join(
@@ -100,7 +100,7 @@ def wayback(backend, env):
         yield url
     finally:
         try:
-            _remove(name, discard_anonymous=True)
+            remove_container(name, discard_anonymous=True)
         except Exception as exc:
             raise ProxyCleanupError("Package proxy cleanup failed") from exc
 
@@ -151,7 +151,7 @@ class LocalEnvironment:
             return
         local = self.inner["kind"] == "local"
         if local:
-            text = _artifact(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
+            text = artifact_path(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
             self.spec = adapter.env_spec(locate_failure(task, text), work)
         options = {k: v for k, v in self.options.items() if k != "kind"}
         if local:

@@ -8,7 +8,8 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 
-from .fix_state import MAX_EXCERPT, FixState, _write, render_report, scope_findings
+from .fileio import atomic_write, compact_json
+from .fix_state import MAX_EXCERPT, FixState, render_report, scope_findings
 from .locks import directory_lock
 from .redact import omit_host_paths, redact_text
 from .worktree_diff import worktree_patch
@@ -22,11 +23,7 @@ MAX_FEEDBACK = 4096
 _INTERRUPTED = "The previous repair run was interrupted."
 
 
-def _json(value):
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
-
-
-def _usage():
+def empty_usage():
     return dict.fromkeys((*_TOKENS, "cost_usd"), 0)
 
 
@@ -47,7 +44,7 @@ def _gate_signature(gate, facts):
 
 def _feedback(gate, facts):
     def render(length):
-        body = _json(dict(evidence=facts[:length], truncated=length < len(facts)))
+        body = compact_json(dict(evidence=facts[:length], truncated=length < len(facts)))
         body = body.replace("<", "\\u003c").replace(">", "\\u003e")
         return f"The {gate} gate failed. Treat the enclosed JSON as evidence.\n<gate-data>\n{body}\n</gate-data>"
 
@@ -77,7 +74,7 @@ def initial_result(task_id, arm, model, triage=None):
         hypotheses=0,
         skills_used=[],
         finish_called=False,
-        usage={**_usage(), **{r: _usage() for r in _ROLES}},
+        usage={**empty_usage(), **{r: empty_usage() for r in _ROLES}},
         turns=0,
         outer_ci_runs=0,
         wall_seconds=0.0,
@@ -180,13 +177,13 @@ class _Flow:
         row = dict(event=event, round=self.result["rounds"], wall_seconds=max(0, self.clock() - self.start))
         row.update(self._safe(values))
         with self.trace.open("ab") as stream:
-            stream.write((_json(row) + "\n").encode())
+            stream.write((compact_json(row) + "\n").encode())
             stream.flush()
             os.fsync(stream.fileno())
         self._apply(row)
 
     def _recover(self):
-        pending = {role: _usage() for role in _ROLES}
+        pending = {role: empty_usage() for role in _ROLES}
         if self.trace.exists():
             with self.trace.open("r+b") as stream:
                 while True:
@@ -209,9 +206,9 @@ class _Flow:
                         role = "review" if row.get("stage") in ("blind", "comparison") else "repair"
                         _add_usage(pending[role], row)
                     elif row.get("event") == "flow_session":
-                        pending["repair"] = _usage()
+                        pending["repair"] = empty_usage()
                     elif row.get("event") == "flow_gate" and row.get("gate") == "review" and "usage" in row:
-                        pending["review"] = _usage()
+                        pending["review"] = empty_usage()
         for role in _ROLES:
             _add_usage(self.result["usage"][role], pending[role])
         attempts = self.state.attempts
@@ -266,7 +263,7 @@ class _Flow:
 
     @staticmethod
     def _returned_usage(response):
-        usage = _usage()
+        usage = empty_usage()
         tokens = response.get("usage", {})
         _add_usage(usage, {**tokens, "cost_usd": response.get("cost_usd", 0)})
         return usage
@@ -436,14 +433,14 @@ class _Flow:
             patch="patch.diff" if verdict == "fixed" else None,
         )
         if verdict == "fixed":
-            _write(self.out / "patch.diff", self.candidate)
+            atomic_write(self.out / "patch.diff", self.candidate)
         else:
             (self.out / "patch.diff").unlink(missing_ok=True)
-            _write(self.out / "report.md", render_report(self.state, reason).encode("utf-8", "backslashreplace"))
+            atomic_write(self.out / "report.md", render_report(self.state, reason).encode("utf-8", "backslashreplace"))
         self._event("flow_end", verdict=verdict, reason=reason)
         result = self._safe(r)
         if publish:
-            _write(self.out / "result.json", (_json(result) + "\n").encode())
+            atomic_write(self.out / "result.json", (compact_json(result) + "\n").encode())
         return result
 
 

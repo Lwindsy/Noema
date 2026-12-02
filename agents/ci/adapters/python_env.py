@@ -4,9 +4,8 @@ import re
 import shlex
 from pathlib import Path
 
-from ..actions_expression import _TOKEN, Partial
-from ..job_identity import _EXPRESSION, _parse_workflow, evaluate_condition, render_value
-from ..outer_loop import REPLAY_EVENT
+from ..actions_expression import EXPRESSION_TOKEN, Partial
+from ..job_identity import EXPRESSION_PATTERN, REPLAY_EVENT, evaluate_condition, parse_workflow, render_value
 from ..repro.docker import DEFAULT_IMAGE, WORKDIR
 from .python_policy import tomllib
 
@@ -219,7 +218,7 @@ def _composite(repo, uses):
     for filename in ("action.yml", "action.yaml"):
         path = _inside(repo, Path(uses) / filename)
         if path.is_file():
-            action = _parse_workflow(path.read_text(encoding="utf-8"), preserve_versions=True)
+            action = parse_workflow(path.read_text(encoding="utf-8"), preserve_versions=True)
             runs = action.get("runs") if isinstance(action, dict) else None
             if not isinstance(runs, dict) or runs.get("using") != "composite":
                 raise ValueError("not a composite action")
@@ -285,7 +284,7 @@ def env_spec(workflow, repo):
     )
 
     def private_secrets(expression):
-        tokens = _TOKEN.findall(expression)
+        tokens = EXPRESSION_TOKEN.findall(expression)
         for i, token in enumerate(tokens):
             if token.lower() != "secrets" or (i and tokens[i - 1] == "."):
                 continue
@@ -311,7 +310,7 @@ def env_spec(workflow, repo):
         if isinstance(value, list):
             return [resolve(v, env, bindings=bindings) for v in value]
         text = render_value(value, matrix, env, runner_os="Linux", **step_context(bindings))
-        for expression in _EXPRESSION.findall(text):
+        for expression in EXPRESSION_PATTERN.findall(text):
             secrets = list(private_secrets(expression))
             if secrets:
                 blockers.extend(f"secret: {s}" for s in secrets)

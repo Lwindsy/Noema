@@ -4,7 +4,7 @@ import json
 import pytest
 
 from agents.ci import fix_state as fs
-from agents.ci.workspace import _git
+from agents.ci.workspace import run_git
 
 
 @pytest.fixture
@@ -16,14 +16,14 @@ def state(tmp_path):
 def checkout(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "--template=")
-    _git(repo, "config", "core.autocrlf", "false")
+    run_git(repo, "init", "--template=")
+    run_git(repo, "config", "core.autocrlf", "false")
     for name in ("staged", "unstaged", "old-name"):
         (repo / name).write_bytes((name + " content\n").encode())
     (repo / ".gitignore").write_bytes(b"ignored\n")
-    _git(repo, "add", "-A")
-    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base")
-    return repo, _git(repo, "rev-parse", "HEAD").stdout.strip()
+    run_git(repo, "add", "-A")
+    run_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base")
+    return repo, run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
 def hypothesis(state, **kwargs):
@@ -88,7 +88,7 @@ def test_hypothesis_history_and_copies(state, tmp_path):
 
 
 def tree_digest(repo):
-    status = _git(repo, "--no-optional-locks", "status", "--porcelain=v2", "-z", binary=True).stdout
+    status = run_git(repo, "--no-optional-locks", "status", "--porcelain=v2", "-z", binary=True).stdout
     files = {p.relative_to(repo): hashlib.sha256(p.read_bytes()).digest() for p in repo.rglob("*") if p.is_file()}
     return status, files
 
@@ -99,7 +99,7 @@ def test_attempt_captures_applicable_patch_without_mutating_checkout(state, chec
         state.record_attempt(repo, base, "policy", "", None)
     hypothesis(state)
     (repo / "staged").write_bytes(b"staged change\n")
-    _git(repo, "add", "staged")
+    run_git(repo, "add", "staged")
     (repo / "unstaged").write_bytes(b"latest bytes\n")
     (repo / "new binary").write_bytes(b"\x00\xff\x04\x00")
     (repo / "old-name").rename(repo / "new-name")
@@ -118,9 +118,9 @@ def test_attempt_captures_applicable_patch_without_mutating_checkout(state, chec
     diff = (tmp_path / "state" / record["diff_ref"]).read_bytes()
     assert b"GIT binary patch" in diff and b"private" not in diff
     clean = tmp_path / "clean"
-    _git(tmp_path, "clone", "--no-local", str(repo), str(clean))
-    _git(clean, "apply", "--index", "--binary", "-", binary=True, input_data=diff)
-    assert _git(clean, "rev-parse", "HEAD").stdout.strip() == base
+    run_git(tmp_path, "clone", "--no-local", str(repo), str(clean))
+    run_git(clean, "apply", "--index", "--binary", "-", binary=True, input_data=diff)
+    assert run_git(clean, "rev-parse", "HEAD").stdout.strip() == base
     for path in record["changed_files"]:
         if (repo / path).exists():
             assert (clean / path).read_bytes() == (repo / path).read_bytes()
@@ -144,7 +144,7 @@ def test_validation_and_retry_after_failed_capture(state, checkout, tmp_path, mo
     for gate, excerpt, signature in [("invalid", "", "x"), ("inner", 4, "x"), ("inner", "", 34)]:
         with pytest.raises(ValueError):
             state.record_attempt(repo, base, gate, excerpt, signature)
-    original = fs._write
+    original = fs.atomic_write
 
     def interrupt(path, content):
         if path.name == "state.json":
@@ -152,7 +152,7 @@ def test_validation_and_retry_after_failed_capture(state, checkout, tmp_path, mo
         original(path, content)
 
     with monkeypatch.context() as m:
-        m.setattr(fs, "_write", interrupt)
+        m.setattr(fs, "atomic_write", interrupt)
         with pytest.raises(OSError):
             state.record_attempt(repo, base, "review", "fixtures", None)
     assert not state.attempts

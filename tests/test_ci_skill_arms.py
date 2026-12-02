@@ -272,7 +272,7 @@ def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
                 with pytest.raises(OSError, match="after repair result"):
                     run(arm)
             assert not row(arm, tasks[1])["skill_updates_complete"] and repaired.count((arm, tasks[1].id)) == 1
-            write = arms._write
+            write = arms.atomic_write
 
             def interrupt(path, data):
                 if path == out / "skill_events.jsonl" and b'"sample-01"' in data:
@@ -280,7 +280,7 @@ def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
                 write(path, data)
 
             with monkeypatch.context() as m:
-                m.setattr(arms, "_write", interrupt)
+                m.setattr(arms, "atomic_write", interrupt)
                 with pytest.raises(OSError, match="interrupted"):
                     run(arm)
             assert not row(arm, tasks[1])["skill_updates_complete"]

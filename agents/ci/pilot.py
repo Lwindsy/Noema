@@ -17,10 +17,11 @@ from statistics import NormalDist, median
 from threading import Event, Lock
 from uuid import uuid4
 
+from .fileio import artifact_path
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, component, repository, role_token
+from .job_identity import DEFAULT_RUNNER_MAP, mapped_job_name
 from .locks import pilot_batch_lock as _batch_lock
 from .outer_loop import (
-    DEFAULT_RUNNER_MAP,
     _history_url,
     normalize_runner_map,
     observe_commit,
@@ -35,9 +36,9 @@ from .workspace import (
     CHECKOUT_TIMEOUT,
     HostFidelityError,
     WorkspaceTimeoutError,
-    _git,
-    _remove_readonly,
     checkout_workspace,
+    remove_readonly,
+    run_git,
 )
 
 OUTER_VERDICTS = (
@@ -121,18 +122,10 @@ def sample_tasks(tasks, count, seed):
     return first + rng.sample(remaining, count - len(first))
 
 
-def _artifact(root, directory, task_id, suffix):
-    base = root.resolve() / directory
-    path = base / (component(task_id) + suffix)
-    if path.resolve() != path:
-        raise ValueError("Invalid evaluation artifact location")
-    return path
-
-
 def _read_patch(task, root):
     if task.split != "dev":
         raise ValueError("Reference repairs require a development task")
-    reference = json.loads(_artifact(root, "oracle", task.id, ".json").read_text(encoding="utf-8"))
+    reference = json.loads(artifact_path(root, "oracle", task.id, ".json").read_text(encoding="utf-8"))
     patch = reference["diff"]
     if not isinstance(patch, str):
         raise ValueError("Invalid reference patch format")
@@ -149,7 +142,7 @@ def _reference(task, root, owned, row):
         )
     # numstat parses the patch without applying it. Do not discover an enclosing
     # repository: a worktree prefix would silently filter the reported paths.
-    result = _git(
+    result = run_git(
         owned,
         "apply",
         "--numstat",
@@ -177,7 +170,7 @@ def _apply_reference(patch, work, *, check_only=False):
     if not check_only:
         commands.append(())
     for options in commands:
-        result = _git(
+        result = run_git(
             work,
             "apply",
             "--index",
@@ -275,7 +268,7 @@ def _fetch_fix(task, work, row, timeout, *, validity_only=False):
     fix = task.reference_fix_sha
     row.update(commit_available=False, commit_file_count=None, commit_touches_workflows=None)
     try:
-        fetch = _git(
+        fetch = run_git(
             work,
             "fetch",
             "--depth=1",
@@ -307,7 +300,7 @@ def _fetch_fix(task, work, row, timeout, *, validity_only=False):
     row["commit_available"] = True
     if validity_only:
         return None
-    paths = _git(
+    paths = run_git(
         work,
         "diff",
         "--no-ext-diff",
@@ -329,7 +322,7 @@ def _fetch_fix(task, work, row, timeout, *, validity_only=False):
 
 
 def _restore(work, sha):
-    _git(work, "restore", "--source=" + sha, "--staged", "--worktree", "--", ".", offline=True)
+    run_git(work, "restore", "--source=" + sha, "--staged", "--worktree", "--", ".", offline=True)
 
 
 def _materialize_validity_fix(task, work, timeout):
@@ -344,7 +337,7 @@ def _compare_patch(task, work, patch):
     env = {"GIT_INDEX_FILE": str(work.parent / "comparison.index")}
 
     def git(*args, **kw):
-        return _git(work, *args, extra_env=env, offline=True, **kw)
+        return run_git(work, *args, extra_env=env, offline=True, **kw)
 
     git("read-tree", task.failed_sha)
     git("apply", "--cached", "--whitespace=nowarn", "-", input_data=patch.encode(), binary=True)
@@ -383,7 +376,7 @@ def _evaluate(
     row,
     checkout_timeout,
 ):
-    workflow = _artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+    workflow = artifact_path(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
 
     sensitive = {
         line[1:].strip()
@@ -631,7 +624,7 @@ def _dispatch(
         finally:
             if created:
                 if os.name == "nt":
-                    shutil.rmtree(owned, onerror=_remove_readonly)
+                    shutil.rmtree(owned, onerror=remove_readonly)
                 else:
                     shutil.rmtree(owned)
 
@@ -660,7 +653,7 @@ def preflight(
     def inspect(task, owned, _attempt, row):
         workflow_error = None
         try:
-            workflow = _artifact(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
+            workflow = artifact_path(root, "workflows", task.id, ".yml").read_bytes().decode("utf-8")
             rewrite_trigger(workflow)
             row["workflow_rewritable"] = True
         except (OSError, ValueError) as exc:
@@ -962,15 +955,6 @@ def reattach(results_dir, *, verdicts=None, workers=4, interval=30, token_env=EV
     return path
 
 
-def _mapped_job_name(name, mapping):
-    if not mapping:
-        return name
-    pattern = "|".join(re.escape(key) for key in sorted(mapping, key=len, reverse=True))
-    return re.sub(
-        r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])", lambda match: mapping[match[0].casefold()], name, flags=re.I
-    )
-
-
 def _job_comparison(originals, arm, mapping):
     states = {}
     jobs = arm.get("jobs") if arm else None
@@ -978,7 +962,7 @@ def _job_comparison(originals, arm, mapping):
     unmatched = "unknown" if jobs is None or len(named_jobs) != len(jobs) else "missing"
     for original in originals:
         name = original["job_name"]
-        expected = _mapped_job_name(name, mapping)
+        expected = mapped_job_name(name, mapping)
         matches = [j for j in named_jobs if j["name"] == expected]
         if not matches and expected != name:
             matches = [j for j in named_jobs if j["name"] == name]
@@ -1012,7 +996,7 @@ def _all_jobs(states, expected):
     return None if "unknown" in states.values() else True
 
 
-def _timing_stats(values):
+def timing_stats(values):
     ordered = sorted(values)
     return dict(
         median=median(ordered) if ordered else None,
@@ -1171,8 +1155,8 @@ def summarize(path, tasks=None):
         deepened=deepened,
         overall=_proportion(counts["passed"], n - counts["pending"]),
         adjusted=_proportion(counts["passed"], n - counts["pending"] - sum(counts[v] for v in ENVIRONMENT_ERRORS)),
-        latency=dict(_timing_stats(times), first_check_median=median(first) if first else None),
-        longest_job_seconds=_timing_stats(longest_job_times),
+        latency=dict(timing_stats(times), first_check_median=median(first) if first else None),
+        longest_job_seconds=timing_stats(longest_job_times),
         baseline_pairs=[dict(baseline=b, repair=r, count=c) for (b, r), c in sorted(pairs.items())],
         effective=pairs["failed", "passed"],
         tasks=details,

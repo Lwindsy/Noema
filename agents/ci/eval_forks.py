@@ -18,21 +18,21 @@ from .github_api import (
 from .task import read_tasks
 
 
-def _network(info):
+def fork_network(info):
     source = info.get("source") if info["fork"] else info
     if not isinstance(source, dict) or not isinstance(source.get("full_name"), str):
         raise ValueError("GitHub did not identify the fork network root")
     return repository(source["full_name"])
 
 
-def _state(api, target, source, *, deadline=None):
+def fork_state(api, target, source, *, deadline=None):
     try:
         info = api.request("GET", "/repos/" + target, deadline=deadline)
     except APIError as exc:
         if exc.status == 404:
             return "missing"
         raise
-    return "ready" if info["fork"] and _network(info).casefold() == source.casefold() else "wrong_source"
+    return "ready" if info["fork"] and fork_network(info).casefold() == source.casefold() else "wrong_source"
 
 
 def plan_forks(tasks, api, org=DEFAULT_ORG):
@@ -43,7 +43,7 @@ def plan_forks(tasks, api, org=DEFAULT_ORG):
         if key not in cache:
             try:
                 info = api.request("GET", "/repos/" + repository(task.repo))
-                cache[key] = _network(info), info["fork"], None
+                cache[key] = fork_network(info), info["fork"], None
             except (APIError, KeyError, ValueError) as exc:
                 cache[key] = None, None, str(exc)
         source, is_fork, reason = cache[key]
@@ -66,7 +66,7 @@ def plan_forks(tasks, api, org=DEFAULT_ORG):
         used.add(target_name.casefold())
         target = f"{org}/{target_name}"
         try:
-            state = _state(api, target, group["source"])
+            state = fork_state(api, target, group["source"])
         except (APIError, KeyError, ValueError) as exc:
             unavailable.extend(dict(t, source=group["source"], target=target, reason=str(exc)) for t in group["tasks"])
             continue
@@ -74,7 +74,7 @@ def plan_forks(tasks, api, org=DEFAULT_ORG):
     return dict(org=org, forks=forks, unavailable=unavailable)
 
 
-def _validated(plan, org):
+def validated_plan(plan, org):
     component(org)
     if plan["org"].casefold() != org.casefold():
         raise ValueError("Plan organisation does not match the requested organisation")
@@ -97,7 +97,7 @@ def fork_target(task, forks):
 
 
 def apply_forks(plan, api, *, org=DEFAULT_ORG, execute=False, clock=time.time, sleep=time.sleep, wait=120, interval=2):
-    forks = _validated(plan, org)
+    forks = validated_plan(plan, org)
     if execute and not api.authenticated:
         raise ValueError("Executing the plan requires an admin token or authenticated gh")
     if wait <= 0 or interval <= 0:
@@ -105,7 +105,7 @@ def apply_forks(plan, api, *, org=DEFAULT_ORG, execute=False, clock=time.time, s
     results = []
     for fork in forks:
         target, source = fork["target"], fork["source"]
-        state = _state(api, target, source) if execute else fork["state"]
+        state = fork_state(api, target, source) if execute else fork["state"]
         if state == "wrong_source":
             results.append(dict(target=target, action="blocked: wrong source"))
             continue
@@ -123,7 +123,7 @@ def apply_forks(plan, api, *, org=DEFAULT_ORG, execute=False, clock=time.time, s
                     if exc.status != 422:
                         raise
                 deadline = clock() + wait
-                while (state := _state(api, target, source, deadline=deadline)) == "missing":
+                while (state := fork_state(api, target, source, deadline=deadline)) == "missing":
                     if clock() >= deadline:
                         raise TimeoutError(f"Fork did not become available: {target}")
                     sleep(min(interval, deadline - clock()))
@@ -140,7 +140,7 @@ def apply_forks(plan, api, *, org=DEFAULT_ORG, execute=False, clock=time.time, s
 
 
 def check_forks(plan, api, org=DEFAULT_ORG):
-    forks = _validated(plan, org)
+    forks = validated_plan(plan, org)
 
     def lookup(path, key):
         try:
@@ -152,7 +152,7 @@ def check_forks(plan, api, org=DEFAULT_ORG):
     for fork in forks:
         target = fork["target"]
         try:
-            state = _state(api, target, fork["source"])
+            state = fork_state(api, target, fork["source"])
         except (APIError, ValueError, KeyError):
             state = "unknown"
         path = f"/repos/{target}/actions/"

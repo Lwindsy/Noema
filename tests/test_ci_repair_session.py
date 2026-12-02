@@ -11,7 +11,7 @@ from agents.ci.fix_flow import run_fix
 from agents.ci.fix_state import BUDGET_KEYS, Budget, FixState
 from agents.ci.repair_session import STATE_HEADING, SYSTEM_PROMPT, ContextLimits, RepairSession
 from agents.ci.repair_tools import RepairTools
-from agents.ci.workspace import _git
+from agents.ci.workspace import run_git
 from agents.pricing import estimate_cost
 from tests.mock_llm import MockLLM
 
@@ -39,10 +39,10 @@ def rows(path):
 @pytest.fixture
 def make_session(env, tmp_path, monkeypatch):
     repo = Path.cwd()
-    _git(repo, "init", "--template=")
-    _git(repo, "add", "-A")
-    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
-    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    run_git(repo, "init", "--template=")
+    run_git(repo, "add", "-A")
+    run_git(repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+    base = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     monkeypatch.setattr(builtins, "input", lambda *_: pytest.fail("unexpected interactive input"))
     monkeypatch.setenv("FIXTURE_REPAIR_KEY", KEY)
     monkeypatch.delenv("NOEMA_PRICE_IN", raising=False)
@@ -478,8 +478,8 @@ def test_worktree_patch_uses_and_cleans_scratch_parent(tmp_path, base, monkeypat
     repo.mkdir()
     parent = tmp_path / "state"
     parent.mkdir()
-    _git(repo, "init", "--template=")
-    _git(
+    run_git(repo, "init", "--template=")
+    run_git(
         repo,
         "-c",
         "user.name=Fixture",

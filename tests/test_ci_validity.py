@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agents.ci import cli, eval_forks, outer_loop, pilot, validity
+from agents.ci import cli, eval_forks, job_identity, outer_loop, pilot, validity
 from agents.ci.github_api import APIError, GitHubAPI
 from agents.ci.job_identity import job_name_candidates
 from agents.ci.tag_diagnostics import failed_tag_steps
@@ -394,7 +394,7 @@ def test_observe_validity_waits_for_terminal_workflow(
 ):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    monkeypatch.setattr(outer_loop, "_git", Mock())
+    monkeypatch.setattr(outer_loop, "run_git", Mock())
     monkeypatch.setattr(outer_loop, "_candidate", lambda *a: "c" * 40)
     monkeypatch.setattr(outer_loop, "_push", lambda *a: None)
     api = Mock()
@@ -573,7 +573,7 @@ def test_checkpoint_retries_only_after_confirming_publication(task, tmp_path, mo
     checkpoint = tmp_path / "attempt.json"
     monkeypatch.setattr(validity, "_checkout", checkouts)
     monkeypatch.setattr(validity.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-    monkeypatch.setattr(outer_loop, "_git", Mock())
+    monkeypatch.setattr(outer_loop, "run_git", Mock())
     monkeypatch.setattr(outer_loop, "_candidate", lambda *a: ("c" if not pushes else "d") * 40)
 
     def push(_scratch, _target, sha, branch, _token, validity_mode):
@@ -777,7 +777,7 @@ def test_routes_known_matrix_expressions_and_pins_ubuntu():
         "  fallback:\n    runs-on: ${{ matrix.config.os || 'ubuntu-latest' }}\n"
         "    strategy:\n      matrix:\n        include:\n          - config: {os: macos-15}\n"
     )
-    pinned, count = outer_loop._ensure_standard_runners(text, outer_loop.DEFAULT_RUNNER_MAP)
+    pinned, count = outer_loop._ensure_standard_runners(text, job_identity.DEFAULT_RUNNER_MAP)
     assert count == 2
     assert "matrix.os == 'ubuntu' && 'ubuntu-24.04'" in pinned
     assert "matrix.config.os || 'ubuntu-24.04'" in pinned
@@ -918,7 +918,7 @@ def test_validity_cli_runs_both_arms_with_explicit_test_access_and_resumes(task,
             return dict(verdict="timeout", jobs=None, message="private payload")
         return dict(verdict="passed", jobs=[_job("Test (ubuntu-24.04)", "success")])
 
-    monkeypatch.setattr(pilot, "_git", git)
+    monkeypatch.setattr(pilot, "run_git", git)
     monkeypatch.setattr(validity, "run_outer_loop", push)
     results, work = tmp_path / "results", tmp_path / "workspace"
     args = [

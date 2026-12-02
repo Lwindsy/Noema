@@ -25,15 +25,16 @@ from .github_api import (
     repository,
     role_token,
 )
+from .job_identity import DEFAULT_RUNNER_MAP, REPLAY_EVENT
 from .redact import redact_text
-from .workspace import WorkspaceError, _git, _remove_readonly, _transport_error
+from .workspace import WorkspaceError, is_transport_error, remove_readonly, run_git
+from .worktree_diff import quoted_git_path
 
 _ON = re.compile(r"""^(?:on|'on'|"on")[ \t]*:(?=[ \t\r\n#]|$)""")
 _USES = re.compile(r"""^\s*(?:-\s+)?(?:uses|'uses'|"uses")\s*:\s*(?:"([^"]+)"|'([^']+)'|([^#]+?))\s*(?:#.*)?$""")
 _BLOCK = re.compile(r"""^(\s*)(?:-\s+)?[^#:\n]+:\s*[|>][0-9+-]*\s*(?:#.*)?$""")
 _INFRA = ("cancelled", "timed_out", "startup_failure", "stale", "action_required")
 _ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
-DEFAULT_RUNNER_MAP = {"ubuntu-latest": "ubuntu-24.04"}
 _KEY = re.compile(r"""(?P<q>['"]?)(?P<key>[\w.-]+)(?P=q)\s*:\s*""")
 _MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}")
 
@@ -217,9 +218,6 @@ def rewrite_runners(text, runner_map):
     return text, len(edits), unresolved
 
 
-REPLAY_EVENT = "push"
-
-
 def rewrite_trigger(text: str) -> str:
     """Replace only the top-level event mapping, preserving external comments and line endings."""
     bom = "\ufeff" if text.startswith("\ufeff") else ""
@@ -356,11 +354,11 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
         return content
 
     rewritten = pin(rewrite_trigger(workflow_text))
-    _git(scratch, "init", "--template=", offline=True)
+    run_git(scratch, "init", "--template=", offline=True)
     private = scratch / ".git"
     # Borrow objects read-only. New objects, the index, refs and hooks all live in scratch.
     alternates = private / "objects/info/alternates"
-    alternates.write_text(_quoted_git_path(source / "objects") + "\n", encoding="utf-8", newline="\n")
+    alternates.write_text(quoted_git_path(source / "objects") + "\n", encoding="utf-8", newline="\n")
     if (source / "shallow").exists():
         # A pilot checkout may also have an unrelated shallow tip. Only the
         # failed commit's history is relevant to pushing and deepening this branch.
@@ -368,7 +366,7 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
         reachable = [
             tip
             for tip in tips
-            if not _git(
+            if not run_git(
                 workspace, "merge-base", "--is-ancestor", tip, task.failed_sha, ok=(0, 1), offline=True
             ).returncode
         ]
@@ -378,13 +376,13 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
         if p.is_file():
             shutil.copyfile(p, private / p.name)
     for key in ("core.filemode", "core.symlinks"):
-        value = _git(workspace, "config", "--local", "--bool", "--get", key, ok=(0, 1), offline=True)
+        value = run_git(workspace, "config", "--local", "--bool", "--get", key, ok=(0, 1), offline=True)
         if not value.returncode:
-            _git(scratch, "config", key, value.stdout.strip(), offline=True)
+            run_git(scratch, "config", key, value.stdout.strip(), offline=True)
     env = {"GIT_WORK_TREE": str(workspace), "GIT_DIR": str(private), "GIT_LITERAL_PATHSPECS": "1"}
 
     def git(*args, **kwargs):
-        return _git(scratch, *args, extra_env=env, offline=True, **kwargs)
+        return run_git(scratch, *args, extra_env=env, offline=True, **kwargs)
 
     if (private / "index").exists():
         # Retain tracked paths (including newly staged ones), but not stat-cache or
@@ -425,12 +423,6 @@ def _candidate(scratch, workspace, task, workflow_text, run_id, runner_map, runn
     ).stdout.strip()
 
 
-def _quoted_git_path(path: Path) -> str:
-    """Quote an absolute alternate object directory using Git's C-style syntax."""
-    value = path.as_posix().replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
-    return '"' + value + '"'
-
-
 def _remote_url(target):
     return f"https://github.com/{target}.git"
 
@@ -455,7 +447,7 @@ def _push(scratch, target, sha, branch, token, validity=False):
         "GIT_CONFIG_KEY_1": "http.followRedirects",
         "GIT_CONFIG_VALUE_1": "false",
     }
-    result = _git(
+    result = run_git(
         scratch,
         "push",
         "--porcelain",
@@ -495,7 +487,7 @@ def _push(scratch, target, sha, branch, token, validity=False):
         return "branch_exists"
     if "authentication failed" in output or "permission denied" in output or "returned error: 403" in output:
         return "authorization"
-    if validity and _transport_error(output):
+    if validity and is_transport_error(output):
         return "transport"
     return "remote_rejected"
 
@@ -505,8 +497,8 @@ def _history_url(task):
 
 
 def _deepen(scratch, task):
-    # _git constructs a fresh, anonymous environment. Only _push receives the auth header.
-    fetch = _git(
+    # run_git constructs a fresh, anonymous environment. Only _push receives the auth header.
+    fetch = run_git(
         scratch,
         "fetch",
         "--unshallow",
@@ -521,7 +513,7 @@ def _deepen(scratch, task):
     )
     return (
         fetch.returncode == 0
-        and _git(scratch, "rev-parse", "--is-shallow-repository", offline=True).stdout.strip() == "false"
+        and run_git(scratch, "rev-parse", "--is-shallow-repository", offline=True).stdout.strip() == "false"
     )
 
 
@@ -875,7 +867,7 @@ def _publish(
     scratch.mkdir()
     context = _repair_push_record.set(push_record) if validity is None else None
     try:
-        _git(scratch, "check-ref-format", "refs/heads/" + branch, offline=True)
+        run_git(scratch, "check-ref-format", "refs/heads/" + branch, offline=True)
         sha = _candidate(scratch, workspace, task, workflow, run_id, mapping, runner_stats, validity is not None)
         with push_lock if push_lock is not None else nullcontext():
             start = clock()
@@ -903,7 +895,7 @@ def _publish(
         if context is not None:
             _repair_push_record.reset(context)
         if os.name == "nt":
-            shutil.rmtree(scratch, onerror=_remove_readonly)
+            shutil.rmtree(scratch, onerror=remove_readonly)
         else:
             shutil.rmtree(scratch)
 

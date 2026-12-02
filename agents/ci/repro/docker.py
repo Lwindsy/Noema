@@ -67,7 +67,7 @@ def _client_env() -> dict[str, str]:
     return {k: os.environ[k] for k in os.environ if k.upper() in _CLIENT_VARS}
 
 
-def _control(*args: str, timeout: float = CONTROL_TIMEOUT, missing: tuple[str, ...] = ()) -> str:
+def docker_control(*args: str, timeout: float = CONTROL_TIMEOUT, missing: tuple[str, ...] = ()) -> str:
     try:
         result = subprocess.run(
             ["docker", *args], stdin=subprocess.DEVNULL, capture_output=True, env=_client_env(), timeout=timeout
@@ -84,25 +84,27 @@ def _control(*args: str, timeout: float = CONTROL_TIMEOUT, missing: tuple[str, .
     return result.stdout.decode("utf-8", "replace").strip()
 
 
-def _remove(container_id: str, *, discard_anonymous: bool = False) -> None:
+def remove_container(container_id: str, *, discard_anonymous: bool = False) -> None:
     flags = ("--volumes",) if discard_anonymous else ()
-    _control("rm", "--force", *flags, "--", container_id, missing=("no such container",))
+    docker_control("rm", "--force", *flags, "--", container_id, missing=("no such container",))
 
 
-def _ensure_image(image: str, pull_timeout: float) -> None:
-    if _control("image", "inspect", "--format", "{{.Id}}", "--", image, missing=("no such image:", "no such object:")):
+def ensure_image(image: str, pull_timeout: float) -> None:
+    if docker_control(
+        "image", "inspect", "--format", "{{.Id}}", "--", image, missing=("no such image:", "no such object:")
+    ):
         return
     try:
-        _control("pull", "--", image, timeout=pull_timeout)
+        docker_control("pull", "--", image, timeout=pull_timeout)
     except DockerError as exc:
         raise ImagePullError(f"Could not pull Docker image {image}: {exc}") from exc
 
 
 def _remove_labeled(*filters: str) -> None:
     options = [arg for label in filters for arg in ("--filter", f"label={label}")]
-    ids = _control("ps", "--all", "--quiet", "--no-trunc", *options)
+    ids = docker_control("ps", "--all", "--quiet", "--no-trunc", *options)
     for container_id in ids.splitlines():
-        _remove(container_id)
+        remove_container(container_id)
 
 
 def cleanup_labeled() -> None:
@@ -110,13 +112,13 @@ def cleanup_labeled() -> None:
     _remove_labeled(CONTAINER_LABEL)
 
 
-def _slug(text: str) -> str:
+def container_slug(text: str) -> str:
     return re.sub(r"[^a-z0-9_.-]+", "-", text.lower()).strip("._-")[:48] or "task"
 
 
 def cache_volume(repo: str) -> str:
     digest = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:20]
-    return f"noema-ci-pip-{_slug(repo)}-{digest}"
+    return f"noema-ci-pip-{container_slug(repo)}-{digest}"
 
 
 def _bind_mount(path: Path) -> str:
@@ -200,10 +202,10 @@ class DockerBackend(ReproBackend):
         image = self.image or (task.env or {}).get("image") or DEFAULT_IMAGE
         if not isinstance(image, str) or image.startswith("-") or "://" in image or any(c.isspace() for c in image):
             raise ValueError("Invalid container image")
-        _ensure_image(image, self.pull_timeout)
+        ensure_image(image, self.pull_timeout)
         user = _host_user()
         instance = uuid4().hex
-        name = f"noema-ci-{_slug(task.id)}-{instance}"
+        name = f"noema-ci-{container_slug(task.id)}-{instance}"
         # Explicit empty values suppress proxy credentials injected by Docker CLI config.
         proxy_flags = []
         for proxy in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"):
@@ -256,22 +258,22 @@ class DockerBackend(ReproBackend):
             "exec tail -f /dev/null",
         )
         try:
-            container_id = _control(*create)
+            container_id = docker_control(*create)
         except _ControlTimeout:
             _remove_labeled(CONTAINER_LABEL, instance_label)
             raise
         env = Env(task.id, container_id, checkout, image)
         try:
-            mounts = json.loads(_control("inspect", "--format", "{{json .Mounts}}", container_id))
+            mounts = json.loads(docker_control("inspect", "--format", "{{json .Mounts}}", container_id))
             if sorted((m["Type"], m["Destination"]) for m in mounts) != [("bind", WORKDIR), ("volume", CACHE_DIR)]:
                 raise DockerError("Image declares extra mounts outside the checkout and dependency cache")
-            _control("start", container_id)
+            docker_control("start", container_id)
             if user != "0:0":
-                _control("exec", "--user", "0:0", "--workdir", "/", container_id, "/bin/chown", user, CACHE_DIR)
+                docker_control("exec", "--user", "0:0", "--workdir", "/", container_id, "/bin/chown", user, CACHE_DIR)
         except BaseException:
             # Docker may have created anonymous volumes declared by a rejected image.
             # rm --volumes removes only anonymous volumes, leaving the named cache intact.
-            _remove(container_id, discard_anonymous=True)
+            remove_container(container_id, discard_anonymous=True)
             raise
         if self.network == "setup":
             with self._lock:
@@ -285,7 +287,7 @@ class DockerBackend(ReproBackend):
         if cid not in self._connected:
             raise DockerError("Setup container unavailable or network transition incomplete")
         if self._connected[cid] is None:
-            networks = json.loads(_control("inspect", "--format", "{{json .NetworkSettings.Networks}}", cid))
+            networks = json.loads(docker_control("inspect", "--format", "{{json .NetworkSettings.Networks}}", cid))
             if set(networks) - {"bridge", "none"}:
                 raise DockerError("Unexpected container network")
             self._connected[cid] = "bridge" in networks
@@ -299,7 +301,7 @@ class DockerBackend(ReproBackend):
                 cid = env.container_id
                 # If the switch is interrupted, allow cleanup but no further commands.
                 del self._connected[cid]
-                _control("network", "connect" if connected else "disconnect", "bridge", cid)
+                docker_control("network", "connect" if connected else "disconnect", "bridge", cid)
                 self._connected[cid] = connected
 
     def online(self, env):
@@ -368,7 +370,7 @@ class DockerBackend(ReproBackend):
             proc.wait(timeout=CONTROL_TIMEOUT)
             if self.network == "setup":
                 self._connected[env.container_id] = None
-            _control("restart", "--time", "0", env.container_id)
+            docker_control("restart", "--time", "0", env.container_id)
 
         try:
             try:
@@ -383,7 +385,7 @@ class DockerBackend(ReproBackend):
             finally:
                 if owner != "0:0":
                     # Change link ownership without following targets outside the checkout.
-                    _control(
+                    docker_control(
                         "exec", "--user", "0:0", "--workdir", "/", env.container_id, "/bin/chown", "-hR", owner, WORKDIR
                     )
         except BaseException:
@@ -392,7 +394,7 @@ class DockerBackend(ReproBackend):
                     proc.kill()
                     proc.wait(timeout=CONTROL_TIMEOUT)
             finally:
-                _remove(env.container_id)
+                remove_container(env.container_id)
             raise
         finally:
             reader.join(timeout=CONTROL_TIMEOUT)
@@ -405,5 +407,5 @@ class DockerBackend(ReproBackend):
 
     def cleanup(self, env: Env) -> None:
         with self._lock:
-            _remove(env.container_id)
+            remove_container(env.container_id)
             self._connected.pop(env.container_id, None)

@@ -8,7 +8,7 @@ from string import Formatter
 UNKNOWN, _TRUTHY, _FALSY = object(), object(), object()
 _UNRESOLVED = (UNKNOWN, _TRUTHY, _FALSY)
 _NUMBER = r"-?(?:0[xX][0-9a-fA-F]+|(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-_TOKEN = re.compile(r"'(?:[^']|'')*'|" + _NUMBER + r"|[a-zA-Z_][\w-]*|&&|\|\||==|!=|<=|>=|[<>!.,()[\]]|\S")
+EXPRESSION_TOKEN = re.compile(r"'(?:[^']|'')*'|" + _NUMBER + r"|[a-zA-Z_][\w-]*|&&|\|\||==|!=|<=|>=|[<>!.,()[\]]|\S")
 _COMPARE = {
     "==": operator.eq,
     "!=": operator.ne,
@@ -148,7 +148,7 @@ def _function(name, args, before_failure):
 
 
 def evaluate(text, contexts, *, before_failure=False):
-    tokens = iter(_TOKEN.findall(text))
+    tokens = iter(EXPRESSION_TOKEN.findall(text))
     token = next(tokens, "")
 
     def take(expected=None):

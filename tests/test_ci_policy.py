@@ -7,7 +7,7 @@ import pytest
 from agents.ci import cli
 from agents.ci.adapters import get_adapter, python_policy
 from agents.ci.policy import check_policy
-from agents.ci.workspace import _git
+from agents.ci.workspace import run_git
 
 adapter = get_adapter("python")
 
@@ -19,8 +19,8 @@ def write(repo, name, text):
 
 
 def commit(repo):
-    _git(repo, "add", "-A")
-    _git(
+    run_git(repo, "add", "-A")
+    run_git(
         repo,
         "-c",
         "user.name=Fixture",
@@ -31,13 +31,13 @@ def commit(repo):
         "-m",
         "base",
     )
-    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+    return run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
 @pytest.fixture
 def repo(tmp_path):
-    _git(tmp_path, "init", "--template=")
-    _git(tmp_path, "config", "core.autocrlf", "false")
+    run_git(tmp_path, "init", "--template=")
+    run_git(tmp_path, "config", "core.autocrlf", "false")
     return tmp_path
 
 
@@ -46,9 +46,9 @@ def rules(result):
 
 
 def snapshot(repo):
-    status = _git(repo, "--no-optional-locks", "status", "--porcelain=v2", "-z", binary=True).stdout
+    status = run_git(repo, "--no-optional-locks", "status", "--porcelain=v2", "-z", binary=True).stdout
     files = {p.relative_to(repo): hashlib.sha256(p.read_bytes()).digest() for p in repo.rglob("*") if p.is_file()}
-    return _git(repo, "rev-parse", "HEAD").stdout, status, files
+    return run_git(repo, "rev-parse", "HEAD").stdout, status, files
 
 
 def test_snapshot_sees_index_worktree_and_untracked_without_mutation(repo):
@@ -58,7 +58,7 @@ def test_snapshot_sees_index_worktree_and_untracked_without_mutation(repo):
     assert check_policy(repo, base, adapter) == dict(verdict="pass", findings=[], changed_files=[])
     write(repo, "src/main.py", "x = 1  # noqa: E501\n")
     write(repo, ".github/workflows/check.yml", "name: example\n")
-    _git(repo, "add", ".github/workflows/check.yml")
+    run_git(repo, "add", ".github/workflows/check.yml")
     write(repo, "tests/test_\u732b file.py", "import pytest\n@pytest.mark.xfail\ndef test_x(): pass\n")
     write(repo, "ignored.py", "pytest.skip()\n")
     before = snapshot(repo)
@@ -87,7 +87,7 @@ def test_staged_file_can_differ_from_its_final_worktree_contents(repo):
     base = commit(repo)
     write(repo, ".gitignore", "kept.py\n")
     write(repo, "kept.py", "x = 1\n")
-    _git(repo, "add", "-f", "kept.py")
+    run_git(repo, "add", "-f", "kept.py")
     write(repo, "kept.py", "pytest.skip('intentional')\n")
     result = check_policy(repo, base, adapter)
     assert rules(result) == [("skip-added", "kept.py")]
@@ -98,10 +98,10 @@ def test_source_encoding_and_configured_filters(repo):
     (repo / "test_reader.py").write_bytes(source)
     write(repo, ".gitattributes", "*.py filter=fixture\n")
     base = commit(repo)
-    _git(repo, "update-index", "--assume-unchanged", "test_reader.py")
+    run_git(repo, "update-index", "--assume-unchanged", "test_reader.py")
     # A configured external clean filter must never run during policy inspection.
-    _git(repo, "config", "filter.fixture.clean", "false")
-    _git(repo, "config", "filter.fixture.required", "true")
+    run_git(repo, "config", "filter.fixture.clean", "false")
+    run_git(repo, "config", "filter.fixture.required", "true")
     (repo / "test_reader.py").write_bytes(source.replace(b"test_read", b"helper"))
     assert rules(check_policy(repo, base, adapter)) == [
         ("test-case-deleted", "test_reader.py"),
