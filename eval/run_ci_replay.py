@@ -88,11 +88,11 @@ def run_one(task, config, root, out, work_root, *, url=None):
         except OSError:
             errors.append("Worker workspace cleanup failed.")
     if status != "ok":
-        if "skills" in config and (saved := existing_result(directory)) is not None:
-            return saved
-        result = initial_result(task.id, config["arm"], config["repair"]["model"])
-        result["reason"] = reason or f"Worker {status}. See worker.log."
-        return finish_result(result, directory, start, errors)
+        result = existing_result(directory) if "skills" in config else None
+        if result is None:
+            result = initial_result(task.id, config["arm"], config["repair"]["model"])
+            result["reason"] = reason or f"Worker {status}. See worker.log."
+            return finish_result(result, directory, start, errors)
     if errors:
         result["cleanup_errors"].extend(errors)
         save(directory / "result.json", result)
@@ -103,9 +103,15 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _skill_config(config, directory):
-    skills = config["skills"]
-    return config | dict(skills=skills | dict(base_run=str((Path(directory) / skills["base_run"]).resolve())))
+def _runtime_config(config, directory):
+    directory = Path(directory)
+    if config["outer"]["kind"] == "github":
+        outer = config["outer"]
+        config = config | dict(outer=outer | dict(forks_plan=str((directory / outer["forks_plan"]).resolve())))
+    if "skills" in config:
+        skills = config["skills"]
+        config = config | dict(skills=skills | dict(base_run=str((directory / skills["base_run"]).resolve())))
+    return config
 
 
 def _check_base(config, identity, commit):
@@ -113,13 +119,15 @@ def _check_base(config, identity, commit):
     run = _read_json(base / "run.json")
     ignored = {"run_name", "arm", "skills", "workers", "total_cost_usd"}
     comparable = lambda c: {k: v for k, v in c.items() if k not in ignored}
-    if (run["config"]["arm"] != "no-skill" or comparable(run["config"]) != comparable(config)
+    if (run["config"]["arm"] != "no-skill" or comparable(run["config"]) != comparable(identity["config"])
             or not commit or run.get("git_commit") != commit or run.get("stop_reason") != "complete"
             or any(run.get(k) != identity[k] for k in ("task_ids", "manifest_sha256"))):
         raise ValueError("Incompatible or unfinished no-skill base run")
     for tid in identity["task_ids"]:
         r = existing_result(_artifact(base, "tasks", tid, ""))
-        if not r or r.get("task_id") != tid or r.get("arm") != "no-skill" or not r.get("verdict"):
+        if (not r or r.get("task_id") != tid or r.get("arm") != "no-skill"
+                or r.get("verdict") not in {"fixed", "rejected", "gave_up", "budget_exceeded", "error"}
+                or run["tasks"].get(tid) != r["verdict"]):
             raise ValueError(f"Missing or incompatible base result for {tid}")
 
 
@@ -149,7 +157,7 @@ def replay(config_path, root, out, work_root):
         # Workers resolve configuration paths in the same context as the original invocation.
         record.setdefault("config_directory", str(Path(config_path).resolve().parent))
         if "skills" in config:
-            config = _skill_config(config, record["config_directory"])
+            config = _runtime_config(config, record["config_directory"])
             commit = _git_commit()
             if record["git_commit"] != commit:
                 raise ValueError("Cannot resume a skill arm with different code")
@@ -278,11 +286,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.action == "worker":
         record = _read_json(args.out / "run.json")
-        config = validate_config(record["config"])
-        if "skills" in config:
-            config = _skill_config(config, record["config_directory"])
-        if config["outer"]["kind"] == "github":
-            config["outer"]["forks_plan"] = str(Path(record["config_directory"]) / config["outer"]["forks_plan"])
+        config = _runtime_config(validate_config(record["config"]), record["config_directory"])
         tasks = read_tasks(_artifact(args.import_dir, "tasks", config["split"], ".jsonl"))
         task = next(t for t in tasks if t.id == args.task)
         run_task(task, config, _artifact(args.out, "tasks", task.id, ""), args.workspace_root,

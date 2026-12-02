@@ -14,11 +14,11 @@ from agents.ci.skill_store import SkillStore
 from agents.ci.task import write_tasks
 from agents.pricing import estimate_cost
 from eval import run_ci_replay as replay
-from tests.test_ci_task_runner import configuration
+from tests.test_ci_task_runner import configuration, local_task
 from tests.test_ci_workspace import task as make_task
 
 
-SKILLS = dict(base_run="base", top_k=5, max_selected=2, max_chars=2000, promote_after=1, retire_after=3)
+SKILLS = dict(base_run="base", top_k=5, max_selected=2, max_chars=2000, promote_after=1, retire_after=1)
 
 
 def config(arm="no-skill"):
@@ -60,6 +60,10 @@ def test_skill_query_uses_repair_transport_and_pricing(env, protocol, monkeypatc
     usage = arms._call(role, str, probe)
     assert server.side_queries == 1 and usage["input_tokens"] == 7777 and usage["output_tokens"] == 333
     assert usage["cost_usd"] == pytest.approx(estimate_cost(role["model"], 7777, 333)[0])
+    monkeypatch.setenv("FIXTURE_KEY", "")
+    with pytest.raises(ValueError, match="configured repair credential"):
+        arms._call(role, str, probe)
+    assert server.side_queries == 1
 
 
 @pytest.fixture
@@ -76,7 +80,7 @@ def trial(tmp_path, monkeypatch):
         write_log_snapshot(imported / t.log_snapshot, [("build", "failure")])
     write_tasks(imported / "tasks/dev.jsonl", reversed(tasks))
     by_id = {t.id: t for t in tasks}
-    repaired, retrieved, models = [], [], []
+    repaired, retrieved, models, prepared = [], [], [], []
     monkeypatch.setattr(replay, "_git_commit", lambda: "fixture-commit")
     monkeypatch.setenv("FIXTURE_KEY", "local-test-key")
     monkeypatch.setattr(runner, "checkout_workspace", lambda *a, **kw: None)
@@ -88,6 +92,11 @@ def trial(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runner, "build_dossier", dossier)
     monkeypatch.setattr(runner, "_outer", lambda *a: lambda *b: dict(status="pass"))
+    prepare = runner.LocalEnvironment.prepare
+    def track_prepare(local, t, *args, **kwargs):
+        prepared.append(t.id)
+        return prepare(local, t, *args, **kwargs)
+    monkeypatch.setattr(runner.LocalEnvironment, "prepare", track_prepare)
 
     def repair(task, arm, model, state, session, out_dir, **kwargs):
         repaired.append((arm, task))
@@ -95,14 +104,25 @@ def trial(tmp_path, monkeypatch):
         if arm == "no-skill":
             assert session.skills_text is None and session.tools.skill_lookup is None
             assert "query_skill" not in {d["name"] for d in session.tools.definitions()}
+            assert session.tools.definitions() == runner.RepairTools(session.workspace, state, None, None).definitions()
         else:
             assert session.skills_text and session.tools.skill_lookup
-            assert "Fix" in session.tools.skill_lookup(session.skills_text.splitlines()[0][2:])
+            name = session.skills_text.splitlines()[0][2:]
+            assert session.tools.skills_injected == {name}
+            assert "Fix" in session.tools.skill_lookup(name)
+            assert "skills_used" in session.tools._schemas["finish"]["input_schema"]["properties"]
         r = initial_result(task, arm, model, state.triage)
-        r.update(verdict="error" if task == "sample-04" else "fixed", finish_called=True,
-                 skills_used=[] if arm == "no-skill" else [session.skills_text.splitlines()[0][2:]])
+        r["verdict"] = "error" if task in ("sample-04", "sample-09") else "fixed"
+        if arm != "no-skill" and task == "sample-06":
+            r["verdict"] = "budget_exceeded"
+        else:
+            state.record_hypothesis(f"{arm} {task}", ["log"], "pytest", ["source.py"])
+            declaration = dict(skills_used=[name]) if arm != "no-skill" else {}
+            session.tools.execute("finish", dict(outcome="submit", summary="fixture", **declaration))
+            r.update(finish_called=True, skills_used=session.tools.declared_skills)
         r["usage"]["repair"]["cost_usd"] = r["usage"]["cost_usd"] = 0.1
         if r["verdict"] == "fixed":
+            state.confirm_hypothesis()
             (out_dir / "patch.diff").write_text(f"patch from {arm} {task}", encoding="utf-8")
             r["patch"] = "patch.diff"
         return r
@@ -128,9 +148,10 @@ def trial(tmp_path, monkeypatch):
             data = json.loads(user)
             models.append((system, data))
             if system == SELECTION_PROMPT:
-                return json.dumps([] if data["failure_summary"] == "sample-08" else [data["candidates"][0]["name"]])
+                return json.dumps([] if data["failure_summary"] in ("sample-02", "sample-08") else [data["candidates"][0]["name"]])
             if system == EXTRACTOR:
                 assert data["patch"].endswith(data["primary_error"])
+                assert data["patch"] == "patch from " + data["hypotheses"][0]["hypothesis"]
                 return json.dumps({"skills": [draft]})
             assert system == MAINTAINER
             return json.dumps(dict(action="merge", target_skill=data["existing_skills"][0]["name"], merged=draft))
@@ -138,11 +159,6 @@ def trial(tmp_path, monkeypatch):
                               usage_snapshot=lambda: dict(output_tokens=2*count, cost_usd=.01*count)))
 
     monkeypatch.setattr(arms, "_call", call)
-    def lifecycle(store, task, config, result):
-        for name in result["skills_injected"]:
-            skill = store.get(name)
-            store.update(name, status="active", stats={"retrieved": skill.stats["retrieved"] + 1})
-    monkeypatch.setattr(arms, "_lifecycle", lifecycle)
     def one(t, cfg, root, out, work_root):
         return runner.run_task(t, cfg, out/"tasks"/t.id, work_root, import_dir=root, defer_skill_updates=True)
     monkeypatch.setattr(replay, "run_one", one)
@@ -151,11 +167,12 @@ def trial(tmp_path, monkeypatch):
         path = tmp_path / f"{arm}.json"
         runner.save(path, config(arm) | updates)
         return replay.replay(path, imported, tmp_path / ("base" if arm == "no-skill" else arm), work)
-    return tasks, run, repaired, retrieved, models
+    return tasks, run, repaired, retrieved, models, prepared
 
 
 def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
-    tasks, run, repaired, retrieved, models = trial
+    tasks, run, repaired, retrieved, models, prepared = trial
+    by_task = {t.id: t for t in tasks}
     run("no-skill")
     assert not retrieved and not models and not (tmp_path/"base/skills").exists()
     assert not (tmp_path/"base/skill_events.jsonl").exists()
@@ -167,6 +184,7 @@ def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
 
     for arm in ("repo-skill", "layered-skill"):
         out = tmp_path/arm
+        start_calls, start_envs = len(models), len(prepared)
         if arm == "layered-skill":
             prepare = arms._prepare_update
             def stop_before_update(t, *args):
@@ -197,20 +215,30 @@ def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
             assert r["usage"]["cost_usd"] == pytest.approx(.1 + r["usage"]["skills"]["cost_usd"])
             if not r["skills_injected"]:
                 assert r["shared_from"] == "no-skill" and (arm, t.id) not in repaired
-                assert r["verdict"] == row("base", t)["verdict"] and r["ci_passes"] == row("base", t)["ci_passes"]
+                for key, value in row("base", t).items():
+                    if key not in {"usage", "arm", "shared_from"}:
+                        assert r[key] == value
             else:
                 assert r["shared_from"] is None and repaired.count((arm, t.id)) == 1
         assert row(arm, tasks[3])["shared_from"] == row(arm, tasks[4])["shared_from"] == "no-skill"
         assert bool(row(arm, tasks[5])["skills_injected"]) == (arm == "layered-skill")
-        assert row(arm, tasks[8])["shared_from"] == "no-skill" and row(arm, tasks[8])["selection_usage"]["cost_usd"] > 0
+        assert row(arm, tasks[2])["shared_from"] == "no-skill" and row(arm, tasks[2])["selection_usage"]["cost_usd"] > 0
         events = [json.loads(line) for line in (out/"skill_events.jsonl").read_bytes().splitlines()]
         assert [e["task_id"] for e in events if e["event"] == "retrieve"] == [t.id for t in tasks]
         assert any(e["event"] == "global" for e in events) == (arm == "layered-skill")
+        assert [e["task_id"] for e in events if e["event"] == "retire"] == [tasks[6].id]
+        assert row(arm, tasks[6])["skills_used"] == [] and not row(arm, tasks[6])["finish_called"]
         skills = SkillStore(out/"skills", arm == "layered-skill").list_all()
         provenance = [p["task_id"] for s in skills for p in s.provenance]
-        assert len(provenance) == len(set(provenance)) == 10
+        assert sorted(provenance) == sorted(t.id for t in tasks if row(arm, t)["verdict"] == "fixed")
         for s in skills:
             assert s.stats["retrieved"] == sum(s.name in row(arm, t)["skills_injected"] for t in tasks)
+        assert prepared[start_envs:] == [t.id for t in tasks if row(arm, t)["skills_injected"]]
+        for system, data in models[start_calls:]:
+            if system == EXTRACTOR:
+                tid = data["primary_error"]
+                source = row(arm, by_task[tid])["shared_from"] or arm
+                assert data["patch"] == f"patch from {source} {tid}"
         previous = (len(repaired), len(models), (out/"skill_events.jsonl").read_bytes())
         run(arm)
         assert previous == (len(repaired), len(models), (out/"skill_events.jsonl").read_bytes())
@@ -219,7 +247,7 @@ def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("field", ["git_commit", "manifest_sha256", "task_ids", "config", "missing_result"])
 def test_incompatible_base_is_rejected_before_task_work(trial, tmp_path, field):
-    tasks, run, repaired, retrieved, models = trial
+    tasks, run, repaired, retrieved, models, _ = trial
     run("no-skill")
     path = tmp_path/"base/run.json"
     data = arms.read(path)
@@ -233,3 +261,35 @@ def test_incompatible_base_is_rejected_before_task_work(trial, tmp_path, field):
     with pytest.raises(ValueError, match="base"):
         run("repo-skill")
     assert not retrieved and not models and len(repaired) == len(tasks)
+
+
+def test_worker_resolves_relative_base_and_shares_triage_result(tmp_path, monkeypatch):
+    imported = tmp_path / "import"
+    imported.mkdir()
+    task, url = local_task(imported)
+    write_tasks(imported / "tasks/dev.jsonl", [task])
+    real_one = replay.run_one
+    monkeypatch.setattr(replay, "run_one", lambda *args: real_one(*args, url=url))
+    monkeypatch.setattr(replay, "_git_commit", lambda: "fixture-commit")
+    for arm, directory in [("no-skill", "base"), ("repo-skill", "repo-skill")]:
+        path = tmp_path / "config.json"
+        runner.save(path, config(arm) | {"triage_gate": "enforce"})
+        out = tmp_path / directory
+        replay.replay(path, imported, out, tmp_path / "work")
+        result = arms.read(out / "tasks" / task.id / "result.json")
+        assert result["verdict"] == "gave_up" and result["model_calls"] == 0
+    assert result["skill_updates_complete"] and result["shared_from"] == "no-skill"
+    assert result["selection_reason"] == "triage_blocked"
+
+
+def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path, monkeypatch):
+    tasks, run, *_ = trial
+    run("no-skill")
+    monkeypatch.setattr(arms, "skill_repo", lambda t, cfg: "project/ab" if t.repo in ("org/a", "org/b") else t.repo)
+    run("repo-skill")
+    out = tmp_path / "repo-skill"
+    assert arms.read(out / "tasks" / tasks[3].id / "result.json")["skills_injected"] == ["fix-import"]
+    skill = SkillStore(out / "skills", False).get("fix-import")
+    assert skill.repo == "project/ab" and skill.helped_repos == ["project/ab"]
+    events = [json.loads(line) for line in (out / "skill_events.jsonl").read_bytes().splitlines()]
+    assert all(e["repo"] == "project/ab" for e in events if e["task_id"] == tasks[3].id)

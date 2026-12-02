@@ -1,7 +1,7 @@
 """Chronological skill selection and recoverable post-repair updates for one replay arm."""
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ from .fix_flow import _usage
 from .fix_state import _write
 from .pilot import _artifact
 from .skill_learn import _gate as learning_gate, learn_skill
+from .skill_lifecycle import update_lifecycle
 from .skill_retrieve import retrieve_skills
 from .skill_store import Skill, SkillStore
 
@@ -25,6 +26,11 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def skill_repo(task, config):
+    """Repository identity for skill evidence. Checkout and outer CI use the original task."""
+    return task.repo
+
+
 def _call(role, clean, operation, *args, **kwargs):
     """Use a separate, lazily opened repair-role transport and meter for each skill step."""
     agent = None
@@ -33,7 +39,10 @@ def _call(role, clean, operation, *args, **kwargs):
         nonlocal agent
         if agent is None:
             openai = role["protocol"] == "openai"
-            agent = Agent(model=role["model"], api_key=os.environ[role["api_key_env"]],
+            key = os.getenv(role["api_key_env"])
+            if not key:
+                raise ValueError("Missing configured repair credential")
+            agent = Agent(model=role["model"], api_key=key,
                           api_base=role["api_base"] if openai else None,
                           anthropic_base_url=None if openai else role["api_base"],
                           reasoning_effort=role.get("reasoning_effort"), custom_system_prompt=system,
@@ -60,6 +69,10 @@ def _records(store):
     return {s.name: asdict(s) for s in store.list_all()}
 
 
+def _store(run, config):
+    return SkillStore(_artifact(run, "", "skills", ""), config["arm"] == "layered-skill")
+
+
 def _materialize(store, records):
     for fields in records.values():
         store._save(Skill(**fields))
@@ -67,7 +80,7 @@ def _materialize(store, records):
 
 def select(task, config, out, dossier, clean):
     run = out.parent.parent
-    store = SkillStore(run / "skills", config["arm"] == "layered-skill")
+    store = _store(run, config)
     # Equal-time failures see the same pre-cohort bodies, counters and visibility.
     clock = run / ".skill-view.json"
     view = read(clock) if clock.exists() else {}
@@ -79,7 +92,7 @@ def select(task, config, out, dossier, clean):
             save(clock, dict(failed_at=task.failed_at, skills=_records(store)))
         error = primary_error(dossier.get("errors", [])) or {}
         options = {k: config["skills"][k] for k in ("top_k", "max_selected", "max_chars")}
-        found = _call(config["repair"], clean, retrieve_skills, store, task.repo, task.failed_at,
+        found = _call(config["repair"], clean, retrieve_skills, store, skill_repo(task, config), task.failed_at,
                       dossier.get("signature") or "", dossier.get("variables", []), error.get("message", ""), **options)
     save(out / "skill_selection.json", dict(skill_candidates=found.candidates, skills_injected=found.skills_injected,
                                            selection_reason=found.reason, selection_usage=found.usage))
@@ -106,10 +119,6 @@ def checkpoint(result, out):
     return result
 
 
-def _lifecycle(store, task, config, result):
-    raise NotImplementedError("Pending integration of task 30")
-
-
 def _transitions(before, after):
     events = []
     for name, skill in after.items():
@@ -121,8 +130,9 @@ def _transitions(before, after):
 
 
 def _prepare_update(task, config, out, result, store, clean):
+    task = replace(task, repo=skill_repo(task, config))
     names = result["skills_injected"]
-    events = [dict(event="retrieve", candidates=result.get("skill_candidates", []), reason=result.get("selection_reason")),
+    events = [dict(event="retrieve", candidates=result.get("skill_candidates", []), reason=result.get("selection_reason", "not_run")),
               dict(event="inject", skills=names, skills_used=result.get("skills_used", []),
                    finish_called=result.get("finish_called"), verdict=result["verdict"])]
     before = _records(store)
@@ -131,7 +141,10 @@ def _prepare_update(task, config, out, result, store, clean):
         _materialize(stage, before)
         used = before
         if names:
-            _lifecycle(stage, task, config, result)
+            settings = config["skills"]
+            declared = result["skills_used"] if result["finish_called"] else None
+            update_lifecycle(stage, names, declared, result["verdict"], task.repo, task.failed_at,
+                             promote_after=settings["promote_after"], retire_after=settings["retire_after"])
             used = _records(stage)
             events.extend(_transitions(before, used))
         source = (_artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "")
@@ -160,7 +173,7 @@ def complete(task, config, out, clean):
     if result["skill_updates_complete"]:
         return result
     run = out.parent.parent
-    store = SkillStore(run / "skills", config["arm"] == "layered-skill")
+    store = _store(run, config)
     journal = out / "skill_update.json"
     if not journal.exists():
         save(journal, _prepare_update(task, config, out, result, store, clean))

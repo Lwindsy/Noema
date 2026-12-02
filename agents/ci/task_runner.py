@@ -127,6 +127,10 @@ def finish_result(result, out, start, cleanup):
                     cleanup.append("Incomplete trace accounting.")
                     break
                 calls += event["event"] == "model_call"
+                if event["event"] == "tool_call" and event.get("name") == "finish" and event.get("ok"):
+                    result["finish_called"] = True
+                    if isinstance(event.get("skills_used"), list):
+                        result["skills_used"] = event["skills_used"]
                 if event["event"] == "flow_round_start":
                     result["rounds"] = max(result["rounds"], event["round"])
                 if event.get("price_known") is False and event.get("model"):
@@ -154,9 +158,12 @@ def finish_result(result, out, start, cleanup):
 def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url=None, read_tests=None,
              container_tag=None, defer_skill_updates=False):
     """Run one validated configuration. Snapshot paths are relative to the import directory."""
+    out = Path(out_dir).resolve()
+    if "skills" in config and out != _artifact(out.parent.parent, "tasks", task.id, ""):
+        raise ValueError("Skill task results must use the run's tasks/<id> directory")
     result = _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_tests, container_tag)
     if "skills" in config and not defer_skill_updates and not result["skill_updates_complete"]:
-        return replay_skills.complete(task, config, Path(out_dir).resolve(), credential_cleaner(config))
+        return replay_skills.complete(task, config, out, credential_cleaner(config))
     return result
 
 
@@ -188,14 +195,17 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
         dossier = clean_fields(build_dossier(task, segments, work), clean)
         diagnosis = triage(dossier, read_tests=read_tests if config.get("triage") else None)
         result["triage"] = diagnosis
+        blocked = config["triage_gate"] == "enforce" and route(diagnosis["category"], online=False) != "repair"
         found = None
         if "skills" in config:
-            found = replay_skills.select(task, config, out, dossier, clean)
-            if not found.skills_injected:
+            found = None if blocked else replay_skills.select(task, config, out, dossier, clean)
+            if found is None or not found.skills_injected:
                 source = _artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "")
                 shared = replay_skills.read(source / "result.json")
+                if blocked:
+                    shared["selection_reason"] = "triage_blocked"
                 return replay_skills.checkpoint(shared | dict(arm=config["arm"], shared_from="no-skill"), out)
-        if config["triage_gate"] == "enforce" and route(diagnosis["category"], online=False) != "repair":
+        if blocked:
             result.update(verdict="gave_up", reason=f"{diagnosis['category']}: {diagnosis['reason']}",
                           triage_blocked=True)
         else:
@@ -207,7 +217,8 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
             trace = out / "trace.jsonl"
             budget = Budget(config["budget"])
             tools = RepairTools(work, state, local.backend, local.env, test_runner=local.tests if local.env else None,
-                                clean_output=clean, skill_lookup=found.skill_lookup if found else None)
+                                clean_output=clean, skill_lookup=found.skill_lookup if found else None,
+                                skills_injected=found.skills_injected if found else ())
             session = RepairSession(state=state, workspace=work, base=task.failed_sha, budget=budget,
                                     tools=tools, local_environment=local.prompt(), trace_path=trace,
                                     skills_text=found.skills_text if found else None, **config["repair"])
