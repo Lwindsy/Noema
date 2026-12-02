@@ -4,6 +4,8 @@ Noema is a general-purpose **agent runtime** implemented in Python. It provides 
 
 The project focuses on the **agent harness**. The model handles reasoning and proposes tool calls, while the runtime checks permissions, executes tools, feeds results back to the model, compacts context, and retains reusable experience. Noema is designed for studying how agents work and for building personal assistants, project analysis tools, and domain-specific agents.
 
+> The CI repair agent built on this runtime lives in its own repository: [Lwindsy/Noema-CI](https://github.com/Lwindsy/Noema-CI).
+
 ## Highlights
 
 - **General-purpose agent runtime**: coordinates models, tools, permissions, context, memory, skills, and external extensions.
