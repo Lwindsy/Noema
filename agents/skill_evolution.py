@@ -28,7 +28,7 @@ def get_evolution_dir() -> Path:
 
 
 # Use UTC event timestamps consistently for audits across machines.
-def _utc_now() -> str:
+def utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
@@ -45,7 +45,7 @@ def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
 
 
 # Read an aggregate index, using the caller's default if it is missing or corrupt.
-def _read_json(path: Path, default: Any) -> Any:
+def read_json(path: Path, default: Any) -> Any:
     if not path.is_file():
         return default
     try:
@@ -55,7 +55,7 @@ def _read_json(path: Path, default: Any) -> Any:
 
 
 # Rewrite the aggregate index with Chinese preserved, unlike the append-only JSONL event log.
-def _write_json(path: Path, value: Any) -> None:
+def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -107,7 +107,7 @@ def record_skill_invocation(
 ) -> None:
     row = {
         "event": "invoke",
-        "time": _utc_now(),
+        "time": utc_now(),
         "skill": skill_name,
         "source": source,
         "context": context,
@@ -125,7 +125,7 @@ def record_skill_feedback(
 ) -> None:
     row = {
         "event": "feedback",
-        "time": _utc_now(),
+        "time": utc_now(),
         "skill": skill_name,
         "rating": str(rating or "").strip(),
         "note": _preview(note, 1200),
@@ -146,7 +146,7 @@ def record_online_skill_provenance(
 ) -> None:
     row = {
         "event": "online_ingest",
-        "time": _utc_now(),
+        "time": utc_now(),
         "action": str(action or "none").strip() or "none",
         "skill": str(skill_name or "").strip(),
         "ok": bool((result or {}).get("ok")) if result is not None else not bool(error),
@@ -168,7 +168,7 @@ def _update_online_provenance_index(row: dict[str, Any]) -> None:
         return
     root = get_evolution_dir()
     path = root / ONLINE_PROVENANCE_INDEX
-    index = _read_json(path, {})
+    index = read_json(path, {})
     item = index.setdefault(
         skill,
         {
@@ -205,7 +205,7 @@ def _update_online_provenance_index(row: dict[str, Any]) -> None:
         timeline.append({"time": row.get("time"), "version": result.get("version"), "action": row.get("action")})
         item["version_timeline"] = timeline[-50:]
     index[skill] = item
-    _write_json(path, index)
+    write_json(path, index)
 
 
 # Tolerate empty or invalid counts and environment thresholds, retaining the supplied defaults.
@@ -344,7 +344,7 @@ def create_skill_file(
         "name": resolved_name,
         "description": re.sub(r"\s+", " ", str(description).strip()),
         "version": "0.1.0",
-        "created-at": _utc_now(),
+        "created-at": utc_now(),
         "user-invocable": "true" if user_invocable else "false",
         "context": _normalize_context(context),
     }
@@ -363,7 +363,7 @@ def create_skill_file(
 
     event = {
         "event": "create",
-        "time": _utc_now(),
+        "time": utc_now(),
         "actor": actor,
         "skill": resolved_name,
         "file": str(skill_file),
@@ -421,7 +421,7 @@ def evolve_skill_file(
     resolved_name = meta.get("name") or skill_file.parent.name
 
     snapshot = {
-        "time": _utc_now(),
+        "time": utc_now(),
         "event": "snapshot",
         "actor": actor,
         "skill": resolved_name,
@@ -437,7 +437,7 @@ def evolve_skill_file(
 
     meta["name"] = resolved_name
     meta["version"] = _bump_patch(meta.get("version"))
-    meta["last-evolved"] = _utc_now()
+    meta["last-evolved"] = utc_now()
     meta["evolution-count"] = str(_parse_int(meta.get("evolution-count"), 0) + 1)
     if description.strip():
         meta["description"] = re.sub(r"\s+", " ", description.strip())
@@ -464,7 +464,7 @@ def evolve_skill_file(
 
     event = {
         "event": "evolve",
-        "time": _utc_now(),
+        "time": utc_now(),
         "actor": actor,
         "skill": resolved_name,
         "file": str(skill_file),
@@ -481,7 +481,7 @@ def evolve_skill_file(
 # Accumulate retrieved, relevant, and used independently, then try archival and synchronize provenance usage.
 def record_skill_usage_judgments(judgments: list[dict[str, Any]]) -> dict[str, Any]:
     stats_path = get_evolution_dir() / SKILL_USAGE_STATS
-    stats = _read_json(stats_path, {})
+    stats = read_json(stats_path, {})
     pruned: list[str] = []
     for judgment in judgments:
         skill = str(judgment.get("name") or judgment.get("skill") or "").strip()
@@ -501,19 +501,19 @@ def record_skill_usage_judgments(judgments: list[dict[str, Any]]) -> dict[str, A
         )
         # Retrieval, relevance, and actual answer use are independent signals; retrieval count cannot substitute for usage.
         item["retrieved"] = int(item.get("retrieved", 0)) + 1
-        item["last_retrieved"] = _utc_now()
+        item["last_retrieved"] = utc_now()
         item["source"] = judgment.get("source", item.get("source", ""))
         item["skill_dir"] = judgment.get("skill_dir", item.get("skill_dir", ""))
         if judgment.get("relevant"):
             item["relevant"] = int(item.get("relevant", 0)) + 1
         if judgment.get("used"):
             item["used"] = int(item.get("used", 0)) + 1
-            item["last_used"] = _utc_now()
+            item["last_used"] = utc_now()
         item["last_reason"] = _preview(judgment.get("reason", ""), 500)
         item["last_score"] = judgment.get("score", 0)
         if _maybe_prune_stale_skill(skill, item):
             pruned.append(skill)
-    _write_json(stats_path, stats)
+    write_json(stats_path, stats)
     _sync_usage_into_provenance(stats)
     return {"ok": True, "judgments": len(judgments), "pruned": pruned}
 
@@ -550,7 +550,7 @@ def _maybe_prune_stale_skill(skill_name: str, stats: dict[str, Any]) -> bool:
         return False
     event = {
         "event": "prune",
-        "time": _utc_now(),
+        "time": utc_now(),
         "skill": skill_name,
         "from": str(skill_dir),
         "to": str(destination),
@@ -566,7 +566,7 @@ def _maybe_prune_stale_skill(skill_name: str, stats: dict[str, Any]) -> bool:
 # Synchronize usage into existing skill provenance without inventing learning sources for usage-only entries.
 def _sync_usage_into_provenance(stats: dict[str, Any]) -> None:
     path = get_evolution_dir() / ONLINE_PROVENANCE_INDEX
-    index = _read_json(path, {})
+    index = read_json(path, {})
     if not isinstance(index, dict):
         return
     changed = False
@@ -575,7 +575,7 @@ def _sync_usage_into_provenance(stats: dict[str, Any]) -> None:
             index[skill]["usage"] = usage
             changed = True
     if changed:
-        _write_json(path, index)
+        write_json(path, index)
 
 
 # Combine event logs, version snapshot counts, and usage into a lifecycle view grouped by skill name.
@@ -618,7 +618,7 @@ def load_skill_stats() -> dict[str, dict[str, Any]]:
             skill = path.stem
             item = stats.setdefault(skill, {"created": 0, "invocations": 0, "feedback": 0, "evolutions": 0})
             item["snapshots"] = count
-    usage_stats = _read_json(get_evolution_dir() / SKILL_USAGE_STATS, {})
+    usage_stats = read_json(get_evolution_dir() / SKILL_USAGE_STATS, {})
     if isinstance(usage_stats, dict):
         for skill, usage in usage_stats.items():
             if not isinstance(usage, dict):

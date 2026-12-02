@@ -236,22 +236,6 @@ _STOP_TOKENS = {
 }
 
 
-# Generate deduplicated search terms with simple English plural expansion, adjacent Chinese bigrams, and stop-word filtering.
-def _tokens(text: str) -> set[str]:
-    raw = str(text or "").lower().replace("_", " ").replace("-", " ")
-    found = {m.group(0) for m in _TOKEN_RE.finditer(raw)}
-    expanded = set(found)
-    for token in found:
-        if len(token) > 3 and token.endswith("s"):
-            expanded.add(token[:-1])
-    found = expanded
-    cjk = re.findall(r"[\u4e00-\u9fff]+", raw)
-    for chunk in cjk:
-        if len(chunk) >= 2:
-            found.update(chunk[i : i + 2] for i in range(len(chunk) - 1))
-    return {x for x in found if x.strip() and x not in _STOP_TOKENS}
-
-
 # Keep repeated terms for frequency counts, serving a different retrieval purpose from deduplicated term sets.
 def _token_list(text: str) -> list[str]:
     raw = str(text or "").lower().replace("_", " ").replace("-", " ")
@@ -267,18 +251,6 @@ def _token_list(text: str) -> list[str]:
         if len(token) > 3 and token.endswith("s"):
             expanded.append(token[:-1])
     return expanded
-
-
-# Combine the name, description, triggers, and partial instructions into compact searchable text.
-def _skill_search_text(skill: SkillDefinition) -> str:
-    return "\n".join(
-        [
-            skill.name,
-            skill.description,
-            skill.when_to_use or "",
-            skill.prompt_template[:4000],
-        ]
-    )
 
 
 # Rank using BM25-style term frequency, inverse document frequency, and length normalization; scores estimate local relevance only.

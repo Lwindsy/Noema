@@ -336,7 +336,7 @@ def _normalize_quotes(s: str) -> str:
 
 # Find the matching string.
 # Try exact matching, then normalized quotes; return the original file slice rather than normalized content.
-def _find_actual_string(file_content: str, search_string: str) -> str | None:
+def find_actual_string(file_content: str, search_string: str) -> str | None:
     if search_string in file_content:
         return search_string
     # These are one-to-one character replacements, so normalized positions still map to original content.
@@ -350,7 +350,7 @@ def _find_actual_string(file_content: str, search_string: str) -> str | None:
 
 # Generate a simple text diff.
 # Generate a compact terminal diff from the replacement position without applying a patch.
-def _generate_diff(old_content: str, old_string: str, new_string: str) -> str:
+def generate_diff(old_content: str, old_string: str, new_string: str) -> str:
     before_change = old_content.split(old_string)[0]
     line_num = before_change.count("\n") + 1
     old_lines = old_string.split("\n")
@@ -371,7 +371,7 @@ def _edit_file(inp: dict) -> str:
         path = _resolve_tool_path(inp["file_path"])
         content = path.read_text(encoding="utf-8", errors="replace")
 
-        actual = _find_actual_string(content, inp["old_string"])
+        actual = find_actual_string(content, inp["old_string"])
         if not actual:
             return f"Error: old_string not found in {inp['file_path']}"
 
@@ -382,7 +382,7 @@ def _edit_file(inp: dict) -> str:
         new_content = content.replace(actual, inp["new_string"], 1)
         path.write_text(new_content, encoding="utf-8")
 
-        diff = _generate_diff(content, actual, inp["new_string"])
+        diff = generate_diff(content, actual, inp["new_string"])
 
         quote_note = " (matched via quote normalization)" if actual != inp["old_string"] else ""
 
