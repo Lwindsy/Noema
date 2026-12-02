@@ -3,17 +3,17 @@
 from itertools import product
 import re
 
+from .actions_expression import UNKNOWN as _UNKNOWN, DisplayValue, Partial, evaluate, scalar as _scalar, truth
 from .outer_loop import DEFAULT_RUNNER_MAP
 from .pilot import _mapped_job_name
 
 
-_EXPRESSION = re.compile(r"(\$\{\{.*?\}\})", re.S)
-_MATRIX_KEY = r"matrix\.([\w-]+(?:\.[\w-]+)*)"
-_REFERENCE = re.compile(_MATRIX_KEY)
-_STRING = r"'((?:[^']|'')*)'"
-_CHOICE = re.compile(_MATRIX_KEY + r"(?:\s*==\s*" + _STRING + r")?\s*&&\s*(.+?)\s*\|\|\s*(.+)")
-_FORMAT = re.compile(r"format\(\s*" + _STRING + r"\s*,\s*" + _MATRIX_KEY + r"\s*\)")
-_UNKNOWN = object()
+# Quoted text may itself contain the closing braces (e.g. format templates).
+_EXPRESSION = re.compile(r"(\$\{\{(?:'(?:[^']|'')*'|[^'}]|}(?!}))*}})", re.S)
+
+
+class _Matrix(dict):
+    partial = False
 
 
 def require_yaml():
@@ -67,59 +67,14 @@ def _matrix_rows(strategy):
     return rows + added
 
 
-def _lookup(matrix, key, missing=None):
-    if matrix is None:
-        return _UNKNOWN
-    value = matrix
-    for part in key.split("."):
-        if not isinstance(value, dict) or part not in value:
-            # GitHub dereferences a missing property to an empty string.
-            return missing
-        value = value[part]
-    return value
-
-
-def _scalar(value):
-    if isinstance(value, bool):
-        return str(value).lower()
-    if value is None:
-        return ""
-    if isinstance(value, (str, int, float)):
-        return str(value)
-    return _UNKNOWN
-
-
-def _term(expression, matrix):
-    if ref := _REFERENCE.fullmatch(expression):
-        return _lookup(matrix, ref[1])
-    if literal := re.fullmatch(_STRING, expression):
-        return literal[1].replace("''", "'")
-    if format_call := _FORMAT.fullmatch(expression):
-        template = format_call[1].replace("''", "'")
-        argument = _scalar(_lookup(matrix, format_call[2]))
-        if argument is not _UNKNOWN and re.fullmatch(r"(?:[^{}]|\{0\})+", template):
-            return template.replace("{0}", argument)
-    return _UNKNOWN
-
-
-def _render(expression, matrix):
-    if choice := _CHOICE.fullmatch(expression):
-        key, expected, if_true, if_false = choice.groups()
-        value = _lookup(matrix, key)
-        if expected is not None:
-            if not isinstance(value, str):
-                return _UNKNOWN
-            condition = value.casefold() == expected.replace("''", "'").casefold()
-        elif value is None or type(value) in {str, int, float, bool}:
-            condition = bool(value)
-        else:
-            return _UNKNOWN
-        if condition:
-            result = _term(if_true.strip(), matrix)
-            if _scalar(result) is _UNKNOWN or result:
-                return result
-        return _term(if_false.strip(), matrix)
-    return _term(expression, matrix)
+def _contexts(matrix, env, runner_os, github):
+    # Local Linux containers target x86-64; use /tmp for runner scratch and /opt/hostedtoolcache for tools.
+    runner = Partial(os=runner_os, arch="X64", debug="", temp="/tmp", tool_cache="/opt/hostedtoolcache")
+    if isinstance(env, dict):
+        env = {k: _scalar(v) for k, v in env.items()}
+    return dict(matrix=matrix if matrix is not None else _UNKNOWN, env=env, runner=runner if runner_os else _UNKNOWN,
+                github=Partial(getattr(matrix, "github", {}) | (github or {})),
+                strategy=getattr(matrix, "strategy", _UNKNOWN), secrets=Partial(github_token=""))
 
 
 def normalize_job_name(name):
@@ -128,11 +83,11 @@ def normalize_job_name(name):
     return name.strip()
 
 
-def _name_pattern(display, matrix):
+def _name_pattern(display, matrix, github=None):
     parts = _EXPRESSION.split(normalize_job_name(display))
     literals = [parts[0]]
     for expression, literal in zip(parts[1::2], parts[2::2], strict=True):
-        literals.extend((_scalar(_render(expression[3:-2].strip(), matrix)), literal))
+        literals.extend((_scalar(evaluate(expression[3:-2], _contexts(matrix, _UNKNOWN, None, github))), literal))
     if _UNKNOWN not in literals:
         name = normalize_job_name("".join(literals))
         return re.escape(_mapped_job_name(name, DEFAULT_RUNNER_MAP)), False
@@ -140,12 +95,13 @@ def _name_pattern(display, matrix):
                    for value in literals), True
 
 
-def _default_pattern(key, original, matrix):
+def _default_pattern(key, original, matrix, *, nested=False):
     # GitHub's default matrix job names use the job ID and the original axes.
     # Try the merged values as well for include-provided display suffixes.
     variants = set()
     for values in (original.values(), matrix.values()):
-        parts = [_scalar(value) for value in values]
+        parts = [_scalar(item) for value in values
+                 for item in (value.values() if nested and isinstance(value, dict) else [value])]
         if _UNKNOWN not in parts:
             parts = [part for part in parts if part != ""]
             display = f"{key} ({', '.join(parts)})" if parts else key
@@ -175,7 +131,7 @@ def _parse_workflow(workflow, *, preserve_versions=False):
         return None
 
 
-def _job_matches(names, parsed):
+def _job_matches(names, parsed, *, locating=False, github=None):
     result = {name: [] for name in names}
     jobs = parsed.get("jobs") if isinstance(parsed, dict) else None
     if not isinstance(jobs, dict):
@@ -193,11 +149,15 @@ def _job_matches(names, parsed):
                 candidates.append((key, "possible", None))
             continue
         patterns = []
-        for original, matrix in rows if rows is not None else [({}, None)]:
+        for index, (original, matrix) in enumerate(rows if rows is not None else [({}, None)]):
+            if locating and matrix is not None:
+                matrix = _Matrix(matrix)
+                if "matrix" in job.get("strategy", {}):
+                    matrix.strategy = Partial({"job-index": index, "job-total": len(rows)})
             if display is None or "${{" not in display:
                 label = normalize_job_name(display if display is not None else key)
                 literal = re.escape(_mapped_job_name(label, DEFAULT_RUNNER_MAP))
-                pattern = _default_pattern(label, original, matrix) if matrix is not None else None
+                pattern = _default_pattern(label, original, matrix, nested=locating) if matrix is not None else None
                 uncertain = pattern is None
                 if uncertain:
                     if display is not None and label:
@@ -209,7 +169,7 @@ def _job_matches(names, parsed):
                 elif display is not None:
                     pattern = "(?:" + literal + "|" + pattern + ")"
             else:
-                pattern, uncertain = _name_pattern(display, matrix)
+                pattern, uncertain = _name_pattern(display, matrix, github)
                 uncertain |= rows is None
             patterns.append((re.compile(pattern), uncertain, matrix))
         for name, candidates in result.items():
@@ -220,35 +180,124 @@ def _job_matches(names, parsed):
     return result
 
 
-def render_value(value, matrix, env, *, runner_os=None):
+def render_value(value, matrix, env, *, runner_os=None, github=None):
     """Substitute known values, leaving unresolved expressions available for diagnostics."""
+    contexts = _contexts(matrix, env, runner_os, github)
+
     def replace(match):
-        expression = match[0][3:-2].strip()
-        context, _, key = expression.partition(".")
-        if context in {"env", "matrix"} and re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", key):
-            scope = env if context == "env" else matrix
-            resolved = _scalar(_lookup(scope, key, _UNKNOWN))
-        elif expression.casefold() == "secrets.github_token":
-            return ""
-        elif expression.casefold() == "runner.os" and runner_os is not None:
-            return runner_os
-        else:
-            resolved = _scalar(_render(expression, matrix))
+        resolved = _scalar(evaluate(match[0][3:-2], contexts))
         return match[0] if resolved is _UNKNOWN else resolved
 
     return _EXPRESSION.sub(replace, _scalar(value))
 
 
+def evaluate_condition(expression, *, matrix, env, github=None, before_failure=True):
+    """Evaluate an archived step condition; None means the outcome depends on missing evidence."""
+    if not isinstance(expression, str):
+        return None if isinstance(expression, (dict, list)) else truth(expression)
+    text = expression.strip()
+    if _EXPRESSION.fullmatch(text):
+        text = text[3:-2]
+    result = truth(evaluate(text, _contexts(matrix, env, "Linux", github), before_failure=before_failure))
+    return None if result is _UNKNOWN else result
+
+
+def _infer_matrix(job, key, name):
+    """Only capture spans with identical boundaries in the leftmost and rightmost alignments."""
+    matrix = _Matrix()
+    matrix.partial = True
+    display = job.get("name", key)
+    if not isinstance(display, str):
+        return matrix
+    parts = _EXPRESSION.split(display.strip())
+    if len(parts) == 1:
+        strategy = job.get("strategy")
+        axes = strategy.get("matrix") if isinstance(strategy, dict) else None
+        if not isinstance(axes, dict) or not name.startswith(display + " (") or not name.endswith(")"):
+            return matrix
+        keys = [k for k in axes if k not in ("include", "exclude")]
+        # An include-only row can use different keys or a different display order.
+        includes = axes.get("include", [])
+        if not isinstance(includes, list) or any(not isinstance(row, dict) or list(row) != keys for row in includes):
+            return matrix
+        values = name[len(display) + 2:-1].split(", ")
+        if len(keys) == len(values) and all(values):
+            matrix.update(zip(keys, map(DisplayValue, values)))
+        return matrix
+    literals = parts[::2]
+    if not name.startswith(literals[0]) or not name.endswith(literals[-1]):
+        return matrix
+    first, last = [0], [len(name) - len(literals[-1])]
+    for i, delimiter in enumerate(literals[1:-1], 1):
+        first.append(name.find(delimiter, first[-1] + len(literals[i - 1])))
+    for delimiter in reversed(literals[1:-1]):
+        last.append(name.rfind(delimiter, 0, last[-1]))
+    last = [0, *reversed(last)]
+    first.append(last[-1])
+    if -1 in first or -1 in last or any(a > b for a, b in zip(first, last)):
+        return matrix
+    captures = {}
+    for i, expr in enumerate(parts[1::2]):
+        ref = re.fullmatch(r"matrix((?:\.[\w-]+|\['[\w-]+'\])+)", expr[3:-2].strip(), re.I)
+        if ref and first[i:i + 2] == last[i:i + 2]:
+            path = tuple(re.findall(r"[\w-]+", ref[1]))
+            captures.setdefault(path, set()).add(name[first[i] + len(literals[i]):first[i + 1]])
+    for path, values in captures.items():
+        target = matrix
+        for field in path[:-1]:
+            target = target.setdefault(field, Partial()) if isinstance(target, dict) else None
+        if isinstance(target, dict) and len(values) == 1:
+            target[path[-1]] = DisplayValue(next(iter(values)))
+    return matrix
+
+
+def _runner_blocker(runner, matrix):
+    if isinstance(runner, str) and _EXPRESSION.fullmatch(runner.strip()):
+        runner = evaluate(runner.strip()[3:-2], _contexts(matrix, _UNKNOWN, None, None))
+    if isinstance(runner, dict):
+        runner = runner.get("labels", [])
+    labels = [render_value(v, matrix, _UNKNOWN).lower() for v in (runner if isinstance(runner, list) else [runner])
+              if isinstance(v, str)]
+    if any(re.fullmatch(r"linux|ubuntu-[\w.-]+", label) for label in labels):
+        return None
+    if any(re.fullmatch(r"windows(?:-[\w.-]+)?|macos(?:-[\w.-]+)?", label) for label in labels):
+        return "runner not Linux"
+    return "runner unknown"
+
+
+def _env_map(value, matrix, env):
+    if isinstance(value, str) and _EXPRESSION.fullmatch(value.strip()):
+        value = evaluate(value.strip()[3:-2], _contexts(matrix, env, "Linux", None))
+    if isinstance(value, Partial) or getattr(value, "partial", False):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _step_scope(inherited, overrides, matrix):
+    return inherited | {k: render_value(v, matrix, inherited, runner_os="Linux")
+                        for k, v in overrides.items() if _scalar(v) is not _UNKNOWN}
+
+
 def _step_index(steps, recorded, matrix, env):
     names = []
+    possible = []
     for step in steps:
         command = str(step.get("run") or step.get("uses") or "").strip()
         default = "Run " + command.split("\n", 1)[0]
         label = step.get("name", default)
-        names.append({str(label).strip(), render_value(label, matrix, env, runner_os="Linux").strip()})
+        step_env = _env_map(step.get("env", {}), matrix, env)
+        scope = _UNKNOWN if step_env is None else _step_scope(env, step_env, matrix)
+        rendered = render_value(label, matrix, scope, runner_os="Linux").strip()
+        labels = {str(label).strip(), rendered}
+        if "name" not in step and "run" in step:
+            command = render_value(step["run"], matrix, scope, runner_os="Linux")
+            labels.add("Run " + command.strip().partition("\n")[0])
+        names.append(labels)
+        parts = _EXPRESSION.split(rendered)
+        possible.append(re.compile(r"[\s\S]*".join(map(re.escape, parts[::2]))) if len(parts) > 1 else None)
     for name in recorded:
         hits = [i for i, labels in enumerate(names) if name.strip() in labels]
-        if len(hits) == 1:
+        if len(hits) == 1 and not any(p and p.fullmatch(name.strip()) for i, p in enumerate(possible) if i != hits[0]):
             return hits[0]
     return None
 
@@ -258,26 +307,57 @@ def locate_failure(task, workflow):
     parsed = _parse_workflow(workflow, preserve_versions=True)
     failures = task.failed_jobs or [{"job_name": task.job_name or "", "steps": [task.step_name] if task.step_name else []}]
     names = [_mapped_job_name(normalize_job_name(f["job_name"]), DEFAULT_RUNNER_MAP) for f in failures]
-    matches = _job_matches(names, parsed)
+    # The replay can run in a fork. Only the caller knows the executing repository.
+    github = {k: v for k, v in (("sha", getattr(task, "failed_sha", None)),
+                                 ("workflow", (parsed or {}).get("name") if isinstance(parsed, dict) else None))
+              if v is not None}
+    if "workflow" not in github and getattr(task, "workflow_path", None):
+        github["workflow"] = task.workflow_path
+    matches = _job_matches(names, parsed, locating=True, github=github)
     reasons = []
     for name, failure in zip(names, failures):
-        if len(matches[name]) != 1:
+        candidates = matches[name]
+        if len({key for key, _, _ in candidates}) != 1:
             reasons.append("job not located")
             continue
-        key, kind, matrix = matches[name][0]
-        if kind != "exact" or matrix is None:
-            reasons.append("job not located")
-            continue
+        key, _, matrix = candidates[0]
         job = parsed["jobs"][key]
-        runner = job.get("runs-on", [])
-        labels = runner if isinstance(runner, list) else [runner]
-        if not any(isinstance(v, str) and re.fullmatch(r"linux|ubuntu-[\w.-]+", render_value(v, matrix, {}), re.I)
-                   for v in labels):
-            reasons.append("Linux runner not identified")
+        if "uses" in job:
+            reasons.append("reusable workflow job")
             continue
-        index = _step_index(job.get("steps", []), failure["steps"], matrix,
-                            {**parsed.get("env", {}), **job.get("env", {})})
+        if matrix is None or len(candidates) != 1:
+            matrix = _infer_matrix(job, key, normalize_job_name(failure["job_name"]))
+            if all(row is not None for _, _, row in candidates):
+                # Ambiguous static rows only establish values common to every row.
+                rows = [row for _, _, row in candidates]
+                matrix.clear()
+                matrix.update({k: v for k, v in rows[0].items()
+                               if all(k in r and repr(r[k]) == repr(v) for r in rows[1:])})
+        matrix.github = dict(github, job=key)
+        if blocker := _runner_blocker(job.get("runs-on"), matrix):
+            reasons.append(blocker)
+            continue
+        root_env = _env_map(parsed.get("env", {}), matrix, {})
+        job_env = _env_map(job.get("env", {}), matrix, root_env)
+        if root_env is None or job_env is None:
+            reasons.append("unresolved expression: " + str(parsed.get("env") if root_env is None else job.get("env")))
+            continue
+        env = _step_scope(_step_scope({}, root_env, matrix), job_env, matrix)
+        steps = job.get("steps", [])
+        index = _step_index(steps, failure["steps"], matrix, env)
         if index is not None:
-            return dict(workflow=parsed, job=job, matrix=matrix, step_index=index, blockers=[])
+            # The environment adapter consumes mappings, including whole-object matrix substitutions.
+            steps = list(steps)
+            for i, step in enumerate(steps[:index + 1]):
+                if "env" in step and not isinstance(step["env"], dict):
+                    mapping = _env_map(step["env"], matrix, env)
+                    if mapping is None:
+                        reasons.append("unresolved expression: " + str(step["env"]))
+                        break
+                    steps[i] = dict(step, env=mapping)
+            else:
+                return dict(workflow=dict(parsed, env=root_env), job=dict(job, env=job_env, steps=steps),
+                            matrix=matrix, step_index=index, blockers=[])
+            continue
         reasons.append("step not located")
     return dict(blockers=list(dict.fromkeys(reasons)) or ["job not located"])
