@@ -243,6 +243,18 @@ def test_yaml_escaped_matrix_values_can_name_the_same_job(task, name, yaml_value
 
 
 @pytest.mark.usefixtures("yaml_parser")
+def test_job_candidates_keep_distinct_rows_even_if_the_locator_can_choose_the_job():
+    workflow = """
+jobs:
+  build:
+    name: Build ${{ matrix.runtime['name'] }}
+    strategy:
+      matrix: {runtime: [{name: Python}], mode: [one, two]}
+"""
+    assert job_name_candidates(["Build Python"], workflow) == {"Build Python": [("build", "exact")] * 2}
+
+
+@pytest.mark.usefixtures("yaml_parser")
 def test_matrix_include_exclude_and_dynamic_names():
     workflow = """jobs:
   static:
