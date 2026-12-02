@@ -272,6 +272,55 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
     assert not list(work.parent.glob(".noema-eval-*"))
 
 
+@pytest.mark.parametrize(("messages", "validity", "verdict", "reason"), [
+    ([None], False, "passed", None),
+    (["Connection reset", None], False, "passed", None),
+    (["Remote busy", "Remote still busy"], False, "push_rejected", "remote_rejected"),
+    (["noema: branch exists"], False, "push_rejected", "branch_exists"),
+    (["permission denied"], False, "push_rejected", "authorization"),
+    (["shallow updates not allowed"], False, "push_rejected", "shallow_history"),
+    (["Connection reset"], True, "api_error", "transport"),
+    (["Remote busy"], True, "push_rejected", "remote_rejected"),
+])
+def test_push_retry_record(repos, monkeypatch, messages, validity, verdict, reason):
+    token = "synthetic-private-token"
+    encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    original = outer._git
+    pushes = []
+
+    def fake_git(path, *args, **kwargs):
+        if args[0] != "push":
+            return original(path, *args, **kwargs)
+        header = kwargs["extra_env"]["GIT_CONFIG_VALUE_0"]
+        assert header == "Authorization: Basic " + encoded
+        message = messages[len(pushes)]
+        pushes.append((path, args, kwargs))
+        if message is None:
+            return subprocess.CompletedProcess(args, 0, "*\t[new branch]", "")
+        stderr = "x" * 2500 + f"\n{message}\n{header}\n{token}\n{encoded}\n"
+        return subprocess.CompletedProcess(args, 1, "Authorization: Bearer other-secret\nDone", stderr)
+
+    monkeypatch.setattr(outer, "_git", fake_git)
+    state = {"save_push": lambda *args: None} if validity else None
+    result = run(repos, lambda *a: (200, {}, dict(check_runs=[check()])), token=token,
+                 validity=state, deepen_on_rejection=False)
+    assert (result["verdict"], result["reason"]) == (verdict, reason)
+    assert pushes == [pushes[0]] * len(messages)
+    assert result["elapsed_seconds"] == (3 if len(messages) == 2 else 0)
+    if validity:
+        assert "push_attempts" not in result and "push_output" not in result
+    else:
+        assert result["push_attempts"] == len(messages)
+        failures = [message for message in messages if message is not None]
+        if not failures:
+            assert "push_output" not in result
+        else:
+            output = result["push_output"]
+            assert len(output) == 2000 and failures[-1] in output and output.endswith("Done")
+            assert "[REDACTED:authorization]" in output
+            assert all(secret not in json.dumps(result) for secret in (token, encoded, "other-secret"))
+
+
 def test_job_pages_and_redacted_metadata(repos):
     seen = []
     token = "synthetic-evaluator-value"
