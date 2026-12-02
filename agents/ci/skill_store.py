@@ -106,10 +106,16 @@ class SkillStore:
     def list_all(self) -> list[Skill]:
         return [self.get(path.stem) for path in sorted(self._inside("").glob("*.md"))]
 
-    def update(self, name: str, *, status: str | None = None, stats: dict[str, int] | None = None) -> Skill:
-        """Replace the supplied counter values and optionally set the lifecycle status."""
+    @staticmethod
+    def _revision(skill, fields):
+        if fields.keys() - {"description", "body", "forbidden", "verify", "provenance"}:
+            raise TypeError("Only skill content and provenance can be revised")
+        return replace(skill, **fields)
+
+    def update(self, name: str, *, status: str | None = None, stats: dict[str, int] | None = None, **fields) -> Skill:
+        """Revise content, provenance, status or individual counters."""
         with directory_lock(self._inside(".store.lock")):
-            skill = self.get(name)
+            skill = self._revision(self.get(name), fields)
             return self._save(replace(skill, status=skill.status if status is None else status,
                                       stats=skill.stats | (stats or {})))
 
@@ -117,14 +123,17 @@ class SkillStore:
         boundary = _instant(before)
         repository(repo)
         return [s for s in self.list_all() if s.status != "retired" and _instant(s.available_from) < boundary
-                and (s.repo == repo or
+                and (s.repo.casefold() == repo.casefold() or
                      self.layered and s.scope == "global" and _instant(s.global_from) < boundary)]
 
-    def record_helped(self, name: str, repo: str, at: str) -> Skill:
-        """Record independent evidence and retain the timestamp of the first promotion."""
+    def record_helped(self, name: str, repo: str, at: str, *, expected: Skill | None = None, **fields) -> Skill:
+        """Publish the revision, independent evidence and first promotion in one replacement."""
         _instant(at)
         with directory_lock(self._inside(".store.lock")):
             skill = self.get(name)
+            if expected is not None and skill != expected:
+                raise ValueError("Skill changed during maintenance")
+            skill = self._revision(skill, fields)
             updated = replace(skill, helped_repos=[*skill.helped_repos, repo])
             if self.layered and updated.scope == "repo" and len(updated.helped_repos) >= 2:
                 updated = replace(updated, scope="global", global_from=at)

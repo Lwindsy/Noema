@@ -64,9 +64,29 @@ def test_visibility_requires_strict_time_and_repository(tmp_path, skill):
     assert store.visible(ORIGIN, "2025-06-01T12:00:00.499999Z") == []
     assert store.visible(ORIGIN, "2025-06-01T12:00:00.500000Z") == []
     assert store.visible(ORIGIN, LATER) == [skill] and store.visible(OTHER, LATER) == []
-    assert store.visible(ORIGIN.upper(), LATER) == []
     with pytest.raises(ValueError, match="time zone"):
         store.visible(ORIGIN, "2025-06-02T00:00:00")
+
+
+def test_repository_visibility_ignores_case(tmp_path, skill):
+    store = SkillStore(tmp_path, False)
+    store.add(skill)
+    assert store.visible(ORIGIN.upper(), LATER) == [skill]
+
+
+def test_update_revises_content_and_provenance_only(tmp_path, skill):
+    store = SkillStore(tmp_path, True)
+    store.add(skill)
+    edits = dict(body="new steps", description="new description", forbidden=["skip"], verify="check",
+                 provenance=[*skill.provenance, {"task_id": "another", "ci_passes": 2}])
+    assert store.update(skill.name, **edits) == replace(skill, **edits)
+    for key in ("name", "repo", "signature", "language", "available_from", "scope", "global_from"):
+        with pytest.raises(TypeError):
+            store.update(skill.name, **{key: "changed"})
+    assert store.get(skill.name) == replace(skill, **edits)
+    with pytest.raises(ValueError, match="changed during maintenance"):
+        store.record_helped(skill.name, OTHER, PROMOTED, expected=skill, body="stale draft")
+    assert store.get(skill.name) == replace(skill, **edits)
 
 
 @pytest.mark.parametrize("layered", [True, False])
