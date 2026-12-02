@@ -28,7 +28,8 @@ class Model:
     def __init__(self, replies):
         self.replies = iter(replies)
         self.calls = []
-        self.meter = dict(input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10, cost_usd=1.0)
+        self.meter = dict(input_tokens=100, output_tokens=20, cache_read_tokens=30, cache_write_tokens=10,
+                          cost_usd=1.0, requests=4)
 
     async def __call__(self, prompt, evidence):
         self.calls.append((prompt, json.loads(evidence)))
@@ -37,6 +38,7 @@ class Model:
         self.meter["cache_read_tokens"] += 3
         self.meter["cache_write_tokens"] += 1
         self.meter["cost_usd"] += 0.125
+        self.meter["requests"] += 1
         value = next(self.replies)
         if isinstance(value, Exception):
             raise value
@@ -49,21 +51,22 @@ def run(store, replies=(), *, task=TASK, result=RESULT, dossier=DOSSIER, patch=b
                                       usage_snapshot=lambda: model.meter, baseline_reproduced=baseline))
     count = len(model.calls)
     assert outcome["usage"] == dict(input_tokens=8*count, output_tokens=2*count, cache_read_tokens=3*count,
-                                    cache_write_tokens=count, cost_usd=0.125*count)
-    assert outcome["cost_usd"] == outcome["usage"]["cost_usd"]
+                                    cache_write_tokens=count, cost_usd=0.125*count, requests=count)
+    assert "cost_usd" not in outcome
     return outcome, model.calls
 
 
 @pytest.mark.parametrize("metered", [False, True])
 def test_optional_and_sparse_snapshots(tmp_path, metered):
-    snapshots = iter([{"output_tokens": 9}, {"output_tokens": 11, "cache_read_tokens": 3}])
+    snapshots = iter([{"output_tokens": 9, "old_counter": 1}, {"output_tokens": 11, "cache_read_tokens": 3, "new_counter": 4}])
     options = dict(usage_snapshot=lambda: next(snapshots)) if metered else {}
     model = Model([EXTRACTED])
     result = asyncio.run(learn_skill(SkillStore(tmp_path, False), TASK, RESULT, DOSSIER, HYPOTHESES, b"fix",
                                      model, min_ci_passes=2, **options))
     assert result["learned"] and len(model.calls) == 1
     assert result["usage"] == dict(input_tokens=0, output_tokens=2 if metered else 0,
-                                   cache_read_tokens=3 if metered else 0, cache_write_tokens=0, cost_usd=0)
+                                   cache_read_tokens=3 if metered else 0, cache_write_tokens=0, cost_usd=0,
+                                   **({"old_counter": -1, "new_counter": 4} if metered else {}))
 
 
 @pytest.mark.parametrize("changes", [dict(verdict="gave_up"), dict(policy={"reject": ["skip"]}), dict(policy={}),
@@ -133,11 +136,9 @@ def test_maintenance_decision(tmp_path, decision, action):
         assert not outcome["learned"] and store.list_all() == [original]
 
 
-@pytest.mark.parametrize("reply", ["```json\n{}\n```", '{"skills":[],"skills":' + json.dumps([DRAFT]) + '}',
-                                  {"skills": []}, {"skills": [CONTENT]}, {"skills": [DRAFT | {"forbidden": 2}]},
-                                  {"skills": [DRAFT | {"name": "a"*256}]},
-                                  {"skills": [DRAFT, DRAFT]}, {"skills": [DRAFT | {"repo": "untrusted/value"}]},
-                                  {"skills": [DRAFT | {"name": "../outside"}]}, RuntimeError("private diagnostic")])
+@pytest.mark.parametrize("reply", ["```json\n{}\n```", {"skills": []}, {"skills": [CONTENT]},
+                                  {"skills": [DRAFT | {"body": ""}]}, {"skills": [DRAFT | {"forbidden": 2}]},
+                                  {"skills": [DRAFT, DRAFT]}, RuntimeError("private diagnostic")])
 def test_bad_or_empty_extraction_never_writes(tmp_path, reply):
     store = SkillStore(tmp_path, True)
     outcome, calls = run(store, [reply])
@@ -154,3 +155,38 @@ def test_failed_maintenance_keeps_original_and_charges_both_calls(tmp_path, repl
     outcome, calls = run(store, [EXTRACTED, reply], task=replace(TASK, id="second"))
     assert len(calls) == 2 and not outcome["learned"] and outcome["action"] == "none" and outcome["reason"]
     assert store.list_all() == original
+
+
+@pytest.mark.parametrize("command", ["pytest test_import.py", ""])
+def test_wrapped_proposal_uses_only_supported_fields_and_defaults(tmp_path, command):
+    store = SkillStore(tmp_path, False)
+    item = dict(name=" Fix IMPORT / Regression! ", description="A {repair}", body="Steps",
+                repo="other/repo", signature="invented", stats={"succeeded": 42})
+    raw = "Suggestion:\n```json\n" + json.dumps(dict(skills=[item], extra=True)) + '\n```\nThen {"skills": []}'
+    outcome, _ = run(store, [raw], task=replace(TASK, repro_command=None), dossier=DOSSIER | {"failing": {"command": command}})
+    skill = store.get(outcome["name"])
+    assert (skill.name, skill.description, skill.body) == ("fix-import-regression", "A {repair}", "Steps")
+    assert skill.forbidden == [] and skill.verify == command and skill.repo == TASK.repo
+    assert skill.signature == DOSSIER["signature"] and skill.stats["succeeded"] == 0
+
+
+@pytest.mark.parametrize("name,expected", [("A"*130, "a"*120), ("../outside", "outside"), ("CON", "skill-con")])
+def test_model_name_normalization(tmp_path, name, expected):
+    store = SkillStore(tmp_path, False)
+    outcome, _ = run(store, [dict(skills=[DRAFT | {"name": name}])])
+    assert outcome["action"] == "add" and store.get(expected).name == expected
+
+
+def test_retired_skill_is_excluded_and_maintainer_accepts_partial_draft(tmp_path):
+    store = SkillStore(tmp_path, True)
+    run(store, [EXTRACTED])
+    retired = store.update(DRAFT["name"], status="retired")
+    added, calls = run(store, [EXTRACTED], task=replace(TASK, id="second"))
+    assert len(calls) == 1 and added["name"] == "repair-import-2"
+    decision = dict(action="merge", target_skill=added["name"], extra=True,
+                    merged=dict(description="Revised", body="Merged steps", global_from=TASK.failed_at))
+    outcome, calls = run(store, [EXTRACTED, "Decision: " + json.dumps(decision) + " (done)"], task=replace(TASK, id="third"))
+    assert [s["name"] for s in calls[1][1]["existing_skills"]] == [added["name"]]
+    assert outcome["action"] == "merge" and store.get(retired.name) == retired
+    merged = store.get(added["name"])
+    assert (merged.body, merged.forbidden, merged.verify, merged.global_from) == ("Merged steps", [], "pytest -q", None)

@@ -2,12 +2,14 @@
 
 import json
 from itertools import count
+import re
 
 from agents.online_skill_evolution import SideQuery
 from .dossier_render import primary_error
 from .redact import clean_fields, redact_text
 from .skill_store import Skill, SkillStore
 from .task import Task
+from .workspace import _invalid_windows_path
 
 
 EXTRACTOR = """Extract at most one reusable CI repair skill from the supplied evidence.
@@ -27,7 +29,6 @@ For a merge return {"action":"merge","reason":"...","target_skill":"existing nam
 "merged":{"description":"...","body":"complete Markdown steps","forbidden":["..."],"verify":"verification command"}}."""
 
 PATCH_LIMIT = 12000
-_CONTENT = {"description", "body", "forbidden", "verify"}
 
 
 def _gate(result, minimum, baseline_reproduced):
@@ -43,30 +44,23 @@ def _gate(result, minimum, baseline_reproduced):
     return ""
 
 
-def _fields(obj, keys):
-    if not isinstance(obj, dict) or obj.keys() != keys:
-        raise ValueError("Invalid response fields, expected " + ", ".join(sorted(keys)))
-
-
 def _text(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Expected nonempty text in model response")
     return value
 
 
-def _content(obj):
-    _fields(obj, _CONTENT)
-    if not isinstance(obj["forbidden"], list):
+def _content(obj, default_verify):
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a skill object")
+    forbidden = obj.get("forbidden", [])
+    if not isinstance(forbidden, list):
         raise ValueError("Expected a list of forbidden steps")
-    return dict(description=_text(obj["description"]), body=_text(obj["body"]), verify=_text(obj["verify"]),
-                forbidden=[_text(item) for item in obj["forbidden"]])
-
-
-def _unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("Duplicate JSON field")
-    return obj
+    verify = obj.get("verify", default_verify)
+    if not isinstance(verify, str):
+        raise ValueError("Expected a verification command string")
+    return dict(description=_text(obj.get("description")), body=_text(obj.get("body")),
+                verify=verify if verify.strip() else default_verify, forbidden=[_text(item) for item in forbidden])
 
 
 async def _ask(query, prompt, evidence):
@@ -75,14 +69,17 @@ async def _ask(query, prompt, evidence):
         raw = await query(prompt, payload)
     except Exception as exc:
         raise ValueError(f"Model call failed ({type(exc).__name__})") from exc
-    try:
-        response = json.loads(raw, object_pairs_hook=_unique_object)
-    except (ValueError, TypeError) as exc:
-        raise ValueError("Model did not return strict JSON") from exc
-    return clean_fields(response, lambda s: redact_text(s)[0])
+    decoder = json.JSONDecoder()
+    for start in re.finditer(r"\{", raw if isinstance(raw, str) else ""):
+        try:
+            response, _ = decoder.raw_decode(raw, start.start())
+        except (ValueError, RecursionError):
+            continue
+        return clean_fields(response, lambda s: redact_text(s)[0])
+    raise ValueError("Model did not return a JSON object")
 
 
-async def _extract(query, task, dossier, hypotheses, patch):
+async def _extract(query, dossier, hypotheses, patch, verify):
     if isinstance(patch, bytes):
         patch = patch.decode("utf-8", "replace")
     patch = redact_text(patch)[0]
@@ -90,29 +87,30 @@ async def _extract(query, task, dossier, hypotheses, patch):
     evidence = dict(signature=dossier["signature"], primary_error=primary.get("message"),
                     hypotheses=[h for h in hypotheses if h.get("status") in ("confirmed", "refuted")],
                     patch=patch[:PATCH_LIMIT], patch_truncated=len(patch) > PATCH_LIMIT,
-                    verification_command=dossier.get("failing", {}).get("command") or task.repro_command)
+                    verification_command=verify)
     response = await _ask(query, EXTRACTOR, evidence)
-    _fields(response, {"skills"})
-    items = response["skills"]
+    items = response.get("skills")
     if not isinstance(items, list) or len(items) > 1:
         raise ValueError("Expected zero or one skill")
     if not items:
         return None
     item = items[0]
-    _fields(item, _CONTENT | {"name"})
-    name = _text(item.pop("name"))
-    if len(name) > 120:
-        raise ValueError("Expected a short skill name (at most 120 characters)")
-    return dict(name=name, **_content(item))
+    content = _content(item, verify)
+    name = re.sub(r"[^a-z0-9]+", "-", _text(item.get("name")).lower()).strip("-")[:120].rstrip("-") or "skill"
+    if _invalid_windows_path(name):
+        name = "skill-" + name
+    return dict(name=name, **content)
 
 
 async def _learn(store, task, result, dossier, hypotheses, patch, query):
-    candidates = {s.name: s for s in store.list_all() if s.signature == dossier["signature"]
-                  and (store.layered or s.repo.casefold() == task.repo.casefold())}
-    for skill in candidates.values():
+    matches = [s for s in store.list_all() if s.signature == dossier["signature"]
+               and (store.layered or s.repo.casefold() == task.repo.casefold())]
+    for skill in matches:
         if any(p.get("task_id") == task.id for p in skill.provenance):
             return "none", skill.name, "This task is already recorded."
-    draft = await _extract(query, task, dossier, hypotheses, patch)
+    candidates = {s.name: s for s in matches if s.status != "retired"}
+    verify = redact_text(dossier.get("failing", {}).get("command") or task.repro_command or "")[0]
+    draft = await _extract(query, dossier, hypotheses, patch, verify)
     if draft is None:
         return "none", None, "No reusable repair was extracted."
     name = draft["name"]
@@ -122,25 +120,26 @@ async def _learn(store, task, result, dossier, hypotheses, patch, query):
     if candidates:
         existing = [{k: getattr(s, k) for k in ("name", "description", "body", "forbidden", "verify")}
                     for s in candidates.values()]
-        decision = await _ask(query, MAINTAINER, dict(proposal=draft, existing_skills=existing))
+        decision = await _ask(query, MAINTAINER, dict(proposal=draft, existing_skills=existing, verification_command=verify))
         if not isinstance(decision, dict) or decision.get("action") not in ("add", "merge", "discard"):
             raise ValueError("Invalid maintenance action")
         action = decision["action"]
-        keys = {"action", "reason"}
-        _fields(decision, keys | {"target_skill", "merged"} if action == "merge" else keys)
-        reason = _text(decision["reason"])
+        detail = decision.get("reason")
+        reason = detail if isinstance(detail, str) and detail.strip() else f"Maintainer selected {action}."
         if action == "discard":
             return action, name, reason
         if action == "merge":
-            target = candidates.get(_text(decision["target_skill"]))
-            merged = _content(decision["merged"])
+            target_name = decision.get("target_skill")
+            target = candidates.get(target_name) if isinstance(target_name, str) else None
             if target is not None:
+                merged = _content(decision.get("merged"), verify)
                 store.record_helped(target.name, task.repo, task.failed_at, expected=target,
                                     provenance=[*target.provenance, source], **merged)
                 return action, target.name, reason
             reason = "Merge target was outside the candidate set. Added the original proposal."
     for suffix in count(1):
-        draft["name"] = name if suffix == 1 else f"{name}-{suffix}"
+        ending = "" if suffix == 1 else f"-{suffix}"
+        draft["name"] = name[:120 - len(ending)].rstrip("-") + ending
         skill = Skill(**draft, repo=task.repo, language=task.language, available_from=task.failed_at,
                       signature=dossier["signature"], variables=dossier["variables"], provenance=[source])
         try:
@@ -164,14 +163,14 @@ async def learn_skill(store: SkillStore, task: Task, result, dossier, hypotheses
         reason = "The dossier has no failure signature."
     action, name = "none", None
     usage = dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, cost_usd=0.0)
+    before = dict(usage_snapshot()) if usage_snapshot is not None else {}
+    after = before
     if not reason:
-        before = dict(usage_snapshot()) if usage_snapshot is not None else {}
         try:
             action, name, reason = await _learn(store, task, result, dossier, hypotheses, patch, side_query)
         except ValueError as exc:
             reason = str(exc)
         if usage_snapshot is not None:
             after = usage_snapshot()
-            usage = {k: after.get(k, 0) - before.get(k, 0) for k in usage}
-    return dict(learned=action in ("add", "merge"), action=action, name=name, reason=reason,
-                usage=usage, cost_usd=usage["cost_usd"])
+    usage = {k: after.get(k, 0) - before.get(k, 0) for k in (usage | before | after)}
+    return dict(learned=action in ("add", "merge"), action=action, name=name, reason=reason, usage=usage)
