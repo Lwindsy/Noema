@@ -33,8 +33,13 @@ def skill_repo(task, config):
     """Repository identity for skill evidence. Checkout and outer CI use the original task."""
     if config["skills"]["repo_identity"] == "task":
         return task.repo
+    if config["outer"]["kind"] != "github":
+        raise ValueError("eval_repo identity requires an outer forks_plan")
     plan = read(Path(config["outer"]["forks_plan"]))
-    return fork_target(task, _validated(plan, DEFAULT_ORG))
+    target = fork_target(task, _validated(plan, DEFAULT_ORG))
+    if target is None:
+        raise ValueError("No evaluation fork configured for this task.")
+    return target
 
 
 def _call(role, clean, operation, *args, **kwargs):
@@ -99,8 +104,6 @@ def select(task, config, out, dossier, clean):
     selection = out / "skill_selection.json"
     save(selection, dict(selection_started=start))
     repo = skill_repo(task, config)
-    if repo is None:
-        raise ValueError("No evaluation fork configured for this task.")
     run = out.parent.parent
     store = _store(run, config)
     view = _cohort(store, run, task.failed_at)
@@ -138,6 +141,9 @@ def checkpoint(result, out, config, *, injected=False):
         seconds = selection.get("selection_seconds", 0)
         if not injected:
             reason = result.get("selection_reason") or result.get("reason") or selection.get("selection_reason") or "not_injected"
+            failed = result["verdict"] == "error" and result.get("reason") and not result.get("selection_reason")
+            if failed or reason.startswith("selection_failed:"):
+                reason = "pre_injection_error: " + reason
             source = _artifact(Path(config["skills"]["base_run"]), "tasks", result["task_id"], "")
             result = read(source / "result.json") | dict(arm=result["arm"], shared_from="no-skill")
             selection["selection_reason"] = reason
@@ -169,8 +175,6 @@ def _prepare_update(task, config, out, result, store, clean):
             repo = skill_repo(task, config)
         except Exception as exc:
             identity_error = clean(f"Cannot resolve skill repository: {exc}")[:300]
-        else:
-            identity_error = "No evaluation fork configured for this task."
     names = result["skills_injected"]
     events = [dict(event="retrieve", candidates=result.get("skill_candidates", []), reason=result.get("selection_reason", "not_run")),
               dict(event="inject", skills=names, skills_used=result.get("skills_used", []),

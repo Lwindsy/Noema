@@ -5,6 +5,7 @@ import json
 import pytest
 
 from agents.ci import replay_skills as arms, task_runner as runner
+from agents.ci.replay_skills import _call as call_skill_model
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_flow import initial_result
 from agents.ci.github_api import DEFAULT_ORG
@@ -309,7 +310,9 @@ def test_worker_resolves_relative_base_and_shares_triage_result(tmp_path, monkey
     assert result["selection_reason"] == "triage_blocked"
 
 
-def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path):
+@pytest.mark.parametrize("arm", ["repo-skill", "layered-skill"])
+@pytest.mark.parametrize("identity", ["eval_repo", "task"])
+def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path, arm, identity):
     tasks, run, *_ = trial
     target = DEFAULT_ORG + "/ab"
     plan = tmp_path / "forks.json"
@@ -319,19 +322,34 @@ def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path):
         for project, repos in (("ab", {"org/a", "org/b"}), ("c", {"org/c"}))]))
     outer = dict(kind="github", forks_plan=str(plan), token_env="TEST_TOKEN")
     run("no-skill", outer=outer)
-    run("repo-skill", outer=outer, skills=SKILLS | {"repo_identity": "eval_repo"})
-    out = tmp_path / "repo-skill"
-    assert arms.read(out / "tasks" / tasks[3].id / "result.json")["skills_injected"] == ["fix-import"]
-    skill = SkillStore(out / "skills", False).get("fix-import")
-    assert skill.repo == target and skill.helped_repos == [target] and skill.scope == "repo"
+    settings = SKILLS | {"repo_identity": identity}
+    run(arm, outer=outer, skills=settings)
+    out = tmp_path / arm
+    alias = tasks[3]
+    r = arms.read(out / "tasks" / alias.id / "result.json")
+    assert r["skills_injected"] == (["fix-import"] if identity == "eval_repo" else [])
+    skill = SkillStore(out / "skills", arm == "layered-skill").get("fix-import")
+    assert skill.repo == (target if identity == "eval_repo" else tasks[0].repo)
     events = [json.loads(line) for line in (out / "skill_events.jsonl").read_bytes().splitlines()]
-    assert all(e["repo"] == target for e in events if e["task_id"] == tasks[3].id)
+    alias_events = [e for e in events if e["task_id"] == alias.id]
+    assert all(e["repo"] == r["skill_repo"] and e["task_repo"] == alias.repo for e in alias_events)
+    assert r["skill_repo"] == (target if identity == "eval_repo" else alias.repo)
+    assert any(e["event"] == "global" for e in alias_events) == (arm == "layered-skill" and identity == "task")
+    if arm == "layered-skill":
+        at = tasks[5] if identity == "eval_repo" else alias
+        assert skill.global_from == at.failed_at
+    else:
+        assert skill.scope == "repo" and skill.helped_repos == [skill.repo]
     missing = arms.read(out / "tasks" / tasks[-1].id / "result.json")
-    assert missing["shared_from"] == "no-skill" and missing["skill_repo"] is None
+    assert missing["shared_from"] == "no-skill" and missing["skill_repo"] == (None if identity == "eval_repo" else tasks[-1].repo)
     assert "No evaluation fork" in missing["selection_reason"]
+    if identity == "eval_repo":
+        with pytest.raises(ValueError, match="No evaluation fork"):
+            arms.skill_repo(tasks[-1], dict(skills=settings, outer=outer))
 
 
-@pytest.mark.parametrize("stage", ["checkout", "selection", "environment", "worker_before", "worker_after", "repair",
+@pytest.mark.parametrize("stage", ["checkout", "dossier", "selection", "environment", "worker_before", "worker_after",
+                                   "timeout_before", "timeout_after", "repair",
                                    "restart_before", "restart_after"])
 def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch, stage):
     tasks, run, *_ = trial
@@ -343,6 +361,9 @@ def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch,
     if stage == "checkout":
         checkout = runner.checkout_workspace
         monkeypatch.setattr(runner, "checkout_workspace", lambda item, *a, **k: fail() if item == t else checkout(item, *a, **k))
+    elif stage == "dossier":
+        build = runner.build_dossier
+        monkeypatch.setattr(runner, "build_dossier", lambda item, *a: fail() if item == t else build(item, *a))
     elif stage == "selection":
         retrieve = arms.retrieve_skills
         async def select(store, repo, when, signature, variables, summary, **kw):
@@ -371,20 +392,58 @@ def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch,
     else:
         one = replay.run_one
         def crash(*args, **kw):
-            if stage == "worker_after":
+            if stage.endswith("_after"):
                 runner.save(directory / "skill_selection.json", dict(skills_selected=["fix-import"], selection_seconds=2))
                 (directory / "trace.jsonl").write_text('{"event":"skill_injection"}\n', encoding="utf-8")
-            return "crash"
+            return "timeout" if stage.startswith("timeout") else "crash"
         monkeypatch.setattr(replay, "run_worker", crash)
         monkeypatch.setattr(replay, "run_one", lambda item, *a: (run_worker_task if item == t else one)(item, *a))
     run("repo-skill")
     r = arms.read(directory / "result.json")
-    pre = stage not in ("repair", "worker_after", "restart_after")
+    pre = stage != "repair" and not stage.endswith("_after")
     assert r["verdict"] == ("fixed" if pre else "error")
     assert r["shared_from"] == ("no-skill" if pre else None)
     assert r["skills_injected"] == ([] if pre else ["fix-import"])
     if pre:
-        expected = {"worker_before": "Worker crash", "restart_before": "previous worker"}
+        expected = {"worker_before": "Worker crash", "timeout_before": "Worker timeout", "restart_before": "previous worker"}
+        assert r["selection_reason"].startswith("pre_injection_error: ")
         assert expected.get(stage, f"failure in {stage}") in r["selection_reason"]
+        base = arms.read(tmp_path / "base/tasks" / t.id / "result.json")
+        assert r["wall_seconds"] == base["wall_seconds"] + r["skill_seconds"]
         log = (tmp_path / "repo-skill/skill_events.jsonl").read_text()
         assert any(e.get("reason") == r["selection_reason"] for e in map(json.loads, log.splitlines()) if e["task_id"] == t.id)
+
+
+def test_exhausted_skill_model_retries_reach_events(trial, tmp_path, monkeypatch, env):
+    tasks, run, *_ = trial
+    tid = tasks[1].id
+    original = MockLLM._handler
+    attempts = []
+    def unavailable(server):
+        handler = original(server)
+        def reject(self, request):
+            attempts.append(request["system"])
+            self._json(503, {"error": {"message": "temporarily unavailable"}})
+        handler._anthropic = reject
+        return handler
+    monkeypatch.setattr(MockLLM, "_handler", unavailable)
+    _, server = env("anthropic", [])
+    role = config()["repair"] | {"api_base": server.anthropic_base}
+    simulated = arms._call
+    def route(role, clean, op, *args, **kwargs):
+        selected = op is arms.retrieve_skills and args[-1] == tid
+        learned = op is arms.learn_skill and args[1].id == tid
+        return (call_skill_model if selected or learned else simulated)(role, clean, op, *args, **kwargs)
+    monkeypatch.setattr(arms, "_call", route)
+    run("no-skill", repair=role)
+    run("repo-skill", repair=role)
+    out = tmp_path / "repo-skill"
+    r = arms.read(out / "tasks" / tid / "result.json")
+    assert r["verdict"] == "fixed" and r["shared_from"] == "no-skill" and r["skills_injected"] == []
+    assert attempts.count(SELECTION_PROMPT) > 1 and attempts.count(EXTRACTOR) > 1
+    events = [json.loads(line) for line in (out / "skill_events.jsonl").read_bytes().splitlines()]
+    reasons = {e["event"]: e["reason"] for e in events if e["task_id"] == tid and e.get("reason")}
+    assert reasons["retrieve"] == r["selection_reason"]
+    error_type = r["selection_reason"].removeprefix("pre_injection_error: selection_failed: ")
+    assert error_type in {"ServiceUnavailableError", "InternalServerError"}
+    assert reasons["not_learned"] == f"Model call failed ({error_type})"
