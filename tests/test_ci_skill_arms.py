@@ -102,6 +102,7 @@ def trial(tmp_path, monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(arms, "monotonic", lambda: now[0])
     monkeypatch.setattr(runner, "monotonic", lambda: now[0])
+    monkeypatch.setattr(replay, "monotonic", lambda: now[0])
     monkeypatch.setattr(replay, "_git_commit", lambda: "fixture-commit")
     monkeypatch.setenv("FIXTURE_KEY", "local-test-key")
     monkeypatch.setattr(runner, "checkout_workspace", lambda *a, **kw: None)
@@ -330,7 +331,8 @@ def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path):
     assert "No evaluation fork" in missing["selection_reason"]
 
 
-@pytest.mark.parametrize("stage", ["checkout", "selection", "environment", "worker_before", "worker_after", "repair"])
+@pytest.mark.parametrize("stage", ["checkout", "selection", "environment", "worker_before", "worker_after", "repair",
+                                   "restart_before", "restart_after"])
 def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch, stage):
     tasks, run, *_ = trial
     run("no-skill")
@@ -360,6 +362,12 @@ def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch,
                 fail()
             return repair(**kw)
         monkeypatch.setattr(runner, "run_fix", fixed)
+    elif stage.startswith("restart"):
+        directory.mkdir(parents=True)
+        runner.save(directory / "local_env.json", dict(status="none", blockers=[]))
+        runner.save(directory / "skill_selection.json", dict(skills_selected=["fix-import"], selection_seconds=2))
+        if stage == "restart_after":
+            (directory / "trace.jsonl").write_text('{"event":"skill_injection"}\n', encoding="utf-8")
     else:
         one = replay.run_one
         def crash(*args, **kw):
@@ -371,11 +379,12 @@ def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch,
         monkeypatch.setattr(replay, "run_one", lambda item, *a: (run_worker_task if item == t else one)(item, *a))
     run("repo-skill")
     r = arms.read(directory / "result.json")
-    pre = stage not in ("repair", "worker_after")
+    pre = stage not in ("repair", "worker_after", "restart_after")
     assert r["verdict"] == ("fixed" if pre else "error")
     assert r["shared_from"] == ("no-skill" if pre else None)
     assert r["skills_injected"] == ([] if pre else ["fix-import"])
     if pre:
-        assert ("Worker crash" if stage == "worker_before" else f"failure in {stage}") in r["selection_reason"]
+        expected = {"worker_before": "Worker crash", "restart_before": "previous worker"}
+        assert expected.get(stage, f"failure in {stage}") in r["selection_reason"]
         log = (tmp_path / "repo-skill/skill_events.jsonl").read_text()
         assert any(e.get("reason") == r["selection_reason"] for e in map(json.loads, log.splitlines()) if e["task_id"] == t.id)

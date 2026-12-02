@@ -181,6 +181,9 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
     start, cleanup = monotonic(), []
     work = None
     local = LocalEnvironment(config, clean)
+    if "skills" in config and (out / "local_env.json").is_file():
+        result["reason"] = "The previous worker ended before recording its result."
+        return finish_result(result, out, start, cleanup, config)
     save(out / "local_env.json", local.record)
     try:
         target = None

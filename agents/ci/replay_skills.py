@@ -133,7 +133,8 @@ def checkpoint(result, out, config, *, injected=False):
         path = out / "skill_selection.json"
         selection = read(path) if path.exists() else {}
         if "selection_started" in selection:
-            selection["selection_seconds"] = max(0, monotonic() - selection.pop("selection_started"))
+            elapsed = max(0, monotonic() - selection.pop("selection_started"))
+            selection["selection_seconds"] = min(elapsed, result["wall_seconds"])
         seconds = selection.get("selection_seconds", 0)
         if not injected:
             reason = result.get("selection_reason") or result.get("reason") or selection.get("selection_reason") or "not_injected"
@@ -141,6 +142,8 @@ def checkpoint(result, out, config, *, injected=False):
             result = read(source / "result.json") | dict(arm=result["arm"], shared_from="no-skill")
             selection["selection_reason"] = reason
             result["wall_seconds"] += seconds
+        else:
+            result["wall_seconds"] = max(result["wall_seconds"], seconds)
         result.update(selection, skills_injected=selection.get("skills_selected", []) if injected else [], skill_seconds=seconds)
         _charge(result, result.get("selection_usage", {}))
         result["skill_updates_complete"] = False
@@ -164,7 +167,7 @@ def _prepare_update(task, config, out, result, store, clean):
     if repo is None:
         try:
             repo = skill_repo(task, config)
-        except (OSError, ValueError, KeyError) as exc:
+        except Exception as exc:
             identity_error = clean(f"Cannot resolve skill repository: {exc}")[:300]
         else:
             identity_error = "No evaluation fork configured for this task."
@@ -175,7 +178,7 @@ def _prepare_update(task, config, out, result, store, clean):
     if repo is None:
         events.append(dict(event="not_learned", skill=None, reason=identity_error))
         return dict(skills={}, events=[dict(task_id=task.id, repo=None, task_repo=task.repo, failed_at=task.failed_at, **e)
-                                       for e in events], usage=_usage(), seconds=monotonic()-start)
+                                       for e in events], usage=_usage(), seconds=monotonic() - start)
     task_repo = task.repo
     task = replace(task, repo=repo)
     before = _records(store)

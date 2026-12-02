@@ -247,7 +247,7 @@ class RepairSession(ModelSession):
         self._lock = Lock()
 
     def _record_injection(self):
-        if self.skills_text and not self._injection_recorded:
+        if self.skills_text and self.tools.skills_injected and not self._injection_recorded:
             self._event("skill_injection")
             self._injection_recorded = True
 
