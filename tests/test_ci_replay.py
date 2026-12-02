@@ -8,16 +8,18 @@ import time
 
 import pytest
 
-from agents.ci import cli
+from agents.ci import cli, local_env, outer_loop, task_runner
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_flow import initial_result
 from agents.ci.github_api import credential_forms
 from agents.ci.locks import directory_lock
+from agents.ci.repro import docker
 from agents.ci.task import write_tasks
 from agents.ci.task_runner import finish_result, save
 from eval import run_ci_replay as replay
 from eval import run_gaia
 from tests.test_ci_task_runner import configuration, local_task
+from tests.test_ci_local_env import ARCHIVED, Backend, INNER, KEY
 from tests.test_ci_workspace import task
 
 
@@ -138,6 +140,118 @@ def test_worker_environment_delivered_to_subprocess(monkeypatch, tmp_path):
     check = "import os; assert os.environ['FIXTURE_KEY']=='synthetic-secret' and 'UNRELATED_CANARY' not in os.environ"
     assert replay.run_worker([sys.executable, "-c", check], cwd=tmp_path, env=env, log_path=os.devnull,
                              remaining=lambda: 10) == "ok"
+
+
+@pytest.mark.parametrize("install,expected", [(0, "reproduced"), (37, "setup_failed")])
+def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch, capsys, install, expected):
+    cfg, records, root, cfg_path, out, work, _ = experiment
+    upstream = tmp_path / "source"
+    upstream.mkdir()
+    example, url = local_task(upstream)
+    cfg.update(inner=INNER.copy(), backend=dict(kind="docker", network="setup"),
+               outer=dict(kind="github", token_env="FIXTURE_TOKEN", forks_plan="forks.json"))
+    save(cfg_path, cfg)
+    for subdir in ("workflows", "logs"):
+        (root / subdir).mkdir()
+    for n, record in enumerate(records):
+        records[n] = replace(record, failed_sha=example.failed_sha, reference_fix_sha=example.reference_fix_sha)
+        write_log_snapshot(root / record.log_snapshot, [("build", ARCHIVED)])
+        (root / "workflows" / f"{record.id}.yml").write_text("PRIVATE_WORKFLOW")
+    write_tasks(root / "tasks/dev.jsonl", records)
+    save(tmp_path / "forks.json", dict(org="noema-ci-eval", forks=[dict(source=example.repo,
+         target="noema-ci-eval/project", tasks=[dict(task_id=t.id, repo=t.repo) for t in records if t.id != "sample-1"])]))
+    for name in ("FIXTURE_KEY", "FIXTURE_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    forbidden = lambda *a, **kw: pytest.fail("Unexpected model, push, or credential access")
+    for name in ("triage", "RepairSession", "review", "run_fix", "make_outer_gate", "credential_cleaner"):
+        monkeypatch.setattr(task_runner, name, forbidden)
+    monkeypatch.setattr(task_runner.replay_skills, "select", forbidden)
+    monkeypatch.setattr(task_runner.replay_skills, "complete", forbidden)
+    monkeypatch.setattr(outer_loop, "_push", forbidden)
+    monkeypatch.setattr(replay, "_control", lambda *a: "")
+    def backend(*args, **kwargs):
+        fake = Backend(*args, **kwargs)
+        fake.install = install
+        return fake
+    monkeypatch.setattr(local_env, "DockerBackend", backend)
+    reasons = ["secret: PRIVATE_KEY", "secret: PRIVATE_SECOND", "unresolved expression: PRIVATE_VALUE", "service: PRIVATE_NAME",
+               "reusable workflow job", "runner not Linux", "runner unknown", "unsupported shell: PRIVATE_SHELL",
+               "setup action: org/setup (PRIVATE_DETAIL)", "failed action (annotation): org/repro@PRIVATE_TAG (extra)"]
+    def locate(task, text):
+        if task.id == "sample-3":
+            return dict(blockers=reasons)
+        return dict(blockers=[], workflow={}, matrix={}, step_index=1,
+                    job=dict(steps=[dict(run="install"), dict(run="reproduce-probe")]))
+    monkeypatch.setattr(local_env, "locate_failure", locate)
+    calls = []
+    def launch(cmd, *, remaining, env, **kwargs):
+        tid = cmd[cmd.index("--task") + 1]
+        calls.append(tid)
+        assert 0 < remaining() <= cfg["task_timeout_seconds"]
+        assert not {"FIXTURE_KEY", "FIXTURE_TOKEN"} & env.keys()
+        replay.main(cmd[3:] + ["--url", url if tid != "sample-1" else (tmp_path / "absent").as_uri()])
+        return "ok"
+    monkeypatch.setattr(replay, "run_worker", launch)
+    args = ["replay", "envcheck", "--config", str(cfg_path), "--out", str(out), "--workspace-root", str(work),
+            "--import-dir", str(root)]
+    for _ in range(2):
+        assert cli.main(args) == 0
+        assert capsys.readouterr().out.splitlines() == [str(out / "envcheck.md"), "Total: 3"]
+    assert calls == ["sample-1", "sample-2", "sample-3"] and not list(work.iterdir())
+    summary = json.loads((out / "envcheck.json").read_bytes())
+    assert summary["total"] == 3 and summary["statuses"] == {"blocked": 1, "error": 1, expected: 1}
+    assert summary["by_repo"] == {example.repo: {"error": 1}, "noema-ci-eval/project": {"blocked": 1, expected: 1}}
+    assert summary["blockers"] == {"secret": 2, "unresolved expression": 1, "service": 1,
+                                   "setup action: org/setup": 1, "failed action: org/repro": 1,
+                                   "reusable workflow job": 1, "runner not Linux": 1, "runner unknown": 1,
+                                   "unsupported shell": 1}
+    assert summary["failed_steps"] == ([dict(step=1, exit_code=37, count=1)] if install else [])
+    for private in (KEY, ARCHIVED, "PRIVATE_", "reproduce-probe", "sample-"):
+        assert private not in json.dumps(summary) + (out / "envcheck.md").read_text()
+    assert json.loads((out / "tasks/sample-1/local_env.json").read_bytes())["reason"]
+
+
+def test_envcheck_not_reproduced_counts_tasks_without_exposing_observations(experiment):
+    cfg, records, root, cfg_path, out, work, _ = experiment
+    save(cfg_path, cfg)
+    write_tasks(root / "tasks/dev.jsonl", records)
+    observations = [([124, 0], []), ([1, 2], []), ([1, 0], [local_env.NO_DOSSIER_SIGNATURE])]
+    for record, (codes, notes) in zip(records, observations):
+        path = out / "tasks" / record.id / "local_env.json"
+        path.parent.mkdir(parents=True)
+        save(path, dict(status="not_reproduced", notes=notes + ["PRIVATE_NOTE"],
+                        reproduction=[dict(exit_code=code, signature_matched=False, output="PRIVATE_LOG") for code in codes]))
+    replay.envcheck(cfg_path, root, out, work)
+    json_text = (out / "envcheck.json").read_text()
+    md = (out / "envcheck.md").read_text()
+    expected = {"timeout": 1, "zero exit": 2, "signature mismatch": 1, "no dossier signature": 1}
+    assert json.loads(json_text)["not_reproduced_reasons"] == expected
+    assert all(f"| {reason} | {count} |" in md for reason, count in expected.items())
+    assert "PRIVATE_" not in md + json_text
+
+
+def test_envcheck_timeout_reaps_workspace_and_never_reads_credentials(experiment, monkeypatch):
+    cfg, records, root, cfg_path, _, work, _ = experiment
+    work.mkdir()
+    cfg["outer"] = dict(kind="github", token_env="FIXTURE_TOKEN", forks_plan="unused")
+    secrets = {"FIXTURE_KEY", "FIXTURE_TOKEN"}
+    class GuardedEnv(dict):
+        def __getitem__(self, key):
+            assert key not in secrets
+            return super().__getitem__(key)
+        def items(self):
+            pytest.fail("Worker environment must read only selected variables")
+    monkeypatch.setattr(replay.os, "environ", GuardedEnv.fromkeys(secrets, "unused"))
+    assert docker._client_env() == {}
+    now = [100]
+    monkeypatch.setattr(replay, "monotonic", lambda: now[0])
+    def timeout(cmd, *, remaining, env, **kwargs):
+        now[0] += cfg["task_timeout_seconds"]
+        assert remaining() == 0 and not secrets.intersection(env)
+        return "timeout"
+    monkeypatch.setattr(replay, "run_worker", timeout)
+    assert replay._check_one(records[0], cfg_path, cfg, root, work)["reason"] == "Environment worker timeout."
+    assert not list(work.iterdir())
 
 
 @pytest.mark.parametrize("crash", [False, True])

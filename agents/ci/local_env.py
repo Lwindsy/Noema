@@ -23,6 +23,7 @@ from .worktree_diff import worktree_patch
 
 
 WAYBACK = "ghcr.io/waleko/pypi-wayback@sha256:9f8e60cb4dcc03e5e27b37bacc809492e755ad39b95641aa9d90db3127cd36fd"
+NO_DOSSIER_SIGNATURE = "The dossier contains no error signature to compare."
 
 
 class ProxyCleanupError(DockerError):
@@ -164,7 +165,7 @@ class LocalEnvironment:
         reproduced = all(r["signature_matched"] and r["exit_code"] not in (None, 0, TIMEOUT_EXIT) for r in runs)
         self.record["status"] = "reproduced" if reproduced else "not_reproduced"
         if not signatures:
-            self.record["notes"].append("The dossier contains no error signature to compare.")
+            self.record["notes"].append(NO_DOSSIER_SIGNATURE)
         elif not all(r["signature_matched"] for r in runs):
             self.record["notes"].append("At least one local run did not match a dossier error signature.")
 
