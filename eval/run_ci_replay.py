@@ -17,12 +17,13 @@ from agents.ci import replay_skills
 from agents.ci.crb_import import parquet_sha256
 from agents.ci.eval_forks import _validated, fork_target
 from agents.ci.github_api import DEFAULT_ORG
+from agents.ci.local_env import NO_DOSSIER_SIGNATURE
 from agents.ci.fix_flow import initial_result
 from agents.ci.locks import directory_lock
 from agents.ci.pilot import _artifact, _timing_stats
 from agents.ci.replay_config import credential_names, validate_config
 from agents.ci.redact import redact_text
-from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL
+from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL, TIMEOUT_EXIT
 from agents.ci.task import read_tasks
 from agents.ci.task_runner import check_environment, credential_cleaner, describe_error, finish_result, run_task, save
 from agents.ci.workspace import _remove_readonly
@@ -254,16 +255,24 @@ def _check_one(task, config_path, config, root, work_root):
 
 
 def _blocker_category(reason):
-    kind, _, detail = reason.partition(":")
-    if kind in ("setup action", "failed action"):
-        action = detail.strip().partition("@")[0]
-        if re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", action):
-            return f"{kind}: {action}"
-        return kind
-    if kind in ("secret", "unresolved expression", "service", "job container", "conditional step",
-                "job not located", "step not located", "Linux runner not identified"):
-        return kind
-    return "other"
+    kind, colon, detail = reason.partition(":")
+    action_kind = kind.partition("(")[0].strip()
+    if colon and action_kind in ("setup action", "failed action"):
+        action = re.split(r"[@(]", detail, maxsplit=1)[0].strip()
+        if re.fullmatch(r"(?:docker://)?[\w./-]+(?::[\w.-]+)?", action):
+            return f"{action_kind}: {action}"
+        return action_kind
+    return kind.strip()
+
+
+def _not_reproduced_reasons(record):
+    runs = record["reproduction"]
+    missing = NO_DOSSIER_SIGNATURE in record["notes"]
+    return {"timeout": any(r["exit_code"] == TIMEOUT_EXIT for r in runs),
+            "zero exit": any(r["exit_code"] == 0 for r in runs),
+            "signature mismatch": not missing and any(r["exit_code"] not in (0, TIMEOUT_EXIT, None)
+                                                      and not r["signature_matched"] for r in runs),
+            "no dossier signature": missing}
 
 
 def envcheck(config_path, root, out, work_root):
@@ -275,6 +284,7 @@ def envcheck(config_path, root, out, work_root):
     out.mkdir(parents=True, exist_ok=True)
     work_root.mkdir(parents=True, exist_ok=True)
     statuses, blockers, by_repo, failures = Counter(), Counter(), defaultdict(Counter), Counter()
+    not_reproduced = Counter()
     with directory_lock(out / ".replay.lock"):
         for task in tasks:
             path = _artifact(out, "tasks", task.id, "") / "local_env.json"
@@ -292,6 +302,8 @@ def envcheck(config_path, root, out, work_root):
             by_repo[fork_target(task, forks) or task.repo][status] += 1
             if status == "blocked":
                 blockers.update(_blocker_category(reason) for reason in record["blockers"])
+            if status == "not_reproduced":
+                not_reproduced.update(_not_reproduced_reasons(record))
             if status == "setup_failed":
                 for step, attempt in enumerate(record["setup"], 1):
                     if attempt["exit_code"] != 0:
@@ -300,7 +312,8 @@ def envcheck(config_path, root, out, work_root):
                 else:
                     failures[None, None] += 1
         failed_steps = [dict(step=s, exit_code=code, count=n) for (s, code), n in failures.items()]
-        summary = dict(total=len(tasks), statuses=statuses, blockers=blockers, by_repo=by_repo, failed_steps=failed_steps)
+        summary = dict(total=len(tasks), statuses=statuses, blockers=blockers, by_repo=by_repo, failed_steps=failed_steps,
+                       not_reproduced_reasons=not_reproduced)
         save(out / "envcheck.json", summary)
         lines = ["# Environment check", "", f"Total: {len(tasks)}"]
 
@@ -310,6 +323,7 @@ def envcheck(config_path, root, out, work_root):
 
         table(["Status", "Tasks"], sorted(statuses.items()))
         table(["Blocker category", "Occurrences"], sorted(blockers.items()))
+        table(["Not reproduced reason", "Tasks"], sorted(not_reproduced.items()))
         columns = sorted(statuses)
         table(["Repository", *columns], ([repo, *(counts[s] for s in columns)] for repo, counts in sorted(by_repo.items())))
         table(["Setup step", "Exit code", "Tasks"], ((r["step"], r["exit_code"], r["count"]) for r in failed_steps))
