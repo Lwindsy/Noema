@@ -76,19 +76,23 @@ def _sign_flip(diffs, draws, rng):
     return (extreme + 1) / (draws + 1)
 
 
-def analyze(directories, manifest, *, exclude_repos=(), draws=10000, seed=32, dev_trial=False):
+def analyze(directories, import_dir, *, exclude_repos=(), draws=10000, seed=32, dev_trial=False):
     if len(directories) < 2 or draws < 1:
         raise ValueError("Provide at least two runs and a positive draw count")
     records = [json.loads((d / "run.json").read_bytes()) for d in directories]
     ids = records[0]["task_ids"]
     if not ids or len(ids) != len(set(ids)) or any(r["task_ids"] != ids for r in records):
         raise ValueError("Expected identical, nonempty task lists without duplicates")
-    if dev_trial and any(r["config"]["split"] != "dev" for r in records):
+    splits = {r["config"]["split"] for r in records}
+    if dev_trial and splits != {"dev"}:
         raise ValueError("The development trial requires development runs")
+    if len(splits) != 1 or not splits <= {"dev", "test"}:
+        raise ValueError("Expected the same dev or test split across runs")
     if not all(r["git_commit"] for r in records) or (not dev_trial and len({r["git_commit"] for r in records}) != 1):
         raise ValueError("Missing or different Git commits")
     repos = {}
-    for task in read_tasks(manifest):
+    split = records[0]["config"]["split"]
+    for task in read_tasks(import_dir / "tasks" / f"{split}.jsonl"):
         if task.id in repos:
             raise ValueError(f"Duplicate manifest task {task.id}")
         repos[task.id] = task.repo
@@ -192,7 +196,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("comparisons", nargs="+", type=Path)
-    parser.add_argument("--tasks", type=Path, required=True, help="Task metadata JSONL")
+    parser.add_argument("--import-dir", type=Path, required=True, help="Replay import directory containing tasks/<split>.jsonl")
     parser.add_argument("--out", type=Path, required=True, help="Directory for report.md and report.json")
     parser.add_argument("--exclude-repo", action="append", default=[], help="Additional one-repository exclusion")
     parser.add_argument("--seed", type=int, default=32)
@@ -200,7 +204,7 @@ def main(argv=None):
     parser.add_argument("--dev-trial", action="store_true", help="Allow different commits for development trials")
     args = parser.parse_args(argv)
     try:
-        report = analyze([args.baseline, *args.comparisons], args.tasks, exclude_repos=args.exclude_repo,
+        report = analyze([args.baseline, *args.comparisons], args.import_dir, exclude_repos=args.exclude_repo,
                          draws=args.draws, seed=args.seed, dev_trial=args.dev_trial)
         md = markdown(report)
         data = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)

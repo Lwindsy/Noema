@@ -42,7 +42,9 @@ def write(path, value):
 
 @pytest.fixture
 def trial(tmp_path):
-    manifest = tmp_path / "dev.jsonl"
+    import_dir = tmp_path / "import"
+    manifest = import_dir / "tasks" / "dev.jsonl"
+    manifest.parent.mkdir(parents=True)
     ids = [f"t{i}" for i in range(6)]
     write_tasks(manifest, (Task(i, "fixture", "dev", "python", repo, "a" * 40, "2024-01-01T00:00:00Z",
                                 "ci.yml", None, None, None, None, "unused", "b" * 40)
@@ -67,13 +69,13 @@ def trial(tmp_path):
             elif arm != "no-skill":
                 row.update(skills_injected=[], shared_from="no-skill")
             write(directory / "tasks" / i / "result.json", row)
-    return directories, manifest
+    return directories, import_dir
 
 
 def test_three_arm_report(trial, tmp_path):
-    runs, tasks = trial
+    runs, import_dir = trial
     out = tmp_path / "report"
-    assert stats.main([*map(str, runs), "--tasks", str(tasks), "--out", str(out), "--draws", "200",
+    assert stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out), "--draws", "200",
                        "--exclude-repo", "B", "--exclude-repo", "A"]) == 0
     report = json.loads((out / "report.json").read_bytes())
     assert (out / "report.md").read_text(encoding="utf-8") == stats.markdown(report)
@@ -101,7 +103,7 @@ def test_three_arm_report(trial, tmp_path):
 
 @pytest.mark.parametrize("mismatch", ["task_ids", "git_commit", "missing_result"])
 def test_invalid_runs_produce_no_report(trial, tmp_path, mismatch):
-    runs, tasks = trial
+    runs, import_dir = trial
     path = runs[1] / "run.json"
     record = json.loads(path.read_bytes())
     if mismatch == "missing_result":
@@ -111,12 +113,14 @@ def test_invalid_runs_produce_no_report(trial, tmp_path, mismatch):
         write(path, record)
     out = tmp_path / "report"
     with pytest.raises(SystemExit) as exc:
-        stats.main([*map(str, runs), "--tasks", str(tasks), "--out", str(out)])
+        stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out)])
     assert exc.value.code == 2 and not out.exists()
     if mismatch == "git_commit":
-        trial_report = stats.analyze(runs, tasks, draws=5, dev_trial=True)
+        trial_report = stats.analyze(runs, import_dir, draws=5, dev_trial=True)
         assert trial_report["method"]["dev_trial"]
         record["config"]["split"] = "test"
         write(path, record)
         with pytest.raises(ValueError, match="development"):
-            stats.analyze(runs, tasks, draws=5, dev_trial=True)
+            stats.analyze(runs, import_dir, draws=5, dev_trial=True)
+        with pytest.raises(ValueError, match="same dev or test split"):
+            stats.analyze(runs, import_dir, draws=5)
