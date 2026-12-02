@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from ..signature import SignatureRule
+from ..diagnosis.signature import SignatureRule
 
 
 class LanguageAdapter(ABC):

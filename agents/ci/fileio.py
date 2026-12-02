@@ -4,7 +4,7 @@ import json
 import os
 from uuid import uuid4
 
-from .github_api import component
+from .github.github_api import component
 
 
 def artifact_path(root, directory, task_id, suffix):

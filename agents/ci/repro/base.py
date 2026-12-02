@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..task import Task
+from ..bench.task import Task
 
 
 @dataclass(frozen=True)

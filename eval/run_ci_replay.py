@@ -13,21 +13,28 @@ from pathlib import Path
 from tempfile import TemporaryFile, mkdtemp
 from time import monotonic
 
-from agents.ci import replay_skills
-from agents.ci.crb_import import parquet_sha256
-from agents.ci.eval_forks import fork_target, validated_plan
+from agents.ci.bench.crb_import import parquet_sha256
+from agents.ci.bench.task import read_tasks
+from agents.ci.environment.local_env import NO_DOSSIER_SIGNATURE
+from agents.ci.environment.workspace import remove_readonly
+from agents.ci.experiment.pilot import timing_stats
+from agents.ci.experiment.replay_config import credential_names, validate_config
 from agents.ci.fileio import artifact_path
-from agents.ci.fix_flow import initial_result
-from agents.ci.github_api import DEFAULT_ORG
-from agents.ci.local_env import NO_DOSSIER_SIGNATURE
+from agents.ci.github.eval_forks import fork_target, validated_plan
+from agents.ci.github.github_api import DEFAULT_ORG
 from agents.ci.locks import directory_lock
-from agents.ci.pilot import timing_stats
 from agents.ci.redact import redact_text
-from agents.ci.replay_config import credential_names, validate_config
+from agents.ci.repair.fix_flow import initial_result
+from agents.ci.repair.task_runner import (
+    check_environment,
+    credential_cleaner,
+    describe_error,
+    finish_result,
+    run_task,
+    save,
+)
 from agents.ci.repro.docker import _CLIENT_VARS, CONTAINER_LABEL, TIMEOUT_EXIT, docker_control, remove_container
-from agents.ci.task import read_tasks
-from agents.ci.task_runner import check_environment, credential_cleaner, describe_error, finish_result, run_task, save
-from agents.ci.workspace import remove_readonly
+from agents.ci.skills import replay_skills
 from eval.run_gaia import REPO_ROOT, _git_commit, _read_json, _wilson, completed_jobs, existing_result, run_worker
 
 

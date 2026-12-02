@@ -4,9 +4,9 @@ import re
 import shlex
 from pathlib import Path
 
-from ..actions_expression import EXPRESSION_TOKEN, Partial
-from ..job_identity import EXPRESSION_PATTERN, REPLAY_EVENT, evaluate_condition, parse_workflow, render_value
 from ..repro.docker import DEFAULT_IMAGE, WORKDIR
+from ..workflow.actions_expression import EXPRESSION_TOKEN, Partial
+from ..workflow.job_identity import EXPRESSION_PATTERN, REPLAY_EVENT, evaluate_condition, parse_workflow, render_value
 from .python_policy import tomllib
 
 _SKIP = {

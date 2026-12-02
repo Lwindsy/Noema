@@ -9,7 +9,7 @@ and a paired fold / nofold comparison.
 ```bash
 pip install -e ".[dev,eval]"     # eval extras let the agent open xlsx / pdf attachments
 
-python -m pytest tests/test_gaia_eval.py -q                       # unit tests, no model calls
+python -m pytest tests/eval/test_gaia_eval.py -q                       # unit tests, no model calls
 python -m eval.run_gaia run --name pilot --types text --limit 50 --dry-run   # show the selection
 python -m eval.run_gaia run --name smoke --types text --limit 2 --modes fold  # smoke test
 python -m eval.run_gaia run --name pilot --types text --modes fold,nofold --workers 3 \

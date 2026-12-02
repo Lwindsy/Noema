@@ -5,14 +5,16 @@ import json
 import sys
 from pathlib import Path
 
-from . import eval_forks, fileio, pilot, validity
+from . import fileio
 from .adapters import get_adapter
-from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha256, read_log_snapshot
-from .dossier import build_dossier, render_dossier
-from .dossier_render import DEFAULT_MAX_TOKENS
-from .policy import check_policy
-from .task import read_tasks
-from .triage import route, triage
+from .bench.crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha256, read_log_snapshot
+from .bench.task import read_tasks
+from .diagnosis.dossier import build_dossier, render_dossier
+from .diagnosis.dossier_render import DEFAULT_MAX_TOKENS
+from .diagnosis.triage import route, triage
+from .experiment import pilot, validity
+from .github import eval_forks
+from .repair.policy import check_policy
 
 
 def _load_dossier(args, *, dev_only=False):

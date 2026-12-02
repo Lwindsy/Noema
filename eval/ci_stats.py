@@ -12,9 +12,9 @@ from pathlib import Path, PureWindowsPath
 from random import Random
 from statistics import mean, median, quantiles
 
-from agents.ci.eval_forks import fork_target, validated_plan
-from agents.ci.github_api import DEFAULT_ORG, component
-from agents.ci.task import read_tasks
+from agents.ci.bench.task import read_tasks
+from agents.ci.github.eval_forks import fork_target, validated_plan
+from agents.ci.github.github_api import DEFAULT_ORG, component
 from eval.run_gaia import _mcnemar_exact, _wilson
 
 
