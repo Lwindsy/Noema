@@ -124,3 +124,18 @@ def test_invalid_runs_produce_no_report(trial, tmp_path, mismatch):
             stats.analyze(runs, import_dir, draws=5, dev_trial=True)
         with pytest.raises(ValueError, match="same dev or test split"):
             stats.analyze(runs, import_dir, draws=5)
+
+
+@pytest.mark.parametrize("field", ["model", "manifest_sha256"])
+def test_formal_report_requires_matching_model_and_manifest(trial, tmp_path, capsys, field):
+    runs, import_dir = trial
+    path = runs[-1] / "run.json"
+    record = json.loads(path.read_bytes())
+    target = record["config"]["repair"] if field == "model" else record
+    target[field] = "different"
+    write(path, record)
+    out = tmp_path / "report"
+    with pytest.raises(SystemExit) as exc:
+        stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out)])
+    assert exc.value.code == 2 and field in capsys.readouterr().err and not out.exists()
+    assert stats.analyze(runs, import_dir, draws=5, dev_trial=True)["method"]["dev_trial"]

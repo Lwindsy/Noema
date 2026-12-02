@@ -90,6 +90,13 @@ def analyze(directories, import_dir, *, exclude_repos=(), draws=10000, seed=32, 
         raise ValueError("Expected the same dev or test split across runs")
     if not all(r["git_commit"] for r in records) or (not dev_trial and len({r["git_commit"] for r in records}) != 1):
         raise ValueError("Missing or different Git commits")
+    if not dev_trial:
+        models = {r["config"]["repair"].get("model") for r in records}
+        if len(models) != 1 or not all(models):
+            raise ValueError("Missing or different repair models (config.repair.model)")
+        manifests = {r.get("manifest_sha256") for r in records}
+        if len(manifests) != 1 or not all(manifests):
+            raise ValueError("Missing or different manifest_sha256 values")
     repos = {}
     split = records[0]["config"]["split"]
     for task in read_tasks(import_dir / "tasks" / f"{split}.jsonl"):
@@ -201,7 +208,7 @@ def main(argv=None):
     parser.add_argument("--exclude-repo", action="append", default=[], help="Additional one-repository exclusion")
     parser.add_argument("--seed", type=int, default=32)
     parser.add_argument("--draws", type=int, default=10000)
-    parser.add_argument("--dev-trial", action="store_true", help="Allow different commits for development trials")
+    parser.add_argument("--dev-trial", action="store_true", help="Allow different commits, models and manifest hashes in development trials")
     args = parser.parse_args(argv)
     try:
         report = analyze([args.baseline, *args.comparisons], args.import_dir, exclude_repos=args.exclude_repo,
