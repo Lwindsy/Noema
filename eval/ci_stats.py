@@ -3,14 +3,17 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import combinations
 import json
 import math
-from pathlib import Path
+import ntpath
+from pathlib import Path, PureWindowsPath
 from random import Random
 from statistics import mean, median, quantiles
 
-from agents.ci.github_api import component
+from agents.ci.eval_forks import _validated, fork_target
+from agents.ci.github_api import DEFAULT_ORG, component
 from agents.ci.task import read_tasks
 from eval.run_gaia import _mcnemar_exact, _wilson
 
@@ -76,7 +79,15 @@ def _sign_flip(diffs, draws, rng):
     return (extreme + 1) / (draws + 1)
 
 
-def analyze(directories, import_dir, *, exclude_repos=(), draws=10000, seed=32, dev_trial=False):
+def _configured_plan(record, directory):
+    path = record["config"]["outer"]["forks_plan"]
+    base = record.get("config_directory", directory)
+    if PureWindowsPath(path).is_absolute() or PureWindowsPath(base).is_absolute():
+        return PureWindowsPath(ntpath.normpath(PureWindowsPath(base) / path))
+    return (Path(base) / path).resolve()
+
+
+def analyze(directories, import_dir, *, forks_plan=None, exclude_repos=(), draws=10000, seed=32, dev_trial=False):
     if len(directories) < 2 or draws < 1:
         raise ValueError("Provide at least two runs and a positive draw count")
     records = [json.loads((d / "run.json").read_bytes()) for d in directories]
@@ -97,17 +108,31 @@ def analyze(directories, import_dir, *, exclude_repos=(), draws=10000, seed=32, 
         manifests = {r.get("manifest_sha256") for r in records}
         if len(manifests) != 1 or not all(manifests):
             raise ValueError("Missing or different manifest_sha256 values")
-    repos = {}
+    configured = {_configured_plan(r, d) for r, d in zip(records, directories)}
+    if len(configured) != 1:
+        raise ValueError("Expected the same forks_plan across runs")
+    plan_path = Path(forks_plan or configured.pop()).resolve()
+    plan_data = plan_path.read_bytes()
+    forks = _validated(json.loads(plan_data), DEFAULT_ORG)
+    tasks = {}
     split = records[0]["config"]["split"]
     for task in read_tasks(import_dir / "tasks" / f"{split}.jsonl"):
-        if task.id in repos:
+        if task.id in tasks:
             raise ValueError(f"Duplicate manifest task {task.id}")
-        repos[task.id] = task.repo
+        tasks[task.id] = task
+    repos, fallback = {}, []
     groups = defaultdict(list)
     for i in ids:
-        groups[repos[i]].append(i)
-    largest = min(groups, key=lambda repo: (-len(groups[repo]), repo))
-    exclusions = list(dict.fromkeys([largest, *exclude_repos]))
+        target = fork_target(tasks[i], forks)
+        if target is None:
+            if not dev_trial:
+                raise ValueError(f"No evaluation repository mapped for {i} ({tasks[i].repo})")
+            target = tasks[i].repo
+            fallback.append(i)
+        repos[i] = target
+        groups[target].append(i)
+    largest = sorted(groups, key=lambda repo: (-len(groups[repo]), repo))[:3]
+    exclusions = list(dict.fromkeys([*largest, *exclude_repos]))
     if set(exclusions) - groups.keys():
         raise ValueError("Unknown excluded repository")
 
@@ -118,7 +143,11 @@ def analyze(directories, import_dir, *, exclude_repos=(), draws=10000, seed=32, 
     if len(set(names)) != len(names):
         raise ValueError("Expected distinct run directories")
     clean_ids = [i for i in ids if all(rows[i].verdict != "error" for rows in runs)]
-    report = dict(method=dict(seed=seed, draws=draws, dev_trial=dev_trial, largest_repo=largest,
+    report = dict(method=dict(seed=seed, draws=draws, dev_trial=dev_trial, largest_repos=largest,
+                              forks_plan=str(plan_path), forks_plan_sha256=sha256(plan_data).hexdigest(),
+                              repository_identity="Forks of the same upstream project count as one evaluation repository."
+                              + (" Unmapped development tasks use their upstream repository." if dev_trial else ""),
+                              clusters=len(groups), upstream_fallback_tasks=fallback,
                               delta="Right minus left; rates and differences are proportions.",
                               injected="At least one arm of the pair injected a skill.",
                               bootstrap="Sample repositories with replacement; pool their tasks; percentile 95% CI.",
@@ -205,14 +234,15 @@ def main(argv=None):
     parser.add_argument("comparisons", nargs="+", type=Path)
     parser.add_argument("--import-dir", type=Path, required=True, help="Replay import directory containing tasks/<split>.jsonl")
     parser.add_argument("--out", type=Path, required=True, help="Directory for report.md and report.json")
-    parser.add_argument("--exclude-repo", action="append", default=[], help="Additional one-repository exclusion")
+    parser.add_argument("--forks-plan", type=Path, help="Local path to the common evaluation-forks plan")
+    parser.add_argument("--exclude-repo", action="append", default=[], help="Additional evaluation repository to exclude")
     parser.add_argument("--seed", type=int, default=32)
     parser.add_argument("--draws", type=int, default=10000)
     parser.add_argument("--dev-trial", action="store_true", help="Allow different commits, models and manifest hashes in development trials")
     args = parser.parse_args(argv)
     try:
-        report = analyze([args.baseline, *args.comparisons], args.import_dir, exclude_repos=args.exclude_repo,
-                         draws=args.draws, seed=args.seed, dev_trial=args.dev_trial)
+        report = analyze([args.baseline, *args.comparisons], args.import_dir, forks_plan=args.forks_plan,
+                         exclude_repos=args.exclude_repo, draws=args.draws, seed=args.seed, dev_trial=args.dev_trial)
         md = markdown(report)
         data = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
     except (OSError, KeyError, TypeError, ValueError) as exc:

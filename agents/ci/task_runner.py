@@ -14,7 +14,7 @@ from uuid import uuid4
 from .adapters import get_adapter
 from .crb_import import read_log_snapshot
 from .dossier import build_dossier
-from .eval_forks import _validated
+from .eval_forks import _validated, fork_target
 from .fix_flow import initial_result, run_fix
 from .fix_state import Budget, FixState, _write
 from .github_api import DEFAULT_ORG, credential_forms
@@ -55,12 +55,7 @@ def describe_error(exc, clean):
 
 def _fork_target(task, plan_path):
     plan = json.loads(Path(plan_path).read_bytes())
-    targets = [f["target"] for f in _validated(plan, DEFAULT_ORG)
-               if any(t["task_id"] == task.id and t["repo"] == task.repo for t in f["tasks"])]
-    if not targets:
-        return None
-    target, = targets
-    return target
+    return fork_target(task, _validated(plan, DEFAULT_ORG))
 
 
 def _outer(task, config, root, out, clean, target):
