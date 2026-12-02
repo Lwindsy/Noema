@@ -1,7 +1,5 @@
 """Attribute one completed repair to its injected skills."""
 
-from dataclasses import replace
-
 from .skill_store import SkillStore
 
 
@@ -15,7 +13,7 @@ def _advance(skill, applied, succeeded, promote_after, retire_after):
         status = "active"
     elif applied and not succeeded and stats["applied"] - stats["succeeded"] >= retire_after:
         status = "retired"
-    return replace(skill, stats=stats, status=status)
+    return stats, status
 
 
 def update_lifecycle(store: SkillStore, skills_injected, skills_used, verdict, repo, t_fail, *,
@@ -37,14 +35,12 @@ def update_lifecycle(store: SkillStore, skills_injected, skills_used, verdict, r
             applied = bool(usage_judgment(name, used))
         succeeded = applied and verdict == "fixed"
 
-        def advance(skill):
-            updated = _advance(skill, applied, succeeded, promote_after, retire_after)
-            if updated.status != skill.status:
-                changes.append(dict(name=skill.name, before=skill.status, after=updated.status))
-            return updated
-
+        skill = store.get(name)
+        stats, status = _advance(skill, applied, succeeded, promote_after, retire_after)
         if succeeded:
-            store.record_helped(name, repo, t_fail, transform=advance)
+            store.record_helped(name, repo, t_fail, expected=skill, status=status, stats=stats)
         else:
-            store.modify(name, advance)
+            store.update(name, expected=skill, status=status, stats=stats)
+        if status != skill.status:
+            changes.append(dict(name=name, before=skill.status, after=status))
     return changes

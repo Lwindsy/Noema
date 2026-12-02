@@ -48,3 +48,15 @@ def test_override_and_adjustable_thresholds(store):
         assert store.get("b").status == status
     assert store.get("a").stats == dict(retrieved=3, applied=0, succeeded=0)
     assert store.get("b").stats == dict(retrieved=3, applied=3, succeeded=2)
+
+
+@pytest.mark.parametrize("verdict", ["fixed", "rejected"])
+def test_stale_observation_cannot_overwrite_another_writer(store, monkeypatch, verdict):
+    stale = store.get("a")
+    current = store.update("a", stats={"retrieved": 2})
+    reads = iter([stale, current])
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get", lambda name: next(reads))
+        with pytest.raises(ValueError, match="changed during maintenance"):
+            update_lifecycle(store, ["a"], ["a"], verdict, OTHER, LATE)
+    assert store.get("a") == current

@@ -3,6 +3,7 @@
 import base64
 from collections import Counter
 from contextlib import nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from http.client import HTTPException
 import math
@@ -24,6 +25,7 @@ from .github_api import (
     repository,
     role_token,
 )
+from .redact import redact_text
 from .workspace import WorkspaceError, _git, _remove_readonly, _transport_error
 
 
@@ -53,6 +55,9 @@ _STANDARD_RUNNERS = frozenset({
 
 class NonstandardRunnerError(ValueError):
     """The workflow cannot be restricted to standard GitHub-hosted runners."""
+
+
+_repair_push_record = ContextVar("repair_push_record", default=None)
 
 
 def _flow_parts(value):
@@ -445,9 +450,16 @@ def _push(scratch, target, sha, branch, token, validity=False):
         ok=None,
         timeout=1800,
     )
+    record = None if validity else _repair_push_record.get()
+    if record is not None:
+        record["push_attempts"] = record.get("push_attempts", 0) + 1
     if result.returncode == 0 and any(line.startswith("*\t") for line in result.stdout.splitlines()):
         return None
-    output = (result.stderr + result.stdout).lower()
+    output = result.stderr + result.stdout
+    if record is not None:
+        safe = output.replace(auth, "[REDACTED]").replace(token, "[REDACTED]")
+        record["push_output"] = redact_text(safe)[0][-2000:]
+    output = output.lower()
     if re.search(
         r"\bshallow (?:updates?|history|roots?) (?:not allowed|is not allowed|rejected|not supported)", output
     ):
@@ -821,10 +833,11 @@ def _run_url(target, value, *, job=False):
 
 
 def _publish(task, workspace, workflow, target, run_id, branch, token, mapping, runner_stats,
-             push_lock, deepen_on_rejection, clock, validity):
+             push_lock, deepen_on_rejection, clock, validity, sleep, push_record):
     workspace = Path(workspace).resolve()
     scratch = workspace.parent / f".noema-eval-{uuid4().hex}"
     scratch.mkdir()
+    context = _repair_push_record.set(push_record) if validity is None else None
     try:
         _git(scratch, "check-ref-format", "refs/heads/" + branch, offline=True)
         sha = _candidate(scratch, workspace, task, workflow, run_id, mapping, runner_stats, validity is not None)
@@ -844,10 +857,15 @@ def _publish(task, workspace, workflow, target, run_id, branch, token, mapping, 
                     deepened = False
                 deepen_seconds = clock() - begin_fetch
                 reason = _push(*push_args) if deepened else "deepen_failed"
+            if validity is None and reason == "remote_rejected":
+                sleep(3)
+                reason = _push(*push_args)
             if validity is not None and validity.get("finish_push") is not None:
                 validity["finish_push"](reason)
         return sha, start, reason, deepened, deepen_seconds
     finally:
+        if context is not None:
+            _repair_push_record.reset(context)
         if os.name == "nt":
             shutil.rmtree(scratch, onerror=_remove_readonly)
         else:
@@ -897,6 +915,7 @@ def run_outer_loop(
     mapping = normalize_runner_map(DEFAULT_RUNNER_MAP if runner_map is None else runner_map)
     runner_stats = Counter()
     previous_runs = ()
+    push_record = {}
     if validity is not None:
         validity = dict(validity, workflow_path=_workflow_path(task.workflow_path))
     if validity is not None and validity.get("resume_sha"):
@@ -906,7 +925,7 @@ def run_outer_loop(
     else:
         sha, start, reason, deepened, deepen_seconds = _publish(
             task, workspace, workflow_text, eval_repo, run_id, branch, token, mapping, runner_stats,
-            push_lock, deepen_on_rejection, clock, validity,
+            push_lock, deepen_on_rejection, clock, validity, sleep, push_record,
         )
         if validity is not None and validity.get("after_push") is not None:
             validity["after_push"]()
@@ -944,6 +963,7 @@ def run_outer_loop(
         push_started=_stamp(start),
         deepened=deepened,
         deepen_seconds=deepen_seconds,
+        **push_record,
     )
 
 
