@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from agents.ci.adapters import get_adapter
-from agents.ci.job_identity import locate_failure
+from agents.ci.job_identity import evaluate_condition, locate_failure, render_value
 from agents.ci.repro.docker import DEFAULT_IMAGE
 
 
@@ -79,18 +79,18 @@ jobs:
 
 @pytest.mark.parametrize(("definition", "step", "blockers"), [
     ("name: Other", "Test", ["job not located"]),
-    ("strategy: {matrix: {n: [1, 2]}}\nname: build", "Test", ["job not located"]),
+    ("strategy: {matrix: {n: [1, 2]}}\nname: build", "Test", []),
     ("steps: [{name: Other, run: pytest}]", "Test", ["step not located"]),
     ("steps: [{name: Test, run: one}, {name: Test, run: two}]", "Test", ["step not located"]),
-    ("runs-on: macos-latest", "Test", ["Linux runner not identified"]),
-    ("runs-on: '${{ runner.os }}'", "Test", ["Linux runner not identified"]),
+    ("runs-on: macos-latest", "Test", ["runner not Linux"]),
+    ("runs-on: '${{ runner.os }}'", "Test", ["runner unknown"]),
     ("container: python:3.11", "Test", ["job container"]),
     ("services: {pypi_wayback: {}, postgres: {}}", "Test", ["service: pypi_wayback", "service: postgres"]),
     ("env: {TOKEN: '${{ secrets.PRIVATE }}'}", "Test", ["secret: PRIVATE"]),
     ("steps: [{uses: tool/check@v1}]", "Run tool/check@v1", ["failed action: tool/check@v1"]),
     ("steps: [{uses: ./setup}, {name: Test, run: pytest}]", "Test", ["setup action: ./setup"]),
     ("steps: [{run: 'echo ${{ env.MISSING }}'}, {name: Test, run: pytest}]", "Test",
-     ["unresolved expression: ${{ env.MISSING }}"]),
+     []),
     ("steps: [{name: Test, run: pytest, if: success()}]", "Test", ["conditional step"]),
 ])
 def test_blockers(definition, step, blockers):
@@ -144,6 +144,149 @@ jobs:
       - name: Test ${{ runner.os }}
         run: echo ${{ runner.os }} ${{ runner.arch }} ${{ github.workspace }}
 """, step="Test Linux")
-    assert spec["repro_command"] == "echo Linux ${{ runner.arch }} ${{ github.workspace }}"
-    assert spec["blockers"] == ["unresolved expression: ${{ runner.arch }}",
-                                "unresolved expression: ${{ github.workspace }}"]
+    assert spec["repro_command"] == "echo Linux X64 ${{ github.workspace }}"
+    assert spec["blockers"] == ["unresolved expression: ${{ github.workspace }}"]
+
+
+@pytest.mark.parametrize(("expr", "expected"), [
+    ("!false && (1 == '1' || false)", True), ("2 >= 2 && 2 > 1 && 1 <= 2 && 1 < 2", True),
+    ("'T' != 't'", False), ("false == null", True), ("'abc' >= 2", False),
+    ("contains(matrix.list, 'ab') && startsWith('Abc', 'a') && endsWith('ABC', 'bc')", True),
+    ("contains('abc', 'B') && !contains(matrix.list, 'missing')", True),
+    ("matrix.list[0] == 'AB' && matrix.missing == '' && env['FLAGS'] == '-q'", True),
+    ("always() && success() && !failure() && !cancelled()", True),
+    ("false && needs.x", False), ("needs.x && false", False), ("needs.x || true", True),
+    ("steps.x || false", None), ("!inputs.x", None), ("vars.flag == null", None),
+    ("${{ github.event_name == 'push' }}", None), ("${{ -2.5e1 < 0xff }}", True),
+    ("'unterminated", None), ("(true", None), ("true garbage", None), ("'it''s ok' == 'IT''S OK'", True),
+])
+def test_condition(expr, expected):
+    assert evaluate_condition(expr, matrix={"list": ["ab"]}, env={"flags": "-q"}) is expected
+
+
+def test_interpolation_only_substitutes_known_results():
+    def render(expr):
+        return render_value("${{ " + expr + " }}", {}, {}, runner_os="Linux", github={"workspace": "/workspace"})
+
+    assert render("format('{{{0}}}/{1}', runner.arch, github.workspace)") == "{X64}//workspace"
+    assert render("'a' || hashFiles('x')") == "a"
+    assert render("false && fromJSON('[]')") == "false"
+    assert render("true && 3 || 'fallback'") == "3"
+    assert render("secrets['GITHUB_TOKEN']") == render("runner.debug") == ""
+    assert render("runner.temp") == "/tmp" and render("runner.tool_cache") == "/opt/hostedtoolcache"
+    for expr in ("secrets.OTHER", "toJSON(matrix)", "needs.x && false", "env.x || inputs.x",
+                 "hashFiles('x')", "fromJSON('[]')", "github.head_ref", "github.base_ref", "github.ref",
+                 "github.event.name", "github.actor", "steps.read.outputs.v", "format('{0.x}', 'x')"):
+        assert render(expr) == "${{ " + expr + " }}"
+    assert evaluate_condition("success()", matrix={}, env={}, before_failure=False) is None
+    assert evaluate_condition(False, matrix={}, env={}) is False
+
+
+def locate(workflow, name="build", step="Test"):
+    task = SimpleNamespace(repo="example/widgets", failed_sha="a" * 40, workflow_path="ci.yml",
+                           failed_jobs=[{"job_name": name, "steps": [step]}])
+    return locate_failure(task, workflow)
+
+
+def test_static_strategy_and_github_context_are_available_to_steps():
+    workflow = """
+name: CI
+jobs:
+  build:
+    strategy: {matrix: {ver: [a, b], labels: [[self-hosted, Linux]]}}
+    runs-on: ${{ matrix.labels }}
+    steps:
+      - run: echo ${{ github.job }} ${{ matrix.ver }}
+"""
+    matrix = locate(workflow.replace("    strategy:", "    name: ${{ matrix.ver }}\n    strategy:"),
+                    "b", "Run echo build b")["matrix"]
+    text = "${{ github.workflow }} ${{ github.job }} ${{ github.sha }}"
+    assert render_value(text, matrix, {}) == "CI build " + "a" * 40
+    assert evaluate_condition("strategy.job-index == 1 && strategy.job-total == 2", matrix=matrix, env={})
+
+
+def test_repository_context_requires_explicit_replay_identity():
+    matrix = locate("jobs: {build: {runs-on: ubuntu-latest, steps: [{name: Test, run: pytest}]}}")["matrix"]
+    text = "${{ github.repository }} ${{ github.repository_owner }}"
+    replay = {"repository": "replay/widgets", "repository_owner": "replay"}
+    assert render_value(text, matrix, {}) == text
+    assert render_value(text, matrix, {}, github=replay) == "replay/widgets replay"
+    for key, upstream in (("repository", "example/widgets"), ("repository_owner", "example")):
+        condition = f"github.{key} == '{upstream}'"
+        assert evaluate_condition(condition, matrix=matrix, env={}) is None
+        assert evaluate_condition(condition, matrix=matrix, env={}, github=replay) is False
+
+
+@pytest.mark.parametrize(("display", "recorded", "expected"), [
+    ("Linux ${{ matrix.os }} / ${{ matrix.py }}", "Linux ubuntu-latest / 3.11", {"os": "ubuntu-latest", "py": "3.11"}),
+    ("${{ matrix.a }}${{ matrix.b }}: ${{ matrix.os }}", "abc: ubuntu-latest", {"os": "ubuntu-latest"}),
+    ("${{ matrix.a }}-${{ matrix.b }}: ${{ matrix.os }}", "x-y-z: ubuntu-latest", {"os": "ubuntu-latest"}),
+    ("${{ matrix.config['flavor'] }}", "debug", {"config": {"flavor": "debug"}}),
+    ("Build", "Build (ubuntu-latest, 3.11)", {"os": "ubuntu-latest", "py": "3.11"}),
+])
+def test_partial_matrix_only_recovers_unambiguous_spans(display, recorded, expected):
+    workflow = """
+jobs:
+  build:
+    name: DISPLAY
+    strategy: {matrix: {os: [ubuntu-latest], py: "${{ needs.prepare.outputs.versions }}"}}
+    runs-on: ubuntu-latest
+    steps: [{name: Test, run: pytest}]
+""".replace("DISPLAY", json.dumps(display))
+    result = locate(workflow, recorded)
+    assert result["blockers"] == [] and result["matrix"] == expected
+    assert render_value("${{ matrix.unrecorded }}", result["matrix"], {}) == "${{ matrix.unrecorded }}"
+    assert evaluate_condition("strategy.job-total > 0", matrix=result["matrix"], env={}) is None
+
+
+def test_ambiguous_jobs_reusable_workflows_and_unknown_matrix_runner():
+    workflow = """
+jobs:
+  build:
+    name: ${{ needs.a.outputs.label }}
+    runs-on: ${{ matrix.os }}
+    strategy: {matrix: "${{ fromJSON(needs.a.outputs.matrix) }}"}
+    steps: [{name: Test, run: pytest}]
+"""
+    assert locate(workflow)["blockers"] == ["runner unknown"]
+    assert locate(workflow + "  other: {name: build, runs-on: ubuntu-latest}")["blockers"] == ["job not located"]
+    assert locate("jobs: {build: {uses: './other.yml'}}", "build / lint")["blockers"] == ["reusable workflow job"]
+
+
+def test_display_value_does_not_assume_text_or_boolean():
+    workflow = """
+jobs:
+  build:
+    name: flag ${{ matrix.flag }}
+    strategy: {matrix: "${{ needs.prepare.outputs.matrix }}"}
+    runs-on: ubuntu-latest
+    steps: [{name: Test, run: pytest}]
+"""
+    matrix = locate(workflow, "flag false")["matrix"]
+    assert render_value("${{ matrix.flag }}", matrix, {}) == "false"
+    assert evaluate_condition("matrix.flag", matrix=matrix, env={}) is None
+
+
+def test_unresolved_step_label_can_collide_with_a_known_one():
+    result = locate("""
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [{name: Test, run: one}, {name: "${{ needs.prepare.outputs.label }}", run: two}]
+""")
+    assert result["blockers"] == ["step not located"]
+
+
+def test_step_name_uses_scoped_env_and_object_matrix_env():
+    result = locate("""
+name: CI
+env: {ORIGIN: "${{ github.workflow }}"}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env: {LABEL: "${{ env.ORIGIN }}"}
+    strategy: {matrix: {include: [{settings: {SUITE: unit}}]}}
+    steps: [{name: "${{ env.LABEL }} ${{ env.SUITE }}", env: "${{ matrix.settings }}", run: pytest}]
+""", "build (unit)", "CI unit")
+    assert result["blockers"] == [] and result["job"]["steps"][0]["env"] == {"SUITE": "unit"}
+    assert evaluate_condition("env.FLAG", matrix={}, env={"FLAG": False}) is True
