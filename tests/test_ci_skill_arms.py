@@ -7,6 +7,7 @@ import pytest
 from agents.ci import replay_skills as arms, task_runner as runner
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_flow import initial_result
+from agents.ci.github_api import DEFAULT_ORG
 from agents.ci.replay_config import validate_config
 from agents.ci.skill_learn import EXTRACTOR, MAINTAINER
 from agents.ci.skill_retrieve import SELECTION_PROMPT
@@ -14,11 +15,13 @@ from agents.ci.skill_store import SkillStore
 from agents.ci.task import write_tasks
 from agents.pricing import estimate_cost
 from eval import run_ci_replay as replay
+from eval.run_ci_replay import run_one as run_worker_task
 from tests.test_ci_task_runner import configuration, local_task
 from tests.test_ci_workspace import task as make_task
+from tests.mock_llm import MockLLM
 
 
-SKILLS = dict(base_run="base", top_k=5, max_selected=2, max_chars=2000, promote_after=1, retire_after=1)
+SKILLS = dict(base_run="base", top_k=5, max_selected=2, max_chars=2000, promote_after=1, retire_after=1, repo_identity="task")
 
 
 def config(arm="no-skill"):
@@ -39,7 +42,8 @@ def test_skill_configuration_requires_each_field(key):
 
 
 @pytest.mark.parametrize("updates", [dict(workers=2), dict(arm="no-skill"), dict(learning=None),
-                                     dict(skills=SKILLS | {"promote_after": 0}), dict(skills=SKILLS | {"top_k": -1})])
+                                     dict(skills=SKILLS | {"promote_after": 0}), dict(skills=SKILLS | {"top_k": -1}),
+                                     dict(skills=SKILLS | {"repo_identity": "other"}), dict(skills=SKILLS | {"repo_identity": "eval_repo"})])
 def test_invalid_skill_configuration(updates):
     with pytest.raises(ValueError):
         validate_config(config("repo-skill") | updates)
@@ -47,6 +51,19 @@ def test_invalid_skill_configuration(updates):
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 def test_skill_query_uses_repair_transport_and_pricing(env, protocol, monkeypatch):
+    attempts = []
+    original = MockLLM._handler
+    def flaky(server):
+        handler = original(server)
+        dispatch = getattr(handler, "_" + protocol)
+        def request(self, req):
+            attempts.append(req)
+            if len(attempts) == 1:
+                return self._json(503, {"error": {"message": "temporarily unavailable"}})
+            return dispatch(self, req)
+        setattr(handler, "_" + protocol, request)
+        return handler
+    monkeypatch.setattr(MockLLM, "_handler", flaky)
     _, server = env(protocol, [])
     monkeypatch.setenv("FIXTURE_KEY", "fixture-key")
     role = dict(model="gpt-5-nano", protocol=protocol, api_key_env="FIXTURE_KEY",
@@ -58,7 +75,8 @@ def test_skill_query_uses_repair_transport_and_pricing(env, protocol, monkeypatc
         assert await side_query("Select", "[]") == "[]"
         return usage_snapshot()
     usage = arms._call(role, str, probe)
-    assert server.side_queries == 1 and usage["input_tokens"] == 7777 and usage["output_tokens"] == 333
+    assert len(attempts) == 2 and server.side_queries == 1
+    assert usage["input_tokens"] == 7777 and usage["output_tokens"] == 333
     assert usage["cost_usd"] == pytest.approx(estimate_cost(role["model"], 7777, 333)[0])
     monkeypatch.setenv("FIXTURE_KEY", "")
     with pytest.raises(ValueError, match="configured repair credential"):
@@ -81,6 +99,9 @@ def trial(tmp_path, monkeypatch):
     write_tasks(imported / "tasks/dev.jsonl", reversed(tasks))
     by_id = {t.id: t for t in tasks}
     repaired, retrieved, models, prepared = [], [], [], []
+    now = [1000.0]
+    monkeypatch.setattr(arms, "monotonic", lambda: now[0])
+    monkeypatch.setattr(runner, "monotonic", lambda: now[0])
     monkeypatch.setattr(replay, "_git_commit", lambda: "fixture-commit")
     monkeypatch.setenv("FIXTURE_KEY", "local-test-key")
     monkeypatch.setattr(runner, "checkout_workspace", lambda *a, **kw: None)
@@ -99,6 +120,8 @@ def trial(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.LocalEnvironment, "prepare", track_prepare)
 
     def repair(task, arm, model, state, session, out_dir, **kwargs):
+        session._record_injection()
+        now[0] += 10
         repaired.append((arm, task))
         assert state.budget_used["turns"] == state.budget_used["cost_usd"] == 0
         if arm == "no-skill":
@@ -141,6 +164,7 @@ def trial(tmp_path, monkeypatch):
     draft = dict(name="fix-import", description="Fix import", body="Fix the import.", forbidden=[], verify="pytest")
 
     def call(role, clean, op, *args, **kwargs):
+        now[0] += 2 if op is checked else 3
         count = 0
         async def query(system, user):
             nonlocal count
@@ -212,11 +236,13 @@ def test_paired_arms_time_isolation_and_recovery(trial, tmp_path, monkeypatch):
         for t in tasks:
             r = row(arm, t)
             assert r["skill_updates_complete"]
+            assert r["skill_seconds"] == 2 + 3 * (r["verdict"] == "fixed")
+            assert r["wall_seconds"] == 10 + r["skill_seconds"]
             assert r["usage"]["cost_usd"] == pytest.approx(.1 + r["usage"]["skills"]["cost_usd"])
             if not r["skills_injected"]:
                 assert r["shared_from"] == "no-skill" and (arm, t.id) not in repaired
                 for key, value in row("base", t).items():
-                    if key not in {"usage", "arm", "shared_from"}:
+                    if key not in {"usage", "arm", "shared_from", "skill_seconds", "wall_seconds"}:
                         assert r[key] == value
             else:
                 assert r["shared_from"] is None and repaired.count((arm, t.id)) == 1
@@ -282,14 +308,74 @@ def test_worker_resolves_relative_base_and_shares_triage_result(tmp_path, monkey
     assert result["selection_reason"] == "triage_blocked"
 
 
-def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path, monkeypatch):
+def test_repository_identity_is_shared_by_all_skill_operations(trial, tmp_path):
     tasks, run, *_ = trial
-    run("no-skill")
-    monkeypatch.setattr(arms, "skill_repo", lambda t, cfg: "project/ab" if t.repo in ("org/a", "org/b") else t.repo)
-    run("repo-skill")
+    target = DEFAULT_ORG + "/ab"
+    plan = tmp_path / "forks.json"
+    runner.save(plan, dict(org=DEFAULT_ORG, forks=[
+        dict(source="upstream/" + project, target=DEFAULT_ORG + "/" + project,
+             tasks=[dict(task_id=t.id, repo=t.repo) for t in tasks[:-1] if t.repo in repos])
+        for project, repos in (("ab", {"org/a", "org/b"}), ("c", {"org/c"}))]))
+    outer = dict(kind="github", forks_plan=str(plan), token_env="TEST_TOKEN")
+    run("no-skill", outer=outer)
+    run("repo-skill", outer=outer, skills=SKILLS | {"repo_identity": "eval_repo"})
     out = tmp_path / "repo-skill"
     assert arms.read(out / "tasks" / tasks[3].id / "result.json")["skills_injected"] == ["fix-import"]
     skill = SkillStore(out / "skills", False).get("fix-import")
-    assert skill.repo == "project/ab" and skill.helped_repos == ["project/ab"]
+    assert skill.repo == target and skill.helped_repos == [target] and skill.scope == "repo"
     events = [json.loads(line) for line in (out / "skill_events.jsonl").read_bytes().splitlines()]
-    assert all(e["repo"] == "project/ab" for e in events if e["task_id"] == tasks[3].id)
+    assert all(e["repo"] == target for e in events if e["task_id"] == tasks[3].id)
+    missing = arms.read(out / "tasks" / tasks[-1].id / "result.json")
+    assert missing["shared_from"] == "no-skill" and missing["skill_repo"] is None
+    assert "No evaluation fork" in missing["selection_reason"]
+
+
+@pytest.mark.parametrize("stage", ["checkout", "selection", "environment", "worker_before", "worker_after", "repair"])
+def test_failure_shares_base_only_before_injection(trial, tmp_path, monkeypatch, stage):
+    tasks, run, *_ = trial
+    run("no-skill")
+    t = tasks[1]
+    directory = tmp_path / "repo-skill/tasks" / t.id
+    def fail():
+        raise RuntimeError(f"failure in {stage}")
+    if stage == "checkout":
+        checkout = runner.checkout_workspace
+        monkeypatch.setattr(runner, "checkout_workspace", lambda item, *a, **k: fail() if item == t else checkout(item, *a, **k))
+    elif stage == "selection":
+        retrieve = arms.retrieve_skills
+        async def select(store, repo, when, signature, variables, summary, **kw):
+            if summary == t.id:
+                fail()
+            return await retrieve(store, repo, when, signature, variables, summary, **kw)
+        monkeypatch.setattr(arms, "retrieve_skills", select)
+    elif stage == "environment":
+        prepare = runner.LocalEnvironment.prepare
+        monkeypatch.setattr(runner.LocalEnvironment, "prepare",
+                            lambda self, item, *a, **k: fail() if item == t else prepare(self, item, *a, **k))
+    elif stage == "repair":
+        repair = runner.run_fix
+        def fixed(**kw):
+            if kw["task"] == t.id:
+                kw["session"]._record_injection()
+                fail()
+            return repair(**kw)
+        monkeypatch.setattr(runner, "run_fix", fixed)
+    else:
+        one = replay.run_one
+        def crash(*args, **kw):
+            if stage == "worker_after":
+                runner.save(directory / "skill_selection.json", dict(skills_selected=["fix-import"], selection_seconds=2))
+                (directory / "trace.jsonl").write_text('{"event":"skill_injection"}\n', encoding="utf-8")
+            return "crash"
+        monkeypatch.setattr(replay, "run_worker", crash)
+        monkeypatch.setattr(replay, "run_one", lambda item, *a: (run_worker_task if item == t else one)(item, *a))
+    run("repo-skill")
+    r = arms.read(directory / "result.json")
+    pre = stage not in ("repair", "worker_after")
+    assert r["verdict"] == ("fixed" if pre else "error")
+    assert r["shared_from"] == ("no-skill" if pre else None)
+    assert r["skills_injected"] == ([] if pre else ["fix-import"])
+    if pre:
+        assert ("Worker crash" if stage == "worker_before" else f"failure in {stage}") in r["selection_reason"]
+        log = (tmp_path / "repo-skill/skill_events.jsonl").read_text()
+        assert any(e.get("reason") == r["selection_reason"] for e in map(json.loads, log.splitlines()) if e["task_id"] == t.id)

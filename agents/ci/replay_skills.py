@@ -6,11 +6,14 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from agents.agent import Agent
 from .dossier_render import primary_error
+from .eval_forks import _validated, fork_target
 from .fix_flow import _usage
 from .fix_state import _write
+from .github_api import DEFAULT_ORG
 from .pilot import _artifact
 from .skill_learn import _gate as learning_gate, learn_skill
 from .skill_lifecycle import update_lifecycle
@@ -28,7 +31,10 @@ def read(path):
 
 def skill_repo(task, config):
     """Repository identity for skill evidence. Checkout and outer CI use the original task."""
-    return task.repo
+    if config["skills"]["repo_identity"] == "task":
+        return task.repo
+    plan = read(Path(config["outer"]["forks_plan"]))
+    return fork_target(task, _validated(plan, DEFAULT_ORG))
 
 
 def _call(role, clean, operation, *args, **kwargs):
@@ -46,7 +52,7 @@ def _call(role, clean, operation, *args, **kwargs):
                           api_base=role["api_base"] if openai else None,
                           anthropic_base_url=None if openai else role["api_base"],
                           reasoning_effort=role.get("reasoning_effort"), custom_system_prompt=system,
-                          is_sub_agent=True, retry_requests=False, enable_mcp=False)
+                          is_sub_agent=True, retry_requests=True, enable_mcp=False)
         return clean(await agent._build_side_query(max_tokens=2200)(system, clean(user)))
 
     def snapshot():
@@ -78,24 +84,36 @@ def _materialize(store, records):
         store._save(Skill(**fields))
 
 
-def select(task, config, out, dossier, clean):
-    run = out.parent.parent
-    store = _store(run, config)
+def _cohort(store, run, when):
     # Equal-time failures see the same pre-cohort bodies, counters and visibility.
     clock = run / ".skill-view.json"
     view = read(clock) if clock.exists() else {}
+    if view.get("failed_at") == when:
+        return view["skills"]
+    save(clock, dict(failed_at=when, skills=_records(store)))
+    return None
+
+
+def select(task, config, out, dossier, clean):
+    start = monotonic()
+    selection = out / "skill_selection.json"
+    save(selection, dict(selection_started=start))
+    repo = skill_repo(task, config)
+    if repo is None:
+        raise ValueError("No evaluation fork configured for this task.")
+    run = out.parent.parent
+    store = _store(run, config)
+    view = _cohort(store, run, task.failed_at)
     with TemporaryDirectory(dir=out) as tmp:
-        if view.get("failed_at") == task.failed_at:
+        if view is not None:
             store = SkillStore(tmp, store.layered)
-            _materialize(store, view["skills"])
-        else:
-            save(clock, dict(failed_at=task.failed_at, skills=_records(store)))
+            _materialize(store, view)
         error = primary_error(dossier.get("errors", [])) or {}
         options = {k: config["skills"][k] for k in ("top_k", "max_selected", "max_chars")}
-        found = _call(config["repair"], clean, retrieve_skills, store, skill_repo(task, config), task.failed_at,
+        found = _call(config["repair"], clean, retrieve_skills, store, repo, task.failed_at,
                       dossier.get("signature") or "", dossier.get("variables", []), error.get("message", ""), **options)
-    save(out / "skill_selection.json", dict(skill_candidates=found.candidates, skills_injected=found.skills_injected,
-                                           selection_reason=found.reason, selection_usage=found.usage))
+    save(selection, dict(skill_repo=repo, skill_candidates=found.candidates, skills_selected=found.skills_injected,
+                         selection_seconds=monotonic() - start, selection_reason=found.reason, selection_usage=found.usage))
     return found
 
 
@@ -107,12 +125,23 @@ def _charge(result, usage):
         total[k] = total.get(k, 0) + v
 
 
-def checkpoint(result, out):
+def checkpoint(result, out, config, *, injected=False):
     result.setdefault("shared_from", None)
     result.setdefault("skills_injected", [])
+    result.setdefault("skill_seconds", 0.0)
     if result["arm"] != "no-skill":
-        selection = out / "skill_selection.json"
-        result.update(read(selection) if selection.exists() else {})
+        path = out / "skill_selection.json"
+        selection = read(path) if path.exists() else {}
+        if "selection_started" in selection:
+            selection["selection_seconds"] = max(0, monotonic() - selection.pop("selection_started"))
+        seconds = selection.get("selection_seconds", 0)
+        if not injected:
+            reason = result.get("selection_reason") or result.get("reason") or selection.get("selection_reason") or "not_injected"
+            source = _artifact(Path(config["skills"]["base_run"]), "tasks", result["task_id"], "")
+            result = read(source / "result.json") | dict(arm=result["arm"], shared_from="no-skill")
+            selection["selection_reason"] = reason
+            result["wall_seconds"] += seconds
+        result.update(selection, skills_injected=selection.get("skills_selected", []) if injected else [], skill_seconds=seconds)
         _charge(result, result.get("selection_usage", {}))
         result["skill_updates_complete"] = False
     save(out / "result.json", result)
@@ -130,11 +159,25 @@ def _transitions(before, after):
 
 
 def _prepare_update(task, config, out, result, store, clean):
-    task = replace(task, repo=skill_repo(task, config))
+    start = monotonic()
+    repo = result.get("skill_repo")
+    if repo is None:
+        try:
+            repo = skill_repo(task, config)
+        except (OSError, ValueError, KeyError) as exc:
+            identity_error = clean(f"Cannot resolve skill repository: {exc}")[:300]
+        else:
+            identity_error = "No evaluation fork configured for this task."
     names = result["skills_injected"]
     events = [dict(event="retrieve", candidates=result.get("skill_candidates", []), reason=result.get("selection_reason", "not_run")),
               dict(event="inject", skills=names, skills_used=result.get("skills_used", []),
                    finish_called=result.get("finish_called"), verdict=result["verdict"])]
+    if repo is None:
+        events.append(dict(event="not_learned", skill=None, reason=identity_error))
+        return dict(skills={}, events=[dict(task_id=task.id, repo=None, task_repo=task.repo, failed_at=task.failed_at, **e)
+                                       for e in events], usage=_usage(), seconds=monotonic()-start)
+    task_repo = task.repo
+    task = replace(task, repo=repo)
     before = _records(store)
     with TemporaryDirectory(dir=out) as tmp:
         stage = SkillStore(tmp, store.layered)
@@ -163,8 +206,9 @@ def _prepare_update(task, config, out, result, store, clean):
                        action=learned["action"], reason=learned["reason"]))
     events.extend(_transitions(used, after))
     changed = {k: s for k, s in after.items() if s != before.get(k)}
-    return dict(skills=changed, events=[dict(task_id=task.id, repo=task.repo, failed_at=task.failed_at, **e) for e in events],
-                usage=learned["usage"])
+    return dict(skills=changed, events=[dict(task_id=task.id, repo=task.repo, task_repo=task_repo,
+                                             failed_at=task.failed_at, **e) for e in events],
+                usage=learned["usage"], seconds=monotonic() - start)
 
 
 def complete(task, config, out, clean):
@@ -174,6 +218,7 @@ def complete(task, config, out, clean):
         return result
     run = out.parent.parent
     store = _store(run, config)
+    _cohort(store, run, task.failed_at)
     journal = out / "skill_update.json"
     if not journal.exists():
         save(journal, _prepare_update(task, config, out, result, store, clean))
@@ -184,6 +229,9 @@ def complete(task, config, out, clean):
     if not any(json.loads(line)["task_id"] == task.id for line in prior.splitlines()):
         _write(log, prior + b"".join((json.dumps(e) + "\n").encode() for e in update["events"]))
     _charge(result, update["usage"])
+    result["skill_repo"] = update["events"][0]["repo"]
+    result["skill_seconds"] += update["seconds"]
+    result["wall_seconds"] += update["seconds"]
     result["skill_updates_complete"] = True
     save(out / "result.json", result)
     return result

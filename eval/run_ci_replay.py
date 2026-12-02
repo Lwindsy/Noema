@@ -92,7 +92,7 @@ def run_one(task, config, root, out, work_root, *, url=None):
         if result is None:
             result = initial_result(task.id, config["arm"], config["repair"]["model"])
             result["reason"] = reason or f"Worker {status}. See worker.log."
-            return finish_result(result, directory, start, errors)
+            return finish_result(result, directory, start, errors, config)
     if errors:
         result["cleanup_errors"].extend(errors)
         save(directory / "result.json", result)
@@ -197,7 +197,7 @@ def replay(config_path, root, out, work_root):
                     return saved
                 result = initial_result(task.id, config["arm"], config["repair"]["model"])
                 result["reason"] = describe_error(exc, credential_cleaner(config))
-                return finish_result(result, directory, start, [])
+                return finish_result(result, directory, start, [], config)
 
         for task, future in completed_jobs(pending, config["workers"], execute, admit):
             result = future.result()

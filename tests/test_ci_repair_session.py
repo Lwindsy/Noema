@@ -87,6 +87,19 @@ def make_session(env, tmp_path, monkeypatch):
         server._server.server_close()
 
 
+@pytest.mark.parametrize("turns,requests", [(0, 0), (3, 2)])
+def test_injection_receipt_marks_first_actual_request(make_session, tmp_path, turns, requests):
+    session, mock = make_session("openai", [call("read_file", file_path="a.txt"), finish("give_up")],
+                                 limits={"turns": turns}, skills_text="Example skill", skills_injected=["example"])
+    session.run()
+    events = [r["event"] for r in rows(tmp_path / "trace.jsonl")]
+    assert len(mock.requests) == requests
+    assert events.count("skill_injection") == int(requests > 0)
+    if requests:
+        assert events.index("skill_injection") < events.index("model_call")
+        assert "Example skill" in json.dumps(mock.requests[0])
+
+
 def test_finish_declarations_reach_result_json(make_session):
     script = [call("finish", outcome="give_up", summary="Tried a", skills_used=["a", "unknown"])]
     session, _ = make_session("openai", script, skills_injected=["a", "b"])

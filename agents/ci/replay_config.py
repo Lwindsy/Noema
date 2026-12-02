@@ -62,7 +62,10 @@ def validate_config(data):
             raise ValueError("Skill arms require one worker and learning.ci_passes")
         threshold = lambda x: count(x) and x > 0
         _fields(data.get("skills"), dict(base_run=_text, top_k=count, max_selected=count, max_chars=count,
-                                         promote_after=threshold, retire_after=threshold))
+                                         promote_after=threshold, retire_after=threshold,
+                                         repo_identity=lambda x: x in ("eval_repo", "task")))
+        if data["skills"]["repo_identity"] == "eval_repo" and data["outer"].get("kind") != "github":
+            raise ValueError("eval_repo identity requires an outer forks_plan")
     for role in ("repair", "review", "triage"):
         if data.get(role) is not None:
             _fields(data[role], dict(model=_text, protocol=lambda x: x in ("openai", "anthropic"),

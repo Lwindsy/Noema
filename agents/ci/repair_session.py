@@ -162,6 +162,7 @@ class _RepairAgent(UnattendedAgent):
 
     def _request_messages(self, messages):
         self.session._check_limit()
+        self.session._record_injection()
         return [*super()._request_messages(messages), {"role": "user", "content": self.block}]
 
     async def _dispatch_tool_calls(self, calls, early_executions=None):
@@ -239,10 +240,16 @@ class RepairSession(ModelSession):
         self.tools, self.budget = tools, budget
         self.workspace, self.base = Path(workspace).resolve(), base
         self.skills_text = skills_text
+        self._injection_recorded = False
         self.local_environment = local_environment
         self._definitions = tools.definitions()
         self._history = self._outcome = None
         self._lock = Lock()
+
+    def _record_injection(self):
+        if self.skills_text and not self._injection_recorded:
+            self._event("skill_injection")
+            self._injection_recorded = True
 
     def _check_limit(self):
         used = self.state.budget_used

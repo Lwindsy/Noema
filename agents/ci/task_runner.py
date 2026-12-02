@@ -107,7 +107,7 @@ def _confirm(result, outer, work, base, state, clean):
     result.update(ci_passes=2 if status == "pass" else 1, confirm=status, confirm_seconds=monotonic() - start)
 
 
-def finish_result(result, out, start, cleanup):
+def finish_result(result, out, start, cleanup, config=None):
     local_path = out / "local_env.json"
     if not local_path.is_file():
         save(local_path, dict(status="not_started", image=None, blockers=[], notes=[], setup=[],
@@ -115,6 +115,7 @@ def finish_result(result, out, start, cleanup):
     local = json.loads(local_path.read_bytes())
     result["local_env"] = {key: local[key] for key in ("status", "blockers")}
     calls, unknown, gates = 0, set(), Counter()
+    injected = False
     trace = out / "trace.jsonl"
     if trace.exists():
         with trace.open("rb") as stream:
@@ -127,6 +128,8 @@ def finish_result(result, out, start, cleanup):
                     cleanup.append("Incomplete trace accounting.")
                     break
                 calls += event["event"] == "model_call"
+                if event["event"] == "skill_injection":
+                    injected = True
                 if event["event"] == "tool_call" and event.get("name") == "finish" and event.get("ok"):
                     result["finish_called"] = True
                     if isinstance(event.get("skills_used"), list):
@@ -152,7 +155,7 @@ def finish_result(result, out, start, cleanup):
             result.update(turns=used["turns"], outer_ci_runs=used["outer_ci_runs"])
         except (ValueError, OSError):
             cleanup.append("Incomplete state accounting.")
-    return replay_skills.checkpoint(result, out)
+    return replay_skills.checkpoint(result, out, config, injected=injected)
 
 
 def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url=None, read_tests=None,
@@ -185,7 +188,7 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
             target = _fork_target(task, config["outer"]["forks_plan"])
             if target is None:
                 result["reason"] = "No evaluation fork configured for this task."
-                return finish_result(result, out, start, cleanup)
+                return finish_result(result, out, start, cleanup, config)
         Path(workspace_root).mkdir(parents=True, exist_ok=True)
         work = Path(mkdtemp(dir=workspace_root)).resolve()
         checkout_workspace(task, work, url=url, branch=f"noema/fix-{uuid4().hex}")
@@ -200,11 +203,8 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
         if "skills" in config:
             found = None if blocked else replay_skills.select(task, config, out, dossier, clean)
             if found is None or not found.skills_injected:
-                source = _artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "")
-                shared = replay_skills.read(source / "result.json")
-                if blocked:
-                    shared["selection_reason"] = "triage_blocked"
-                return replay_skills.checkpoint(shared | dict(arm=config["arm"], shared_from="no-skill"), out)
+                result["selection_reason"] = "triage_blocked" if blocked else found.reason or "none_selected"
+                return replay_skills.checkpoint(result, out, config)
         if blocked:
             result.update(verdict="gave_up", reason=f"{diagnosis['category']}: {diagnosis['reason']}",
                           triage_blocked=True)
@@ -245,4 +245,4 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
                 shutil.rmtree(work, onerror=_remove_readonly)
             except OSError:
                 cleanup.append("Workspace cleanup failed.")
-    return finish_result(result, out, start, cleanup)
+    return finish_result(result, out, start, cleanup, config)
