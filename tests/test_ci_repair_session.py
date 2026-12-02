@@ -89,8 +89,13 @@ def make_session(env, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("turns,requests,prior_receipt", [(0, 0, False), (3, 2, False), (3, 2, True)])
 def test_injection_receipt_marks_first_actual_request(make_session, tmp_path, turns, requests, prior_receipt):
-    session, mock = make_session("openai", [call("read_file", file_path="a.txt"), finish("give_up")],
-                                 limits={"turns": turns}, skills_text="Example skill", skills_injected=["example"])
+    session, mock = make_session(
+        "openai",
+        [call("read_file", file_path="a.txt"), finish("give_up")],
+        limits={"turns": turns},
+        skills_text="Example skill",
+        skills_injected=["example"],
+    )
     if prior_receipt:
         (tmp_path / "trace.jsonl").write_text('{"event":"skill_injection"}\n', encoding="utf-8")
     session.run()
@@ -106,9 +111,20 @@ def test_finish_declarations_reach_result_json(make_session):
     script = [call("finish", outcome="give_up", summary="Tried a", skills_used=["a", "unknown"])]
     session, _ = make_session("openai", script, skills_injected=["a", "b"])
     out = session.state.directory
-    run_fix(task=session.state.task_id, arm="repo-skill", model=session.model, state=session.state,
-            session=session, workspace=session.workspace, base=session.base, adapter=None, gates={},
-            budget=session.budget, max_rounds=1, out_dir=out)
+    run_fix(
+        task=session.state.task_id,
+        arm="repo-skill",
+        model=session.model,
+        state=session.state,
+        session=session,
+        workspace=session.workspace,
+        base=session.base,
+        adapter=None,
+        gates={},
+        budget=session.budget,
+        max_rounds=1,
+        out_dir=out,
+    )
     result = json.loads((out / "result.json").read_bytes())
     assert result["verdict"] == "gave_up" and result["finish_called"] is True and result["skills_used"] == ["a"]
 
@@ -220,9 +236,7 @@ def test_complete_session_and_immutable_prefix(protocol, make_session, tmp_path,
         previous = msgs
         assert req["tools"] == mock.requests[0]["tools"]
         if protocol == "anthropic":
-            assert req["system"] == [
-                dict(type="text", text=SYSTEM_PROMPT, cache_control={"type": "ephemeral"})
-            ]
+            assert req["system"] == [dict(type="text", text=SYSTEM_PROMPT, cache_control={"type": "ephemeral"})]
             assert req["tools"][-1]["cache_control"] == {"type": "ephemeral"}
             wire = [{k: v for k, v in t.items() if k != "cache_control"} for t in req["tools"]]
         else:
@@ -242,9 +256,7 @@ def test_complete_session_and_immutable_prefix(protocol, make_session, tmp_path,
     assert "A changed format" in final_state and "a.txt" in final_state and "+1 / -1" in final_state
     assert "diff --git" not in final_state
     trace = rows(tmp_path / "trace.jsonl")
-    assert [r["event"] for r in trace] == ["session_start"] + ["model_call", "tool_call"] * 5 + [
-        "session_end"
-    ]
+    assert [r["event"] for r in trace] == ["session_start"] + ["model_call", "tool_call"] * 5 + ["session_end"]
     assert trace[5]["tool_calls"][0]["name"] == "bash" and not trace[6]["ok"]
     assert trace[1]["cache_read_tokens"] == 30
     assert trace[1]["input_tokens"] == (140 if protocol == "anthropic" else 100)
@@ -261,9 +273,7 @@ def test_feedback_and_give_up(protocol, make_session, tmp_path):
     ]
     session, mock = make_session(protocol, script)
     assert session.run()["outcome"] == "submit"
-    session.state.record_attempt(
-        session.workspace, session.base, "inner", "fixture failed", "fixture-signature"
-    )
+    session.state.record_attempt(session.workspace, session.base, "inner", "fixture failed", "fixture-signature")
     feedback = "Gate feedback\nThe reproduction still fails."
     assert session.continue_with(feedback)["outcome"] == "give_up"
     msgs = history(mock.requests[2], protocol)
@@ -271,9 +281,7 @@ def test_feedback_and_give_up(protocol, make_session, tmp_path):
     before = history(mock.requests[1], protocol)
     assert msgs[: len(before)] == before
     last = json.dumps(mock.requests[-1]["messages"][-1])
-    assert all(
-        x in last for x in ["refuted", "A check disproved it", "fixture-signature", "fixture failed", "inner"]
-    )
+    assert all(x in last for x in ["refuted", "A check disproved it", "fixture-signature", "fixture failed", "inner"])
     assert session.continue_with("again")["outcome"] == "error" and len(mock.requests) == 4
     assert len(session.tools.calls) == 4 and session.state.budget_used["turns"] == 4
 
@@ -301,9 +309,7 @@ def test_budget_blocks_the_next_request(make_session, key, limit, expected, tmp_
         key,
         expected,
     )
-    assert (
-        len(mock.requests) == expected and FixState.load(tmp_path / "state").budget_used["turns"] == expected
-    )
+    assert len(mock.requests) == expected and FixState.load(tmp_path / "state").budget_used["turns"] == expected
 
 
 def test_tool_time_counts_before_another_call(make_session, tmp_path):
@@ -380,9 +386,7 @@ def test_compresses_only_older_process_and_keeps_state(protocol, make_session, p
     script = [call("read_file", file_path="a.txt"), call("read_file", file_path="b.txt"), finish("give_up")]
     for turn in script:
         turn["input_tokens"] = pressure
-    session, mock = make_session(
-        protocol, script, context_limits=ContextLimits(window_tokens=100000, state_chars=512)
-    )
+    session, mock = make_session(protocol, script, context_limits=ContextLimits(window_tokens=100000, state_chars=512))
     session.workspace.joinpath("a.txt").write_text("first tool evidence " * 100, encoding="utf-8")
     assert session.run()["outcome"] == "give_up"
     messages = history(mock.requests[-1], protocol)
@@ -392,9 +396,7 @@ def test_compresses_only_older_process_and_keeps_state(protocol, make_session, p
     assert not mock.side_queries and not mock.protocol_errors
     tail = mock.requests[-1]["messages"][-1]["content"]
     block = tail if isinstance(tail, str) else tail[0]["text"]
-    assert len(block) <= 512 and all(
-        h in block for h in ("Changed files", "Hypotheses", "Attempts", "Budget")
-    )
+    assert len(block) <= 512 and all(h in block for h in ("Changed files", "Hypotheses", "Attempts", "Budget"))
 
 
 def test_trace_truncates_and_masks_credential(make_session, tmp_path, capsys, caplog):
@@ -424,7 +426,10 @@ def test_model_error_is_bounded_and_sanitized(make_session, tmp_path, capsys, ca
             class Handler(parent):
                 def _openai(self, req):
                     mock.requests.append(req)
-                    self._json(400, {"error": {"message": "Unsupported tools " + KEY + " sk-" + "x"*30 + " " + str(tmp_path)}})
+                    self._json(
+                        400,
+                        {"error": {"message": "Unsupported tools " + KEY + " sk-" + "x" * 30 + " " + str(tmp_path)}},
+                    )
 
                 _anthropic = _openai
 
@@ -434,15 +439,13 @@ def test_model_error_is_bounded_and_sanitized(make_session, tmp_path, capsys, ca
     caplog.set_level("DEBUG", logger="openai._base_client")
     result = session.run()
     assert result["outcome"] == "error" and result["model_calls"] == len(mock.requests) == 1
-    public = (
-        json.dumps(result) + (tmp_path / "trace.jsonl").read_text(encoding="utf-8") + capsys.readouterr().out
-    )
+    public = json.dumps(result) + (tmp_path / "trace.jsonl").read_text(encoding="utf-8") + capsys.readouterr().out
     assert KEY not in public and KEY not in caplog.text
     assert str(tmp_path) not in public and "Authorization" not in public
     event = rows(tmp_path / "trace.jsonl")[1]
     assert event["stop_reason"] == "error" and event["http_status"] == 400
     assert event["error_type"] in result["summary"] and "HTTP 400" in result["summary"]
-    assert "Unsupported tools" in event["message"] in result["summary"] and "sk-" + "x"*30 not in public
+    assert "Unsupported tools" in event["message"] in result["summary"] and "sk-" + "x" * 30 not in public
 
 
 @pytest.mark.parametrize("effort", [None, "none"])

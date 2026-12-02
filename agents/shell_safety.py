@@ -24,14 +24,50 @@ import shlex
 # Programs that are risky whatever their arguments.
 DESTRUCTIVE_PROGRAMS = {
     # POSIX
-    "rm", "rmdir", "unlink", "shred", "dd", "mkfs", "fdisk", "sfdisk", "parted", "wipefs",
-    "shutdown", "reboot", "halt", "poweroff", "init", "kill", "pkill", "killall",
-    "sudo", "su", "doas", "chown", "crontab",
+    "rm",
+    "rmdir",
+    "unlink",
+    "shred",
+    "dd",
+    "mkfs",
+    "fdisk",
+    "sfdisk",
+    "parted",
+    "wipefs",
+    "shutdown",
+    "reboot",
+    "halt",
+    "poweroff",
+    "init",
+    "kill",
+    "pkill",
+    "killall",
+    "sudo",
+    "su",
+    "doas",
+    "chown",
+    "crontab",
     # Windows cmd
-    "del", "erase", "rd", "format", "taskkill", "diskpart", "cipher", "takeown", "icacls",
+    "del",
+    "erase",
+    "rd",
+    "format",
+    "taskkill",
+    "diskpart",
+    "cipher",
+    "takeown",
+    "icacls",
     # PowerShell (and common aliases)
-    "remove-item", "ri", "stop-process", "spps", "clear-content", "format-volume",
-    "remove-itemproperty", "clear-disk", "restart-computer", "stop-computer",
+    "remove-item",
+    "ri",
+    "stop-process",
+    "spps",
+    "clear-content",
+    "format-volume",
+    "remove-itemproperty",
+    "clear-disk",
+    "restart-computer",
+    "stop-computer",
 }
 
 # Wrappers that run another program given in their arguments.
@@ -48,10 +84,19 @@ GIT_RISKY = {"push", "reset", "clean", "restore", "rebase", "filter-branch", "fi
 INLINE_CODE_PATTERNS = [
     re.compile(p, re.IGNORECASE)
     for p in (
-        r"shutil\s*\.\s*rmtree", r"\bos\s*\.\s*(remove|unlink|rmdir|removedirs|system|popen|kill)\b",
-        r"\.\s*(rmSync|rm|unlink|unlinkSync|rmdir|rmdirSync)\s*\(", r"\bsubprocess\b", r"\bpty\s*\.\s*spawn",
-        r"\bfs\s*\.\s*(rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\b", r"\bchild_process\b", r"\brimraf\b",
-        r"\bFileUtils\s*\.\s*rm", r"\bunlink\b", r"\brmtree\b", r"\bsystem\s*\(", r"`[^`]+`",
+        r"shutil\s*\.\s*rmtree",
+        r"\bos\s*\.\s*(remove|unlink|rmdir|removedirs|system|popen|kill)\b",
+        r"\.\s*(rmSync|rm|unlink|unlinkSync|rmdir|rmdirSync)\s*\(",
+        r"\bsubprocess\b",
+        r"\bpty\s*\.\s*spawn",
+        r"\bfs\s*\.\s*(rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\b",
+        r"\bchild_process\b",
+        r"\brimraf\b",
+        r"\bFileUtils\s*\.\s*rm",
+        r"\bunlink\b",
+        r"\brmtree\b",
+        r"\bsystem\s*\(",
+        r"`[^`]+`",
     )
 ]
 
@@ -125,7 +170,7 @@ def _flag_value(args: list[str], flags: tuple[str, ...]) -> str | None:
         if flag in lowered:
             idx = lowered.index(flag)
             if idx + 1 < len(args):
-                return " ".join(args[idx + 1:]) if flag in ("/c", "/k") else args[idx + 1]
+                return " ".join(args[idx + 1 :]) if flag in ("/c", "/k") else args[idx + 1]
     return None
 
 
@@ -147,7 +192,7 @@ def _analyze_segment(tokens: list[str], depth: int) -> list[str]:
         while sub_idx < len(args) and args[sub_idx].startswith("-"):
             sub_idx += 2 if args[sub_idx] in ("-C", "-c") else 1
         sub = lowered[sub_idx] if sub_idx < len(args) else ""
-        rest = lowered[sub_idx + 1:]
+        rest = lowered[sub_idx + 1 :]
         if sub in GIT_RISKY:
             reasons.append(f"git {sub} can discard work or rewrite remote history")
         elif sub == "checkout" and ("." in rest or "--" in rest or "-f" in rest or "--force" in rest):
@@ -161,7 +206,7 @@ def _analyze_segment(tokens: list[str], depth: int) -> list[str]:
             reasons.append("find -delete removes files")
         else:
             exec_idx = next(i for i, a in enumerate(lowered) if a in ("-exec", "-execdir", "-ok"))
-            inner = [a for a in args[exec_idx + 1:] if a not in (";", "\\;", "+", "{}")]
+            inner = [a for a in args[exec_idx + 1 :] if a not in (";", "\\;", "+", "{}")]
             inner_reasons = _analyze_segment(inner, depth + 1) if inner else []
             reasons.extend(f"find -exec: {r}" for r in inner_reasons)
     elif name in ("chmod", "chgrp") and any(a in ("-r", "--recursive") for a in lowered):

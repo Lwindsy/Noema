@@ -138,9 +138,7 @@ def _sections(name, source):
             "pytest",
         }:
             tests[key] = value
-        elif name == "tox.ini" and (
-            section in {"tox", "testenv"} or section.startswith(("tox:", "testenv:"))
-        ):
+        elif name == "tox.ini" and (section in {"tox", "testenv"} or section.startswith(("tox:", "testenv:"))):
             settings = {k: v for k, v in value.items() if k not in {"deps", "requires", "extras"}}
             if settings:
                 tests[key] = settings
@@ -161,9 +159,7 @@ def config_findings(path, before, after):
     """Classify a changed Git path, including a mode-only change with identical text."""
     name = PurePosixPath(path).name
     if name == "pyproject.toml" and tomllib is None:
-        detail = (
-            "This Python version cannot parse TOML, so the configuration change requires conservative review."
-        )
+        detail = "This Python version cannot parse TOML, so the configuration change requires conservative review."
         return [(_TEST, detail), (_LINT, detail)]
     if before == after:
         return []

@@ -49,9 +49,7 @@ def _tool(name, description, properties, required):
     return dict(
         name=name,
         description=description,
-        input_schema=dict(
-            type="object", properties=properties, required=required, additionalProperties=False
-        ),
+        input_schema=dict(type="object", properties=properties, required=required, additionalProperties=False),
     )
 
 
@@ -264,7 +262,8 @@ class RepairTools:
         if self.skills_injected:
             finish = self._schemas["finish"] = deepcopy(self._schemas["finish"])
             finish["input_schema"]["properties"]["skills_used"] = _arg(
-                "array", "List only the injected skills whose instructions you actually followed.",
+                "array",
+                "List only the injected skills whose instructions you actually followed.",
                 items={"type": "string"},
             )
 
@@ -296,9 +295,7 @@ class RepairTools:
                 raise ValueError("Repair already finished")
             _validate(input, self._schemas[name]["input_schema"], validate_values=name != "record_hypothesis")
             if name in ("write_file", "edit_file") and not self._has_active_hypothesis():
-                raise ValueError(
-                    "Call record_hypothesis to establish an active hypothesis before modifying files"
-                )
+                raise ValueError("Call record_hypothesis to establish an active hypothesis before modifying files")
             value = getattr(self, "_" + name)(**input)
             result = value if isinstance(value, str) else _json(value)
             ok = True
@@ -321,17 +318,10 @@ class RepairTools:
         if isinstance(exc, OSError):
             number = exc.errno
             reason = (
-                os.strerror(number)
-                if type(number) is int and number in errno.errorcode
-                else "I/O operation failed"
+                os.strerror(number) if type(number) is int and number in errno.errorcode else "I/O operation failed"
             )
             path = args.get("file_path", args.get("path")) if isinstance(args, dict) else None
-            if (
-                isinstance(path, str)
-                and path
-                and not PureWindowsPath(path).anchor
-                and not path.startswith("~")
-            ):
+            if isinstance(path, str) and path and not PureWindowsPath(path).anchor and not path.startswith("~"):
                 return f"{reason}: {path}"
             return reason
 
@@ -362,9 +352,7 @@ class RepairTools:
             if ".git" in parts:
                 raise ValueError("Git metadata is restricted")
             if write and parts[:2] == [".github", "workflows"]:
-                raise ValueError(
-                    "Describe required workflow changes in the finish summary for a human to apply"
-                )
+                raise ValueError("Describe required workflow changes in the finish summary for a human to apply")
         return resolved
 
     def _parts(self, raw, *, pattern=False):
@@ -443,10 +431,7 @@ class RepairTools:
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError("Expected a regular file")
             flags = (
-                os.O_RDONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-                | getattr(os, "O_BINARY", 0)
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
             )
             with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as stream:
                 if not os.path.samestat(info, os.fstat(stream.fileno())) or self._checked(path) != path:
@@ -612,9 +597,7 @@ class RepairTools:
                 raise ValueError("File no longer exists")
             tmp_name = f".noema-edit-{uuid4().hex}.tmp"
             tmp = tmp_name if parent is not None else str(path.parent / tmp_name)
-            fd = os.open(
-                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666, dir_fd=parent
-            )
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666, dir_fd=parent)
             try:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)

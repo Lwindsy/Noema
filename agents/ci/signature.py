@@ -23,22 +23,31 @@ _COMMON = (
     SignatureRule(re.compile(r"(?<!\w)" + _PATH + r"[\w./\\@~+-]+"), "<PATH>"),
     SignatureRule(re.compile(r"(?<![\w.])" + _FILENAME + r"\b"), "<PATH>"),
     SignatureRule(re.compile(r"\b0[xX][0-9a-fA-F]+\b"), "<ADDR>"),
-    SignatureRule(re.compile(r"(?<![\w.])v?\d+(?:\.\d+)+(?:[-.]?(?:a|b|rc|post|dev)\d+)?"
-                             r"(?:\+[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*)?\b"), "<VER>"),
+    SignatureRule(
+        re.compile(
+            r"(?<![\w.])v?\d+(?:\.\d+)+(?:[-.]?(?:a|b|rc|post|dev)\d+)?"
+            r"(?:\+[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*)?\b"
+        ),
+        "<VER>",
+    ),
     SignatureRule(re.compile(r"\b\d+\b"), "<N>"),
 )
 
 
-def failure_signature(tool: str, error_type: str, message: str,
-                      rules: tuple[SignatureRule, ...] = ()) -> tuple[str, list[str]]:
+def failure_signature(
+    tool: str, error_type: str, message: str, rules: tuple[SignatureRule, ...] = ()
+) -> tuple[str, list[str]]:
     """Build a single-line lookup key and its variables from the first diagnostic line."""
     message = next(iter(message.splitlines()), "")
     matches = []
     for match in _QUOTED.finditer(message):
         start = match.start("single") if match["single"] is not None else match.start()
-        value = message[start + 1:match.end() - 1]
-        if (re.match(r"[A-Za-z]:[\\/]", value) or re.match(_PATH + r"(?=[\w.~@+-])", value)
-                or re.fullmatch(_FILENAME, value)):
+        value = message[start + 1 : match.end() - 1]
+        if (
+            re.match(r"[A-Za-z]:[\\/]", value)
+            or re.match(_PATH + r"(?=[\w.~@+-])", value)
+            or re.fullmatch(_FILENAME, value)
+        ):
             placeholder = "<PATH>"
         elif _NAME.fullmatch(value):
             placeholder = "<NAME>"

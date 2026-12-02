@@ -35,8 +35,9 @@ from .workspace import _remove_readonly, checkout_workspace
 
 
 def credential_cleaner(config):
-    hidden = sorted({v for name in credential_names(config) for v in credential_forms(os.environ.get(name))},
-                    key=len, reverse=True)
+    hidden = sorted(
+        {v for name in credential_names(config) for v in credential_forms(os.environ.get(name))}, key=len, reverse=True
+    )
 
     def clean(text):
         for value in hidden:
@@ -111,8 +112,10 @@ def _confirm(result, outer, work, base, state, clean):
 def finish_result(result, out, start, cleanup, config=None):
     local_path = out / "local_env.json"
     if not local_path.is_file():
-        save(local_path, dict(status="not_started", image=None, blockers=[], notes=[], setup=[],
-                              reproduction=[], used_proxy=False))
+        save(
+            local_path,
+            dict(status="not_started", image=None, blockers=[], notes=[], setup=[], reproduction=[], used_proxy=False),
+        )
     local = json.loads(local_path.read_bytes())
     result["local_env"] = {key: local[key] for key in ("status", "blockers")}
     calls, unknown, gates = 0, set(), Counter()
@@ -144,9 +147,14 @@ def finish_result(result, out, start, cleanup, config=None):
     result.setdefault("ci_passes", int(result["verdict"] == "fixed"))
     result.setdefault("confirm", "not_run")
     result.setdefault("confirm_seconds", 0.0)
-    result.update(wall_seconds=monotonic() - start - result["confirm_seconds"], model_calls=calls, cleanup_errors=cleanup,
-                  triage_blocked=result.get("triage_blocked", False), unknown_prices=sorted(unknown),
-                  gate_counts={gate: {s: gates[gate, s] for s in ("fail", "error")} for gate in result["gates"]})
+    result.update(
+        wall_seconds=monotonic() - start - result["confirm_seconds"],
+        model_calls=calls,
+        cleanup_errors=cleanup,
+        triage_blocked=result.get("triage_blocked", False),
+        unknown_prices=sorted(unknown),
+        gate_counts={gate: {s: gates[gate, s] for s in ("fail", "error")} for gate in result["gates"]},
+    )
     if result["verdict"] == "error" and (out / "state.json").exists():
         try:
             state = FixState.load(out)
@@ -159,8 +167,18 @@ def finish_result(result, out, start, cleanup, config=None):
     return replay_skills.checkpoint(result, out, config, injected=injected)
 
 
-def run_task(task, config, out_dir, workspace_root, *, import_dir=Path("."), url=None, read_tests=None,
-             container_tag=None, defer_skill_updates=False):
+def run_task(
+    task,
+    config,
+    out_dir,
+    workspace_root,
+    *,
+    import_dir=Path("."),
+    url=None,
+    read_tests=None,
+    container_tag=None,
+    defer_skill_updates=False,
+):
     """Run one validated configuration. Snapshot paths are relative to the import directory."""
     out = Path(out_dir).resolve()
     if "skills" in config and out != _artifact(out.parent.parent, "tasks", task.id, ""):
@@ -231,35 +249,71 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
         found = None
         if "skills" in config:
             if not blocked:
-                found = (replay_skills.restore_selection(saved) if saved is not None else
-                         replay_skills.select(task, config, out, dossier, clean))
+                found = (
+                    replay_skills.restore_selection(saved)
+                    if saved is not None
+                    else replay_skills.select(task, config, out, dossier, clean)
+                )
             if found is None or not found.skills_injected:
                 result["selection_reason"] = "triage_blocked" if blocked else found.reason or "none_selected"
                 return replay_skills.checkpoint(result, out, config)
         if blocked:
-            result.update(verdict="gave_up", reason=f"{diagnosis['category']}: {diagnosis['reason']}",
-                          triage_blocked=True)
+            result.update(
+                verdict="gave_up", reason=f"{diagnosis['category']}: {diagnosis['reason']}", triage_blocked=True
+            )
         else:
-            state = (FixState.load(out) if (out / "state.json").exists()
-                     else FixState.create(out, task.id, dossier, diagnosis))
+            state = (
+                FixState.load(out)
+                if (out / "state.json").exists()
+                else FixState.create(out, task.id, dossier, diagnosis)
+            )
             adapter = _prepare_local(local, task, work, root, container_tag, dossier)
             save(out / "local_env.json", local.record)
             trace = out / "trace.jsonl"
             budget = Budget(config["budget"])
-            tools = RepairTools(work, state, local.backend, local.env, test_runner=local.tests if local.env else None,
-                                clean_output=clean, skill_lookup=found.skill_lookup if found else None,
-                                skills_injected=found.skills_injected if found else ())
-            session = RepairSession(state=state, workspace=work, base=task.failed_sha, budget=budget,
-                                    tools=tools, local_environment=local.prompt(), trace_path=trace,
-                                    skills_text=found.skills_text if found else None, **config["repair"])
-            gates = dict(policy=partial(check_policy, adapter=adapter),
-                         inner=local.gate,
-                         review=partial(review, trace_path=trace, **config["review"]),
-                         outer=_outer(task, config, root, out, clean, target))
-            result = run_fix(task=task.id, arm=config["arm"], model=config["repair"]["model"], state=state,
-                             session=session, workspace=work, base=task.failed_sha, adapter=adapter, gates=gates,
-                             budget=budget, max_rounds=config["max_rounds"], out_dir=out, publish=False,
-                             review_gate=config["review_gate"])
+            tools = RepairTools(
+                work,
+                state,
+                local.backend,
+                local.env,
+                test_runner=local.tests if local.env else None,
+                clean_output=clean,
+                skill_lookup=found.skill_lookup if found else None,
+                skills_injected=found.skills_injected if found else (),
+            )
+            session = RepairSession(
+                state=state,
+                workspace=work,
+                base=task.failed_sha,
+                budget=budget,
+                tools=tools,
+                local_environment=local.prompt(),
+                trace_path=trace,
+                skills_text=found.skills_text if found else None,
+                **config["repair"],
+            )
+            gates = dict(
+                policy=partial(check_policy, adapter=adapter),
+                inner=local.gate,
+                review=partial(review, trace_path=trace, **config["review"]),
+                outer=_outer(task, config, root, out, clean, target),
+            )
+            result = run_fix(
+                task=task.id,
+                arm=config["arm"],
+                model=config["repair"]["model"],
+                state=state,
+                session=session,
+                workspace=work,
+                base=task.failed_sha,
+                adapter=adapter,
+                gates=gates,
+                budget=budget,
+                max_rounds=config["max_rounds"],
+                out_dir=out,
+                publish=False,
+                review_gate=config["review_gate"],
+            )
             if result["verdict"] == "fixed" and config.get("learning", {}).get("ci_passes") == 2:
                 _confirm(result, gates["outer"], work, task.failed_sha, state, clean)
     except Exception as exc:

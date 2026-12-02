@@ -122,9 +122,7 @@ def test_import_origin_needs_evidence_and_respects_local_modules():
     assert triage(data)["trail"][0]["category"] == "uncertain"
     data["changes"] = None
     assert triage(data)["category"] == "unknown"
-    data["errors"][0].update(
-        message="cannot import name 'x' from 'local_pkg' (/opt/site-packages/local_pkg/mod.py)"
-    )
+    data["errors"][0].update(message="cannot import name 'x' from 'local_pkg' (/opt/site-packages/local_pkg/mod.py)")
     data["changes"] = dict(changed_files=["src/local_pkg.py"])
     assert triage(data)["trail"][0]["category"] == "uncertain"
 
@@ -163,9 +161,7 @@ def test_diff_evidence(changed, rule, category):
 
 def test_changed_failed_test_in_addition_to_primary_location():
     data = dossier("python", "RuntimeError", "invalid", "src/reader.py", ["tests/test_read.py"])
-    data["errors"].append(
-        dict(tool="pytest", error_type="Failed", message="failed", file="tests/test_read.py")
-    )
+    data["errors"].append(dict(tool="pytest", error_type="Failed", message="failed", file="tests/test_read.py"))
     assert triage(data)["trail"][-1]["rule"] == "changed-file"
 
 
@@ -229,11 +225,7 @@ def test_model_observes_prior_trail_and_cannot_rewrite_it():
 
     rerun = Mock()
     result = triage(data, read_tests=read_tests, rerun=rerun)
-    assert (
-        result["category"] == "env-persistent"
-        and result["level"] == "read-tests"
-        and len(result["trail"]) == 4
-    )
+    assert result["category"] == "env-persistent" and result["level"] == "read-tests" and len(result["trail"]) == 4
     assert data["errors"]
     rerun.assert_not_called()
 

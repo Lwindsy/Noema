@@ -11,7 +11,15 @@ from .dossier import analyze_jobs
 from .dossier_render import primary_error
 from .fix_state import MAX_EXCERPT
 from .github_api import (
-    ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, PARTIAL_LOG_TAIL, GitHubAPI, component, credential_forms, job_log, role_token,
+    ADMIN_ENV,
+    DEFAULT_ORG,
+    EVAL_ENV,
+    PARTIAL_LOG_TAIL,
+    GitHubAPI,
+    component,
+    credential_forms,
+    job_log,
+    role_token,
 )
 from .job_identity import job_name_candidates, normalize_job_name
 from .logclean import runner_line
@@ -42,8 +50,12 @@ def _feedback_filter(run, repo, run_id, base, token):
 
     def safe_url(match):
         url = unquote(match[0]).lower()
-        if (repo.lower() in url or "/actions/runs/" in url or ".blob.core.windows.net/" in url
-                or "results-receiver.actions.githubusercontent.com/" in url):
+        if (
+            repo.lower() in url
+            or "/actions/runs/" in url
+            or ".blob.core.windows.net/" in url
+            or "results-receiver.actions.githubusercontent.com/" in url
+        ):
             return "[evaluation]"
         return match[0]
 
@@ -110,10 +122,9 @@ def _excerpt(listing, diagnostic, tail, limit):
 
 
 def _failure_feedback(task, failures, segments, clean, limit):
-    identities = sorted({
-        (clean(job.get("name") or "unknown job"), clean(job.get("failed_step") or "unknown step"))
-        for job in failures
-    }) or [("unknown job", "unknown step")]
+    identities = sorted(
+        {(clean(job.get("name") or "unknown job"), clean(job.get("failed_step") or "unknown step")) for job in failures}
+    ) or [("unknown job", "unknown step")]
     listing = "Failed jobs and steps\n" + "\n".join(f"{name} / {step}" for name, step in identities)
     # Analyze every sampled failure, including jobs absent from the original failure metadata.
     evidence = list(analyze_jobs(replace(task, failed_jobs=[]), segments))
@@ -130,20 +141,47 @@ def _failure_feedback(task, failures, segments, clean, limit):
         signature = "outer::" + json.dumps(identities, ensure_ascii=False, separators=(",", ":"))
         diagnostic = ""
         tail = evidence[0].tail if evidence else ""
-    return dict(status="fail", reason="Outer CI reported a failed check.", signature=signature,
-                excerpt=_excerpt(listing, clean(diagnostic), clean(tail), limit))
+    return dict(
+        status="fail",
+        reason="Outer CI reported a failed check.",
+        signature=signature,
+        excerpt=_excerpt(listing, clean(diagnostic), clean(tail), limit),
+    )
 
 
-def make_outer_gate(task, eval_repo, workflow_text, *, arm, org=DEFAULT_ORG, token_env=EVAL_ENV,
-                    interval=30, timeout=3600, first_wait=300, runner_map=None, push_lock=None,
-                    max_jobs=DEFAULT_LOG_JOBS, max_log_bytes=DEFAULT_LOG_BYTES, log_timeout=DEFAULT_LOG_TIMEOUT,
-                    max_excerpt=MAX_EXCERPT, api=None, fetch_log=None):
+def make_outer_gate(
+    task,
+    eval_repo,
+    workflow_text,
+    *,
+    arm,
+    org=DEFAULT_ORG,
+    token_env=EVAL_ENV,
+    interval=30,
+    timeout=3600,
+    first_wait=300,
+    runner_map=None,
+    push_lock=None,
+    max_jobs=DEFAULT_LOG_JOBS,
+    max_log_bytes=DEFAULT_LOG_BYTES,
+    log_timeout=DEFAULT_LOG_TIMEOUT,
+    max_excerpt=MAX_EXCERPT,
+    api=None,
+    fetch_log=None,
+):
     """Return a run_fix gate. The flow owns run accounting and the full observation record."""
     if component(arm).startswith(".") or ".." in arm:
         raise ValueError("Invalid experiment arm in branch name")
-    if (type(max_jobs) is not int or max_jobs < 0 or type(max_log_bytes) is not int or max_log_bytes <= 0
-            or type(max_excerpt) is not int or max_excerpt <= 0 or not math.isfinite(log_timeout)
-            or log_timeout <= 0):
+    if (
+        type(max_jobs) is not int
+        or max_jobs < 0
+        or type(max_log_bytes) is not int
+        or max_log_bytes <= 0
+        or type(max_excerpt) is not int
+        or max_excerpt <= 0
+        or not math.isfinite(log_timeout)
+        or log_timeout <= 0
+    ):
         raise ValueError("Invalid outer-gate log limits")
     mapping = DEFAULT_RUNNER_MAP if runner_map is None else runner_map
     fetch = fetch_log or job_log
@@ -154,9 +192,23 @@ def make_outer_gate(task, eval_repo, workflow_text, *, arm, org=DEFAULT_ORG, tok
         run_id = f"{arm}-{attempt}-{uuid4().hex}"
         token = role_token(token_env, forbidden=ADMIN_ENV)
         client = api if api is not None else GitHubAPI(token)
-        run = run_outer_loop(task, workspace, workflow_text, eval_repo, run_id, org=org, token=token,
-                             token_env=token_env, api=client, interval=interval, timeout=timeout,
-                             first_wait=first_wait, early_failure=False, runner_map=mapping, push_lock=push_lock)
+        run = run_outer_loop(
+            task,
+            workspace,
+            workflow_text,
+            eval_repo,
+            run_id,
+            org=org,
+            token=token,
+            token_env=token_env,
+            api=client,
+            interval=interval,
+            timeout=timeout,
+            first_wait=first_wait,
+            early_failure=False,
+            runner_map=mapping,
+            push_lock=push_lock,
+        )
         verdict = run["verdict"]
         result = dict(wait_seconds=run.get("elapsed_seconds") or 0, run=run)
         if verdict == "passed":
@@ -166,15 +218,16 @@ def make_outer_gate(task, eval_repo, workflow_text, *, arm, org=DEFAULT_ORG, tok
             reason = ": ".join(filter(None, (verdict, run.get("reason"))))
             return dict(result, status="infra", reason=clean(reason))
 
-        jobs = sorted((j for j in run.get("jobs") or [] if j.get("conclusion") == "failure"),
-                      key=lambda j: (j["name"], j.get("failed_step") or "",
-                                     j["id"] if type(j.get("id")) is int else 0))
+        jobs = sorted(
+            (j for j in run.get("jobs") or [] if j.get("conclusion") == "failure"),
+            key=lambda j: (j["name"], j.get("failed_step") or "", j["id"] if type(j.get("id")) is int else 0),
+        )
         segments = []
         for job in _representatives(jobs, workflow_text, mapping, max_jobs):
             data = fetch(client, eval_repo, job["id"], max_bytes=max_log_bytes, timeout=log_timeout)
             if data and data.startswith(PARTIAL_LOG_TAIL):
                 # The cutoff may have removed the tag or branch marker from this line.
-                data = data[len(PARTIAL_LOG_TAIL):].partition(b"\n")[2]
+                data = data[len(PARTIAL_LOG_TAIL) :].partition(b"\n")[2]
             if data:
                 segments.append((clean(job["name"]), clean(data.decode("utf-8", "replace"))))
         failures = jobs or [c for c in run.get("checks") or [] if c.get("conclusion") == "failure"]

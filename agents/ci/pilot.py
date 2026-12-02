@@ -146,9 +146,7 @@ def _reference(task, root, owned, row):
         # Preserve the importer's aggregate when Git cannot parse a malformed diff.
         row.update(
             reference_file_count=len(set(listed)),
-            reference_touches_workflows=any(
-                p.removeprefix("./").startswith(".github/workflows/") for p in listed
-            ),
+            reference_touches_workflows=any(p.removeprefix("./").startswith(".github/workflows/") for p in listed),
         )
     # numstat parses the patch without applying it. Do not discover an enclosing
     # repository: a worktree prefix would silently filter the reported paths.
@@ -170,8 +168,7 @@ def _reference(task, root, owned, row):
         renamed_out = re.search(r'^rename from "?\.github/workflows/', patch, re.M) is not None
         row.update(
             reference_file_count=len(paths),
-            reference_touches_workflows=renamed_out
-            or any(p.startswith(b".github/workflows/") for p in paths),
+            reference_touches_workflows=renamed_out or any(p.startswith(b".github/workflows/") for p in paths),
         )
     return patch
 
@@ -269,9 +266,7 @@ def _prepare(task, root, owned, row, checkout_timeout, reference):
         try:
             patch = _reference(task, root, owned, row)
         except Exception as exc:
-            patch_error = dict(
-                verdict="error", error_type=type(exc).__name__, message="Reference patch unavailable"
-            )
+            patch_error = dict(verdict="error", error_type=type(exc).__name__, message="Reference patch unavailable")
     return patch, patch_error, failure
 
 
@@ -454,9 +449,7 @@ def _evaluate(
         try:
             failure = None if patch_error else _apply_reference(patch, work)
             applied = not patch_error and not failure
-            arms["patch"] = patch_error or (
-                dict(verdict="apply_failed", message=failure) if failure else arm("repair")
-            )
+            arms["patch"] = patch_error or (dict(verdict="apply_failed", message=failure) if failure else arm("repair"))
         except Exception as exc:
             arms["patch"] = _error(exc, patch or "")
         arms["patch"]["patch_applied"] = applied
@@ -607,9 +600,7 @@ def _dispatch(
                 result = (
                     _error(exc)
                     if field == "verdict"
-                    else dict(
-                        verdict="error", error_type=type(exc).__name__, message="Preflight inspection failed"
-                    )
+                    else dict(verdict="error", error_type=type(exc).__name__, message="Preflight inspection failed")
                 )
             if field == "verdict" and "arms" not in result:
                 result["arms"] = {name: dict(result) for name in _references(reference)}
@@ -685,16 +676,12 @@ def preflight(
         if failure is not None:
             failure["message"] = "Could not check out the failed commit"
             if "reasons" in failure:
-                failure["reasons"] = [
-                    dict(kind=r["kind"], example_count=len(r["paths"])) for r in failure["reasons"]
-                ]
+                failure["reasons"] = [dict(kind=r["kind"], example_count=len(r["paths"])) for r in failure["reasons"]]
             return failure
         arms = {}
         if "patch" in modes:
             msg = None if patch_error else _apply_reference(patch, work, check_only=True)
-            arms["patch"] = patch_error or (
-                dict(verdict="apply_failed", message=msg) if msg else dict(verdict="ok")
-            )
+            arms["patch"] = patch_error or (dict(verdict="apply_failed", message=msg) if msg else dict(verdict="ok"))
         if "commit" in modes:
             arms["commit"] = _fetch_fix(task, work, row, checkout_timeout) or dict(verdict="ok")
         if reference == "both" and all(arm["verdict"] == "ok" for arm in arms.values()):
@@ -707,9 +694,7 @@ def preflight(
     with _batch_lock(path.with_name(path.name + ".lock")):
         recorded = _latest(path, recover=True, field="status")
         prior = {t.id: recorded[t.id] for t in selected if t.id in recorded}
-        pending = [
-            t for t in selected if t.id not in prior or prior[t.id].get("reference", "patch") != reference
-        ]
+        pending = [t for t in selected if t.id not in prior or prior[t.id].get("reference", "patch") != reference]
         counts, touched = _dispatch(
             pending,
             prior,
@@ -722,9 +707,7 @@ def preflight(
             reference=reference,
         )
         print(
-            "Preflight "
-            + ", ".join(f"{s}={counts[s]}" for s in PREFLIGHT_STATUSES)
-            + f", touches_workflows={touched}"
+            "Preflight " + ", ".join(f"{s}={counts[s]}" for s in PREFLIGHT_STATUSES) + f", touches_workflows={touched}"
         )
     return path
 
@@ -812,11 +795,7 @@ def run_pilot(
 
         def evaluate(task, owned, attempt, row):
             mapping = targets.get(task.id)
-            if (
-                not mapping
-                or mapping[0].casefold() != task.repo.casefold()
-                or mapping[2] not in ("ready", "missing")
-            ):
+            if not mapping or mapping[0].casefold() != task.repo.casefold() or mapping[2] not in ("ready", "missing"):
                 if reference != "commit":
                     _reference(task, root, owned, row)
                 raise ValueError("No usable fork mapping for this task")
@@ -885,9 +864,7 @@ def _timestamp(value):
 def _report_url(value):
     if not isinstance(value, str):
         return None
-    match = re.match(
-        r"^(https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+)(?=[/?#]|$)", value, re.ASCII | re.I
-    )
+    match = re.match(r"^(https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+)(?=[/?#]|$)", value, re.ASCII | re.I)
     return match[1] if match else None
 
 
@@ -972,9 +949,7 @@ def reattach(results_dir, *, verdicts=None, workers=4, interval=30, token_env=EV
             fresh = {**row, **primary, "arms": arms, "reattached": names, "reattached_from": row["verdict"]}
             if "baseline" in arms:
                 fresh["baseline"] = arms["baseline"]
-            fresh["runner_labels"] = sorted(
-                {label for arm in arms.values() for label in arm.get("runner_labels", [])}
-            )
+            fresh["runner_labels"] = sorted({label for arm in arms.values() for label in arm.get("runner_labels", [])})
             with write_lock:
                 _append_row(path, fresh)
 
@@ -992,8 +967,9 @@ def _mapped_job_name(name, mapping):
     if not mapping:
         return name
     pattern = "|".join(re.escape(key) for key in sorted(mapping, key=len, reverse=True))
-    return re.sub(r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])",
-                  lambda match: mapping[match[0].casefold()], name, flags=re.I)
+    return re.sub(
+        r"(?<![\w.-])(?:" + pattern + r")(?![\w.-])", lambda match: mapping[match[0].casefold()], name, flags=re.I
+    )
 
 
 def _job_comparison(originals, arm, mapping):
@@ -1144,8 +1120,7 @@ def summarize(path, tasks=None):
         if "patch" in arms and "commit" in arms:
             cross[arms["patch"]["verdict"], arms["commit"]["verdict"]] += 1
         if any(
-            arm.get("deepened")
-            and arm.get("verdict") in ("passed", "failed", "no_signal", "timeout", "api_error")
+            arm.get("deepened") and arm.get("verdict") in ("passed", "failed", "no_signal", "timeout", "api_error")
             for arm in arms.values()
         ):
             deepened += 1
@@ -1153,9 +1128,7 @@ def summarize(path, tasks=None):
             if row.get("elapsed_seconds") is not None:
                 times.append(row["elapsed_seconds"])
             if row.get("push_started") and row.get("first_check"):
-                first.append(
-                    (_timestamp(row["first_check"]) - _timestamp(row["push_started"])).total_seconds()
-                )
+                first.append((_timestamp(row["first_check"]) - _timestamp(row["push_started"])).total_seconds())
         baseline = arms.get("baseline", {}).get("verdict")
         if row.get("with_baseline") or baseline:
             pairs[baseline or "not_run", verdict] += 1
@@ -1188,12 +1161,8 @@ def summarize(path, tasks=None):
         baseline_job_counts=dict(reproduction),
         effective_rates={
             k: dict(
-                strict=_proportion(
-                    v["strict"], n - primary_effective_pending if k == "primary" else v["total"]
-                ),
-                loose=_proportion(
-                    v["loose"], n - primary_effective_pending if k == "primary" else v["total"]
-                ),
+                strict=_proportion(v["strict"], n - primary_effective_pending if k == "primary" else v["total"]),
+                loose=_proportion(v["loose"], n - primary_effective_pending if k == "primary" else v["total"]),
                 unknown_baseline=v["unknown_baseline"],
             )
             for k, v in effectiveness.items()
@@ -1202,9 +1171,7 @@ def summarize(path, tasks=None):
         patch_commit_pairs=[dict(patch=p, commit=c, count=num) for (p, c), num in sorted(cross.items())],
         deepened=deepened,
         overall=_proportion(counts["passed"], n - counts["pending"]),
-        adjusted=_proportion(
-            counts["passed"], n - counts["pending"] - sum(counts[v] for v in ENVIRONMENT_ERRORS)
-        ),
+        adjusted=_proportion(counts["passed"], n - counts["pending"] - sum(counts[v] for v in ENVIRONMENT_ERRORS)),
         latency=dict(_timing_stats(times), first_check_median=median(first) if first else None),
         longest_job_seconds=_timing_stats(longest_job_times),
         baseline_pairs=[dict(baseline=b, repair=r, count=c) for (b, r), c in sorted(pairs.items())],
@@ -1251,9 +1218,7 @@ def write_report(path, out, tasks=None):
             "|---|---:|---:|---:|",
         ]
     )
-    lines.extend(
-        f"| {v} | {grouped['yes'][v]} | {grouped['no'][v]} | {grouped['unknown'][v]} |" for v in VERDICTS
-    )
+    lines.extend(f"| {v} | {grouped['yes'][v]} | {grouped['no'][v]} | {grouped['unknown'][v]} |" for v in VERDICTS)
     lines.extend(
         [
             "",
@@ -1327,9 +1292,7 @@ def write_report(path, out, tasks=None):
             lines.append(f"| {label} | {clean} | {num} |")
     if summary["patch_commit_pairs"]:
         lines.extend(["", "| Patch | Commit | Tasks |", "|---|---|---:|"])
-        lines.extend(
-            f"| {v['patch']} | {v['commit']} | {v['count']} |" for v in summary["patch_commit_pairs"]
-        )
+        lines.extend(f"| {v['patch']} | {v['commit']} | {v['count']} |" for v in summary["patch_commit_pairs"])
     lines.extend(["", "| Task | Repository | Verdict | Seconds | Actions |", "|---|---|---|---:|---|"])
     for r in summary["tasks"]:
         lines.append(
@@ -1372,9 +1335,7 @@ def register_cli(commands):
         cmd.add_argument("--reference", choices=("both", "commit", "patch"), default="both")
         cmd.add_argument("--task-file", "--sample", type=Path, required=True)
         cmd.add_argument("--import-dir", type=Path, required=True)
-        cmd.add_argument(
-            "--workspace-root", type=Path, help="Defaults to pilot-workspaces beside the import directory"
-        )
+        cmd.add_argument("--workspace-root", type=Path, help="Defaults to pilot-workspaces beside the import directory")
         cmd.add_argument("--workers", type=int, default=4)
         cmd.add_argument("--checkout-timeout", type=float, default=CHECKOUT_TIMEOUT)
     pre.add_argument("--out", type=Path, required=True)
@@ -1409,9 +1370,7 @@ def register_cli(commands):
     run.add_argument("--first-wait", type=float, default=300, help="Seconds to wait for the first signal")
     run.add_argument("--eval-token-env", default=EVAL_ENV)
     run.add_argument("--org", default=DEFAULT_ORG)
-    attach = actions.add_parser(
-        "reattach", help="Observe previously published commits and append updated results"
-    )
+    attach = actions.add_parser("reattach", help="Observe previously published commits and append updated results")
     attach.add_argument("--results-dir", type=Path, required=True)
     attach.add_argument("--verdict", action="append", choices=VERDICTS)
     attach.add_argument("--workers", type=int, default=4)

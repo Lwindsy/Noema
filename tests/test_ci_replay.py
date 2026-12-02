@@ -30,8 +30,15 @@ def experiment(tmp_path):
     (root / "tasks").mkdir()
     cfg = configuration()
     cfg_path, out, work = (tmp_path / name for name in ("config.json", "results", "work"))
-    records = [replace(task("a"*40, "b"*40), id=f"sample-{n}", failed_at=f"2025-01-0{n}T00:00:00Z",
-                       log_snapshot=f"logs/sample-{n}.txt") for n in (3, 1, 2)]
+    records = [
+        replace(
+            task("a" * 40, "b" * 40),
+            id=f"sample-{n}",
+            failed_at=f"2025-01-0{n}T00:00:00Z",
+            log_snapshot=f"logs/sample-{n}.txt",
+        )
+        for n in (3, 1, 2)
+    ]
 
     def run():
         save(cfg_path, cfg)
@@ -80,11 +87,17 @@ def test_real_workers_checkout_errors_isolation_resume_and_cli(experiment, tmp_p
     assert "| Triage blocked | 2 |" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("limit,workers,spent,expected,reason", [
-    (2, 1, 2.1, 1, "cost_limit"), (2.4, 2, 0.1, 3, "complete"),
-    (1.24, 2, 0, 0, "insufficient_headroom"), (2.5, 2, 1.25, 2, "cost_limit"),
-    (3.75, 1, 1.25, 3, "complete"), (4.25, 2, 1.5, 3, "complete"),
-])
+@pytest.mark.parametrize(
+    "limit,workers,spent,expected,reason",
+    [
+        (2, 1, 2.1, 1, "cost_limit"),
+        (2.4, 2, 0.1, 3, "complete"),
+        (1.24, 2, 0, 0, "insufficient_headroom"),
+        (2.5, 2, 1.25, 2, "cost_limit"),
+        (3.75, 1, 1.25, 3, "complete"),
+        (4.25, 2, 1.5, 3, "complete"),
+    ],
+)
 def test_cost_admission_order_and_actual_overrun(experiment, monkeypatch, limit, workers, spent, expected, reason):
     cfg, _, _, _, _, _, run = experiment
     cfg.update(total_cost_usd=limit, workers=workers)
@@ -111,8 +124,8 @@ def test_cost_admission_order_and_actual_overrun(experiment, monkeypatch, limit,
     monkeypatch.setattr(run_gaia.ThreadPoolExecutor, "submit", observe_submit)
     monkeypatch.setattr(replay, "run_one", one)
     record = run()
-    assert submitted == [f"sample-{n}" for n in range(1, expected+1)]
-    assert record["stop_reason"] == reason and record["cost_over_limit"] == (spent*expected > limit)
+    assert submitted == [f"sample-{n}" for n in range(1, expected + 1)]
+    assert record["stop_reason"] == reason and record["cost_over_limit"] == (spent * expected > limit)
     assert peak <= min(expected, workers, int(limit // 1.25))
 
 
@@ -122,9 +135,25 @@ def test_second_process_rejected_by_directory_lock(experiment):
     write_tasks(root / "tasks" / "dev.jsonl", records)
     out.mkdir()
     with directory_lock(out / ".replay.lock"):
-        proc = subprocess.run([sys.executable, "-m", "eval.run_ci_replay", "run", "--config", str(cfg_path),
-                               "--import-dir", str(root), "--out", str(out), "--workspace-root", str(work)],
-                              capture_output=True, timeout=30, cwd=replay.REPO_ROOT)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "eval.run_ci_replay",
+                "run",
+                "--config",
+                str(cfg_path),
+                "--import-dir",
+                str(root),
+                "--out",
+                str(out),
+                "--workspace-root",
+                str(work),
+            ],
+            capture_output=True,
+            timeout=30,
+            cwd=replay.REPO_ROOT,
+        )
     assert proc.returncode and b"Another process is writing" in proc.stderr
     assert not (out / "run.json").exists()
 
@@ -134,12 +163,29 @@ def test_worker_environment_delivered_to_subprocess(monkeypatch, tmp_path):
     monkeypatch.setenv("FIXTURE_KEY", "synthetic-secret")
     monkeypatch.setenv("UNRELATED_CANARY", "private")
     env = replay.worker_env(cfg)
-    assert set(env) <= {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
-                        "PYTHONPATH", "PYTHONUTF8", "NOEMA_AUTO_SKILL_EVOLUTION", "FIXTURE_KEY",
-                        "USERPROFILE", "APPDATA"}
+    assert set(env) <= {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "PYTHONPATH",
+        "PYTHONUTF8",
+        "NOEMA_AUTO_SKILL_EVOLUTION",
+        "FIXTURE_KEY",
+        "USERPROFILE",
+        "APPDATA",
+    }
     check = "import os; assert os.environ['FIXTURE_KEY']=='synthetic-secret' and 'UNRELATED_CANARY' not in os.environ"
-    assert replay.run_worker([sys.executable, "-c", check], cwd=tmp_path, env=env, log_path=os.devnull,
-                             remaining=lambda: 10) == "ok"
+    assert (
+        replay.run_worker(
+            [sys.executable, "-c", check], cwd=tmp_path, env=env, log_path=os.devnull, remaining=lambda: 10
+        )
+        == "ok"
+    )
 
 
 @pytest.mark.parametrize("install,expected", [(0, "reproduced"), (37, "setup_failed")])
@@ -148,8 +194,11 @@ def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch,
     upstream = tmp_path / "source"
     upstream.mkdir()
     example, url = local_task(upstream)
-    cfg.update(inner=INNER.copy(), backend=dict(kind="docker", network="setup"),
-               outer=dict(kind="github", token_env="FIXTURE_TOKEN", forks_plan="forks.json"))
+    cfg.update(
+        inner=INNER.copy(),
+        backend=dict(kind="docker", network="setup"),
+        outer=dict(kind="github", token_env="FIXTURE_TOKEN", forks_plan="forks.json"),
+    )
     save(cfg_path, cfg)
     for subdir in ("workflows", "logs"):
         (root / subdir).mkdir()
@@ -158,8 +207,19 @@ def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch,
         write_log_snapshot(root / record.log_snapshot, [("build", ARCHIVED)])
         (root / "workflows" / f"{record.id}.yml").write_text("PRIVATE_WORKFLOW")
     write_tasks(root / "tasks/dev.jsonl", records)
-    save(tmp_path / "forks.json", dict(org="noema-ci-eval", forks=[dict(source=example.repo,
-         target="noema-ci-eval/project", tasks=[dict(task_id=t.id, repo=t.repo) for t in records if t.id != "sample-1"])]))
+    save(
+        tmp_path / "forks.json",
+        dict(
+            org="noema-ci-eval",
+            forks=[
+                dict(
+                    source=example.repo,
+                    target="noema-ci-eval/project",
+                    tasks=[dict(task_id=t.id, repo=t.repo) for t in records if t.id != "sample-1"],
+                )
+            ],
+        ),
+    )
     for name in ("FIXTURE_KEY", "FIXTURE_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     forbidden = lambda *a, **kw: pytest.fail("Unexpected model, push, or credential access")
@@ -169,21 +229,40 @@ def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch,
     monkeypatch.setattr(task_runner.replay_skills, "complete", forbidden)
     monkeypatch.setattr(outer_loop, "_push", forbidden)
     monkeypatch.setattr(replay, "_control", lambda *a: "")
+
     def backend(*args, **kwargs):
         fake = Backend(*args, **kwargs)
         fake.install = install
         return fake
+
     monkeypatch.setattr(local_env, "DockerBackend", backend)
-    reasons = ["secret: PRIVATE_KEY", "secret: PRIVATE_SECOND", "unresolved expression: PRIVATE_VALUE", "service: PRIVATE_NAME",
-               "reusable workflow job", "runner not Linux", "runner unknown", "unsupported shell: PRIVATE_SHELL",
-               "setup action: org/setup (PRIVATE_DETAIL)", "failed action (annotation): org/repro@PRIVATE_TAG (extra)"]
+    reasons = [
+        "secret: PRIVATE_KEY",
+        "secret: PRIVATE_SECOND",
+        "unresolved expression: PRIVATE_VALUE",
+        "service: PRIVATE_NAME",
+        "reusable workflow job",
+        "runner not Linux",
+        "runner unknown",
+        "unsupported shell: PRIVATE_SHELL",
+        "setup action: org/setup (PRIVATE_DETAIL)",
+        "failed action (annotation): org/repro@PRIVATE_TAG (extra)",
+    ]
+
     def locate(task, text):
         if task.id == "sample-3":
             return dict(blockers=reasons)
-        return dict(blockers=[], workflow={}, matrix={}, step_index=1,
-                    job=dict(steps=[dict(run="install"), dict(run="reproduce-probe")]))
+        return dict(
+            blockers=[],
+            workflow={},
+            matrix={},
+            step_index=1,
+            job=dict(steps=[dict(run="install"), dict(run="reproduce-probe")]),
+        )
+
     monkeypatch.setattr(local_env, "locate_failure", locate)
     calls = []
+
     def launch(cmd, *, remaining, env, **kwargs):
         tid = cmd[cmd.index("--task") + 1]
         calls.append(tid)
@@ -191,9 +270,20 @@ def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch,
         assert not {"FIXTURE_KEY", "FIXTURE_TOKEN"} & env.keys()
         replay.main(cmd[3:] + ["--url", url if tid != "sample-1" else (tmp_path / "absent").as_uri()])
         return "ok"
+
     monkeypatch.setattr(replay, "run_worker", launch)
-    args = ["replay", "envcheck", "--config", str(cfg_path), "--out", str(out), "--workspace-root", str(work),
-            "--import-dir", str(root)]
+    args = [
+        "replay",
+        "envcheck",
+        "--config",
+        str(cfg_path),
+        "--out",
+        str(out),
+        "--workspace-root",
+        str(work),
+        "--import-dir",
+        str(root),
+    ]
     for _ in range(2):
         assert cli.main(args) == 0
         assert capsys.readouterr().out.splitlines() == [str(out / "envcheck.md"), "Total: 3"]
@@ -201,10 +291,17 @@ def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch,
     summary = json.loads((out / "envcheck.json").read_bytes())
     assert summary["total"] == 3 and summary["statuses"] == {"blocked": 1, "error": 1, expected: 1}
     assert summary["by_repo"] == {example.repo: {"error": 1}, "noema-ci-eval/project": {"blocked": 1, expected: 1}}
-    assert summary["blockers"] == {"secret": 2, "unresolved expression": 1, "service": 1,
-                                   "setup action: org/setup": 1, "failed action: org/repro": 1,
-                                   "reusable workflow job": 1, "runner not Linux": 1, "runner unknown": 1,
-                                   "unsupported shell": 1}
+    assert summary["blockers"] == {
+        "secret": 2,
+        "unresolved expression": 1,
+        "service": 1,
+        "setup action: org/setup": 1,
+        "failed action: org/repro": 1,
+        "reusable workflow job": 1,
+        "runner not Linux": 1,
+        "runner unknown": 1,
+        "unsupported shell": 1,
+    }
     assert summary["failed_steps"] == ([dict(step=1, exit_code=37, count=1)] if install else [])
     for private in (KEY, ARCHIVED, "PRIVATE_", "reproduce-probe", "sample-"):
         assert private not in json.dumps(summary) + (out / "envcheck.md").read_text()
@@ -219,8 +316,14 @@ def test_envcheck_not_reproduced_counts_tasks_without_exposing_observations(expe
     for record, (codes, notes) in zip(records, observations):
         path = out / "tasks" / record.id / "local_env.json"
         path.parent.mkdir(parents=True)
-        save(path, dict(status="not_reproduced", notes=notes + ["PRIVATE_NOTE"],
-                        reproduction=[dict(exit_code=code, signature_matched=False, output="PRIVATE_LOG") for code in codes]))
+        save(
+            path,
+            dict(
+                status="not_reproduced",
+                notes=notes + ["PRIVATE_NOTE"],
+                reproduction=[dict(exit_code=code, signature_matched=False, output="PRIVATE_LOG") for code in codes],
+            ),
+        )
     replay.envcheck(cfg_path, root, out, work)
     json_text = (out / "envcheck.json").read_text()
     md = (out / "envcheck.md").read_text()
@@ -235,20 +338,25 @@ def test_envcheck_timeout_reaps_workspace_and_never_reads_credentials(experiment
     work.mkdir()
     cfg["outer"] = dict(kind="github", token_env="FIXTURE_TOKEN", forks_plan="unused")
     secrets = {"FIXTURE_KEY", "FIXTURE_TOKEN"}
+
     class GuardedEnv(dict):
         def __getitem__(self, key):
             assert key not in secrets
             return super().__getitem__(key)
+
         def items(self):
             pytest.fail("Worker environment must read only selected variables")
+
     monkeypatch.setattr(replay.os, "environ", GuardedEnv.fromkeys(secrets, "unused"))
     assert docker._client_env() == {}
     now = [100]
     monkeypatch.setattr(replay, "monotonic", lambda: now[0])
+
     def timeout(cmd, *, remaining, env, **kwargs):
         now[0] += cfg["task_timeout_seconds"]
         assert remaining() == 0 and not secrets.intersection(env)
         return "timeout"
+
     monkeypatch.setattr(replay, "run_worker", timeout)
     assert replay._check_one(records[0], cfg_path, cfg, root, work)["reason"] == "Environment worker timeout."
     assert not list(work.iterdir())
@@ -263,11 +371,12 @@ def test_worker_crash_or_timeout_and_tree_cleanup(experiment, monkeypatch, tmp_p
     child_mark = tmp_path / "survived"
     child = f"import time, pathlib; time.sleep(2); pathlib.Path({str(child_mark)!r}).touch()"
     action = "sys.exit(4)" if crash else "time.sleep(20)"
-    sleeper = (f"import subprocess, sys, time; print({diagnostic!r}, file=sys.stderr, flush=True); "
-               f"subprocess.Popen([sys.executable, '-c', {child!r}]); {action}")
+    sleeper = (
+        f"import subprocess, sys, time; print({diagnostic!r}, file=sys.stderr, flush=True); "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}]); {action}"
+    )
     real = replay.run_worker
-    monkeypatch.setattr(replay, "run_worker", lambda cmd, **kw: real(
-        [sys.executable, "-c", sleeper], **kw))
+    monkeypatch.setattr(replay, "run_worker", lambda cmd, **kw: real([sys.executable, "-c", sleeper], **kw))
     cfg.update(task_timeout_seconds=0.5)
     result = run()
     assert list(result["tasks"].values()) == ["error"] * len(records)
@@ -302,12 +411,15 @@ def test_report_uses_all_attempts_and_hides_individual_test_results(experiment, 
         r = initial_result(t.id, "no-skill", "unknown")
         r["verdict"] = "fixed" if t.id == "sample-1" else "error"
         r["usage"]["cost_usd"] = 0.1 if r["verdict"] == "fixed" else 0.3
-        events = [dict(event="session_start", model="unknown", price_known=False),
-                  dict(event="flow_gate", round=1, gate="review", status="fail"),
-                  dict(event="flow_gate", round=1, gate="outer", status="fail"),
-                  dict(event="flow_gate", round=2, gate="review", status="flag"),
-                  dict(event="flow_gate", round=2, gate="outer", status="error"),
-                  dict(event="flow_gate", round=3, gate="review", status="fail"), dict(event="model_call")]
+        events = [
+            dict(event="session_start", model="unknown", price_known=False),
+            dict(event="flow_gate", round=1, gate="review", status="fail"),
+            dict(event="flow_gate", round=1, gate="outer", status="fail"),
+            dict(event="flow_gate", round=2, gate="review", status="flag"),
+            dict(event="flow_gate", round=2, gate="outer", status="error"),
+            dict(event="flow_gate", round=3, gate="review", status="fail"),
+            dict(event="model_call"),
+        ]
         (directory / "trace.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
         return finish_result(r, directory, time.monotonic(), [])
 

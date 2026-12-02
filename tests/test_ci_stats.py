@@ -12,8 +12,10 @@ from eval import ci_stats as stats
 def test_exact_mcnemar(left, right, p):
     a = [True] * left + [False] * right + [True]
     b = [False] * left + [True] * right + [True]
+
     def outcomes(fixed):
         return [stats.Outcome("fixed" if v else "rejected", False, 0, 0) for v in fixed]
+
     pair = stats._pair(outcomes(a), outcomes(b), range(len(a)))
     assert pair["mcnemar_p"] == p
     assert (pair["both_fixed"], pair["left_only"], pair["right_only"]) == (1, left, right)
@@ -24,8 +26,10 @@ def test_wilson_and_seeded_inference():
     assert stats._rate(rows, range(10))["wilson95"] == pytest.approx([0.23659, 0.76341], abs=1e-5)
     left = [rows[7], rows[7], rows[7], rows[0]]
     right = [rows[0], rows[7], rows[7], rows[7]]
+
     def interval():
         return stats._cluster_interval(left, right, [[0, 1, 2], [3]], 1000, Random(42))
+
     limits = interval()
     assert limits == interval()
     assert limits == pytest.approx([-1, 1 / 3])
@@ -48,12 +52,36 @@ def trial(tmp_path):
     manifest.parent.mkdir(parents=True)
     ids = [f"t{i}" for i in range(6)]
     projects = ("A", "A", "A", "B", "B", "C")
-    write_tasks(manifest, (Task(i, "fixture", "dev", "python", repo, "a" * 40, "2024-01-01T00:00:00Z",
-                                "ci.yml", None, None, None, None, "unused", "b" * 40)
-                           for i, repo in zip(ids, (f"upstream/{p}" for p in projects))))
-    forks = [dict(source=f"upstream/{p}", target=f"noema-ci-eval/{p}",
-                  tasks=[dict(task_id=i, repo=f"upstream/{p}") for i, project in zip(ids, projects) if project == p])
-             for p in sorted(set(projects))]
+    write_tasks(
+        manifest,
+        (
+            Task(
+                i,
+                "fixture",
+                "dev",
+                "python",
+                repo,
+                "a" * 40,
+                "2024-01-01T00:00:00Z",
+                "ci.yml",
+                None,
+                None,
+                None,
+                None,
+                "unused",
+                "b" * 40,
+            )
+            for i, repo in zip(ids, (f"upstream/{p}" for p in projects))
+        ),
+    )
+    forks = [
+        dict(
+            source=f"upstream/{p}",
+            target=f"noema-ci-eval/{p}",
+            tasks=[dict(task_id=i, repo=f"upstream/{p}") for i, project in zip(ids, projects) if project == p],
+        )
+        for p in sorted(set(projects))
+    ]
     write(tmp_path / "forks.json", dict(org="noema-ci-eval", forks=forks))
     arms = [
         ("no-skill", ["fixed", "error", "gave_up", "fixed", "rejected", "gave_up"], []),
@@ -65,12 +93,26 @@ def trial(tmp_path):
         directory = tmp_path / arm
         directories.append(directory)
         config = dict(arm=arm, split="dev", repair=dict(model="fixture"), outer=dict(forks_plan="../forks.json"))
-        write(directory / "run.json", dict(config=config, config_directory=str(directory), git_commit="abc123",
-                                          task_ids=ids, manifest_sha256="fixture"))
+        write(
+            directory / "run.json",
+            dict(
+                config=config,
+                config_directory=str(directory),
+                git_commit="abc123",
+                task_ids=ids,
+                manifest_sha256="fixture",
+            ),
+        )
         for n, (i, verdict) in enumerate(zip(ids, verdicts)):
             offset = int(n in injected)
-            row = dict(task_id=i, arm=arm, model="fixture", verdict=verdict,
-                       usage=dict(cost_usd=n + offset), wall_seconds=10 - n - 2 * offset)
+            row = dict(
+                task_id=i,
+                arm=arm,
+                model="fixture",
+                verdict=verdict,
+                usage=dict(cost_usd=n + offset),
+                wall_seconds=10 - n - 2 * offset,
+            )
             if offset:
                 row["skills_injected"] = ["example"]
             elif arm != "no-skill":
@@ -82,8 +124,24 @@ def trial(tmp_path):
 def test_three_arm_report(trial, tmp_path):
     runs, import_dir = trial
     out = tmp_path / "report"
-    assert stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out), "--draws", "200",
-                       "--exclude-repo", "noema-ci-eval/B", "--exclude-repo", "noema-ci-eval/A"]) == 0
+    assert (
+        stats.main(
+            [
+                *map(str, runs),
+                "--import-dir",
+                str(import_dir),
+                "--out",
+                str(out),
+                "--draws",
+                "200",
+                "--exclude-repo",
+                "noema-ci-eval/B",
+                "--exclude-repo",
+                "noema-ci-eval/A",
+            ]
+        )
+        == 0
+    )
     report = json.loads((out / "report.json").read_bytes())
     assert (out / "report.md").read_text(encoding="utf-8") == stats.markdown(report)
     assert [row["fixed"] for row in report["success"]] == [2, 3, 3]
@@ -182,7 +240,11 @@ def test_missing_mapping_and_development_fallback(trial, tmp_path):
     assert report["method"]["upstream_fallback_tasks"] == ["t0"]
     assert report["method"]["clusters"] == 4
     assert [r["excluded"] for r in report["sensitivity"] if r["left"] == "no-skill" and r["right"] == "repo-skill"] == [
-        "noema-ci-eval/A", "noema-ci-eval/B", "noema-ci-eval/C", "upstream/A"]
+        "noema-ci-eval/A",
+        "noema-ci-eval/B",
+        "noema-ci-eval/C",
+        "upstream/A",
+    ]
 
 
 def test_mismatched_fork_plans(trial):

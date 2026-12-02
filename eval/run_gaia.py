@@ -84,17 +84,20 @@ def _write_json(path: Path, data: Any) -> None:
 # Task loading and selection
 # --------------------------------------------------------------------------- #
 
+
 def load_tasks(data_path: Path) -> list[dict[str, Any]]:
     tasks = []
     for raw in _read_json(data_path):
-        tasks.append({
-            "task_id": raw["task_id"],
-            "question": raw["Question"],
-            "answer": str(raw.get("answer", raw.get("Final answer", ""))),
-            "level": int(raw.get("Level", 0) or 0),
-            "type": raw.get("problem_type", "text"),
-            "file_name": raw.get("file_name") or "",
-        })
+        tasks.append(
+            {
+                "task_id": raw["task_id"],
+                "question": raw["Question"],
+                "answer": str(raw.get("answer", raw.get("Final answer", ""))),
+                "level": int(raw.get("Level", 0) or 0),
+                "type": raw.get("problem_type", "text"),
+                "file_name": raw.get("file_name") or "",
+            }
+        )
     return tasks
 
 
@@ -108,7 +111,8 @@ def select_tasks(
     ids: set[str] | None,
 ) -> list[dict[str, Any]]:
     pool = [
-        t for t in tasks
+        t
+        for t in tasks
         if (not types or t["type"] in types)
         and (not levels or t["level"] in levels)
         and (not ids or t["task_id"] in ids)
@@ -124,7 +128,10 @@ def _git_commit() -> str | None:
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
-            cwd=REPO_ROOT, capture_output=True, text=True, timeout=5,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         return out.stdout.strip() or None
     except Exception:
@@ -138,6 +145,7 @@ def _resolve_model(cli_model: str | None) -> str:
 # --------------------------------------------------------------------------- #
 # Orchestrator
 # --------------------------------------------------------------------------- #
+
 
 def _prepare_mcp_config(src: Path, dst: Path) -> None:
     """Copy the MCP config; on Windows wrap `npx`-style commands with `cmd /c`."""
@@ -224,7 +232,9 @@ def completed_jobs(jobs, workers, execute, admit):
                 yield pending.pop(future), future
 
 
-def run_one(task: dict[str, Any], mode: str, cfg: dict[str, Any], run_dir: Path, workspace_root: Path) -> dict[str, Any]:
+def run_one(
+    task: dict[str, Any], mode: str, cfg: dict[str, Any], run_dir: Path, workspace_root: Path
+) -> dict[str, Any]:
     task_dir = run_dir / mode / task["task_id"]
     task_dir.mkdir(parents=True, exist_ok=True)
     workspace = workspace_root / run_dir.name / mode / task["task_id"]
@@ -264,8 +274,12 @@ def run_one(task: dict[str, Any], mode: str, cfg: dict[str, Any], run_dir: Path,
     cmd = [sys.executable, "-m", "eval.run_gaia", "worker", "--input", str(input_path), "--output", str(output_path)]
     started = time.time()
     deadline = time.monotonic() + cfg["timeout"]
-    timed_out = run_worker(cmd, cwd=workspace, env=env, log_path=task_dir / "stdout.log",
-                           remaining=lambda: deadline - time.monotonic()) == "timeout"
+    timed_out = (
+        run_worker(
+            cmd, cwd=workspace, env=env, log_path=task_dir / "stdout.log", remaining=lambda: deadline - time.monotonic()
+        )
+        == "timeout"
+    )
     wall = time.time() - started
 
     worker: dict[str, Any] = {}
@@ -346,25 +360,35 @@ def cmd_run(args: argparse.Namespace) -> None:
         old_cfg = manifest.get("config", {})
         for key in ("model", "max_turns", "context_window", "with_skills"):
             if old_cfg.get(key) != cfg[key]:
-                _log(f"[warn] {key} differs from manifest ({old_cfg.get(key)!r} -> {cfg[key]!r}); "
-                     "results in this run will not be directly comparable.")
+                _log(
+                    f"[warn] {key} differs from manifest ({old_cfg.get(key)!r} -> {cfg[key]!r}); "
+                    "results in this run will not be directly comparable."
+                )
         _log(f"Resuming run '{args.name}' with {len(task_ids)} tasks from manifest.")
     else:
         types = {s.strip() for s in args.types.split(",")} if args.types else None
         levels = {int(s) for s in args.levels.split(",")} if args.levels else None
         ids = None
         if args.ids_file:
-            ids = {line.strip() for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines() if line.strip()}
-        selected = select_tasks(list(all_tasks.values()), types=types, levels=levels,
-                                limit=args.limit, seed=args.seed, ids=ids)
+            ids = {
+                line.strip() for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines() if line.strip()
+            }
+        selected = select_tasks(
+            list(all_tasks.values()), types=types, levels=levels, limit=args.limit, seed=args.seed, ids=ids
+        )
         task_ids = [t["task_id"] for t in selected]
         manifest = {
             "name": args.name,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "git_commit": _git_commit(),
             "data": str(Path(args.data).resolve()),
-            "selection": {"types": args.types, "levels": args.levels, "limit": args.limit,
-                          "seed": args.seed, "ids_file": args.ids_file},
+            "selection": {
+                "types": args.types,
+                "levels": args.levels,
+                "limit": args.limit,
+                "seed": args.seed,
+                "ids_file": args.ids_file,
+            },
             "config": cfg,
             "task_ids": task_ids,
         }
@@ -373,8 +397,10 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     tasks = [all_tasks[i] for i in task_ids if i in all_tasks]
     dist = Counter((t["type"], t["level"]) for t in tasks)
-    _log(f"Model: {cfg['model']} | tasks: {len(tasks)} | modes: {', '.join(modes)} | "
-         f"max_turns: {cfg['max_turns']} | timeout: {cfg['timeout']}s | context_window: {cfg['context_window']}")
+    _log(
+        f"Model: {cfg['model']} | tasks: {len(tasks)} | modes: {', '.join(modes)} | "
+        f"max_turns: {cfg['max_turns']} | timeout: {cfg['timeout']}s | context_window: {cfg['context_window']}"
+    )
     _log("Distribution: " + ", ".join(f"{ty}/L{lv}={n}" for (ty, lv), n in sorted(dist.items())))
     if args.dry_run:
         for t in tasks:
@@ -409,9 +435,12 @@ def cmd_run(args: argparse.Namespace) -> None:
     workspace_root = Path(args.workspace_root)
     _log(f"Running {len(jobs)} job(s) with {args.workers} worker(s). Workspaces: {workspace_root}")
     if args.budget_usd is not None:
-        _log(f"Budget: ${args.budget_usd:.2f} (already spent in this run: ${spent:.3f}). "
-             f"In-flight jobs may overshoot by up to {args.workers} task(s).")
+        _log(
+            f"Budget: ${args.budget_usd:.2f} (already spent in this run: ${spent:.3f}). "
+            f"In-flight jobs may overshoot by up to {args.workers} task(s)."
+        )
     done = 0
+
     def admit(_pending):
         return args.budget_usd is None or spent < args.budget_usd
 
@@ -425,14 +454,18 @@ def cmd_run(args: argparse.Namespace) -> None:
             spent += _cost(r)
             mark = "PASS" if r["correct"] else "fail"
             money = f" spent=${spent:.3f}" if args.price_in is not None else ""
-            _log(f"[{done}/{len(jobs)}] {m:<6} L{t['level']} {t['type']:<5} {mark} "
-                 f"status={r['status']:<10} folds={r['folds']} turns={r['turns']} "
-                 f"{r['wall_time_s']:.0f}s{money} pred={str(r['prediction'])[:40]!r} gold={t['answer'][:40]!r}")
+            _log(
+                f"[{done}/{len(jobs)}] {m:<6} L{t['level']} {t['type']:<5} {mark} "
+                f"status={r['status']:<10} folds={r['folds']} turns={r['turns']} "
+                f"{r['wall_time_s']:.0f}s{money} pred={str(r['prediction'])[:40]!r} gold={t['answer'][:40]!r}"
+            )
         except Exception as e:  # pragma: no cover - orchestrator safety net
             _log(f"[{done}/{len(jobs)}] {m} {t['task_id']} orchestrator error: {e}")
     if not admit(0):
-        _log(f"Budget reached (${spent:.3f} >= ${args.budget_usd:.2f}); stopped before {len(jobs) - done} job(s). "
-             "Raise --budget-usd and re-run the same command to continue.")
+        _log(
+            f"Budget reached (${spent:.3f} >= ${args.budget_usd:.2f}); stopped before {len(jobs) - done} job(s). "
+            "Raise --budget-usd and re-run the same command to continue."
+        )
 
     _log("")
     print(build_report(run_dir, args.price_in, args.price_out, args.cache_write_mult, args.cache_read_mult)["markdown"])
@@ -441,6 +474,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 # --------------------------------------------------------------------------- #
 # Worker (runs inside the per-task subprocess, cwd = task workspace)
 # --------------------------------------------------------------------------- #
+
 
 class ContextBudgetExceeded(RuntimeError):
     pass
@@ -461,7 +495,7 @@ async def _eval_confirm(message: str) -> bool:
     """Auto-answer confirmation prompts: allow new files inside the workspace, deny everything else."""
     prefix = "write new file:"
     if message.startswith(prefix):
-        target = Path(message[len(prefix):].strip())
+        target = Path(message[len(prefix) :].strip())
         target = (Path.cwd() / target).resolve() if not target.is_absolute() else target.resolve()
         try:
             target.relative_to(Path.cwd().resolve())
@@ -487,7 +521,7 @@ def _close_dangling_tool_calls(agent: Any) -> None:
         for idx in range(len(msgs) - 1, -1, -1):
             if _get(msgs[idx], "role") == "assistant" and _get(msgs[idx], "tool_calls"):
                 wanted = [_get(tc, "id") for tc in _get(msgs[idx], "tool_calls")]
-                have = {_get(m, "tool_call_id") for m in msgs[idx + 1:] if _get(m, "role") == "tool"}
+                have = {_get(m, "tool_call_id") for m in msgs[idx + 1 :] if _get(m, "role") == "tool"}
                 for tc_id in wanted:
                     if tc_id not in have:
                         msgs.append({"role": "tool", "tool_call_id": tc_id, "content": stub})
@@ -502,15 +536,18 @@ def _close_dangling_tool_calls(agent: Any) -> None:
                 break
             wanted = [_get(b, "id") for b in content if _get(b, "type") == "tool_use"]
             have = set()
-            for m in msgs[idx + 1:]:
+            for m in msgs[idx + 1 :]:
                 c = _get(m, "content")
                 if isinstance(c, list):
                     have.update(_get(b, "tool_use_id") for b in c if _get(b, "type") == "tool_result")
             missing = [i for i in wanted if i not in have]
             if missing:
-                msgs.append({"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": i, "content": stub} for i in missing
-                ]})
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": i, "content": stub} for i in missing],
+                    }
+                )
             break
 
 
@@ -535,8 +572,17 @@ def _classify_error(exc: BaseException) -> str:
     if isinstance(exc, ContextBudgetExceeded):
         return "context_overflow"
     text = str(exc).lower()
-    if any(k in text for k in ("context length", "context_length", "maximum context", "too long",
-                               "context window", "exceeds the model")):
+    if any(
+        k in text
+        for k in (
+            "context length",
+            "context_length",
+            "maximum context",
+            "too long",
+            "context window",
+            "exceeds the model",
+        )
+    ):
         return "context_overflow"
     if ("rate" in text and "limit" in text) or "429" in text:
         return "rate_limited"
@@ -662,8 +708,13 @@ async def _run_worker(inp: dict[str, Any], out: dict[str, Any]) -> None:
 
 def cmd_worker(args: argparse.Namespace) -> None:
     inp = _read_json(Path(args.input))
-    out: dict[str, Any] = {"task_id": inp["task_id"], "mode": inp["mode"], "status": "error",
-                           "final_answer": None, "forced_final": False}
+    out: dict[str, Any] = {
+        "task_id": inp["task_id"],
+        "mode": inp["mode"],
+        "status": "error",
+        "final_answer": None,
+        "forced_final": False,
+    }
     started = time.time()
     try:
         asyncio.run(_run_worker(inp, out))
@@ -683,8 +734,10 @@ def cmd_worker(args: argparse.Namespace) -> None:
 # Report
 # --------------------------------------------------------------------------- #
 
-def task_cost(r: dict[str, Any], price_in: float, price_out: float,
-              write_mult: float = 1.25, read_mult: float = 0.1) -> float:
+
+def task_cost(
+    r: dict[str, Any], price_in: float, price_out: float, write_mult: float = 1.25, read_mult: float = 0.1
+) -> float:
     """USD cost of one task. input_tokens includes cached tokens; cache writes and reads are
     billed at ``write_mult`` / ``read_mult`` times the input price (Anthropic: 1.25x / 0.1x)."""
     inp = r.get("input_tokens", 0) or 0
@@ -692,8 +745,9 @@ def task_cost(r: dict[str, Any], price_in: float, price_out: float,
     write = r.get("cache_write_tokens", 0) or 0
     uncached = max(0, inp - read - write)
     out = r.get("output_tokens", 0) or 0
-    return (uncached * price_in + write * price_in * write_mult + read * price_in * read_mult
-            + out * price_out) / 1_000_000
+    return (
+        uncached * price_in + write * price_in * write_mult + read * price_in * read_mult + out * price_out
+    ) / 1_000_000
 
 
 def _wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -711,7 +765,7 @@ def _mcnemar_exact(b: int, c: int) -> float:
     if n == 0:
         return 1.0
     k = min(b, c)
-    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2**n)
     return min(1.0, 2 * tail)
 
 
@@ -731,8 +785,13 @@ def _median(values: list[float]) -> float:
     return float(s[mid]) if len(s) % 2 else (s[mid - 1] + s[mid]) / 2
 
 
-def _mode_stats(results: list[dict[str, Any]], price_in: float | None, price_out: float | None,
-                write_mult: float = 1.25, read_mult: float = 0.1) -> dict[str, Any]:
+def _mode_stats(
+    results: list[dict[str, Any]],
+    price_in: float | None,
+    price_out: float | None,
+    write_mult: float = 1.25,
+    read_mult: float = 0.1,
+) -> dict[str, Any]:
     n = len(results)
     k = sum(r["correct"] for r in results)
     lo, hi = _wilson(k, n)
@@ -766,15 +825,22 @@ def _mode_stats(results: list[dict[str, Any]], price_in: float | None, price_out
         "total_folds": sum(r["folds"] for r in results),
         "fold_refusals": sum(r.get("fold_refusals", 0) or 0 for r in results),
         "fold_triggers": dict(sum((Counter(r.get("fold_triggers", {})) for r in results), Counter())),
-        "cache_hit_rate": (sum(r.get("cache_read_tokens", 0) or 0 for r in results) / sum(inp_tok)) if sum(inp_tok) else 0.0,
+        "cache_hit_rate": (sum(r.get("cache_read_tokens", 0) or 0 for r in results) / sum(inp_tok))
+        if sum(inp_tok)
+        else 0.0,
     }
     if price_in is not None and price_out is not None:
         stats["total_cost_usd"] = sum(task_cost(r, price_in, price_out, write_mult, read_mult) for r in results)
     return stats
 
 
-def build_report(run_dir: Path, price_in: float | None = None, price_out: float | None = None,
-                 write_mult: float = 1.25, read_mult: float = 0.1) -> dict[str, Any]:
+def build_report(
+    run_dir: Path,
+    price_in: float | None = None,
+    price_out: float | None = None,
+    write_mult: float = 1.25,
+    read_mult: float = 0.1,
+) -> dict[str, Any]:
     manifest = _read_json(run_dir / "manifest.json")
     task_ids = manifest["task_ids"]
     per_mode: dict[str, dict[str, dict[str, Any]]] = {}
@@ -793,13 +859,19 @@ def build_report(run_dir: Path, price_in: float | None = None, price_out: float 
     report: dict[str, Any] = {"manifest": manifest, "modes": {}, "paired": None}
     md = [f"# GAIA eval report: {manifest['name']}", ""]
     cfg = manifest.get("config", {})
-    md.append(f"- Model: `{cfg.get('model')}` | git: `{manifest.get('git_commit')}` | created: {manifest.get('created_at')}")
+    md.append(
+        f"- Model: `{cfg.get('model')}` | git: `{manifest.get('git_commit')}` | created: {manifest.get('created_at')}"
+    )
     md.append(f"- Selection: {manifest.get('selection')} -> {len(task_ids)} tasks")
-    md.append(f"- max_turns={cfg.get('max_turns')} timeout={cfg.get('timeout')}s "
-              f"context_window={cfg.get('context_window')} skills={cfg.get('with_skills')} "
-              f"mcp={'on' if cfg.get('mcp_config') else 'off'}")
+    md.append(
+        f"- max_turns={cfg.get('max_turns')} timeout={cfg.get('timeout')}s "
+        f"context_window={cfg.get('context_window')} skills={cfg.get('with_skills')} "
+        f"mcp={'on' if cfg.get('mcp_config') else 'off'}"
+    )
     md.append("")
-    md.append("| Mode | Done | Pass@1 | 95% CI | Avg in tok | Avg out tok | Avg peak ctx | Avg turns | Folded tasks | Avg time | Cost |")
+    md.append(
+        "| Mode | Done | Pass@1 | 95% CI | Avg in tok | Avg out tok | Avg peak ctx | Avg turns | Folded tasks | Avg time | Cost |"
+    )
     md.append("|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|")
     for mode, rows in per_mode.items():
         s = _mode_stats(list(rows.values()), price_in, price_out, write_mult, read_mult)
@@ -816,9 +888,11 @@ def build_report(run_dir: Path, price_in: float | None = None, price_out: float 
         types = ", ".join(f"{t} {_pct(c, n)} ({c}/{n})" for t, (c, n) in sorted(s["by_type"].items()))
         levels = ", ".join(f"{lv} {_pct(c, n)} ({c}/{n})" for lv, (c, n) in sorted(s["by_level"].items()))
         md.append(f"- **{mode}** by type: {types}; by level: {levels}")
-        md.append(f"  status: {s['status']}; forced final answers: {s['forced_final']}; "
-                  f"fold triggers: {s['fold_triggers'] or '-'}; refused folds: {s['fold_refusals']}; "
-                  f"prompt cache hit rate: {100 * s['cache_hit_rate']:.0f}%")
+        md.append(
+            f"  status: {s['status']}; forced final answers: {s['forced_final']}; "
+            f"fold triggers: {s['fold_triggers'] or '-'}; refused folds: {s['fold_refusals']}; "
+            f"prompt cache hit rate: {100 * s['cache_hit_rate']:.0f}%"
+        )
 
     if "fold" in per_mode and "nofold" in per_mode:
         common = sorted(set(per_mode["fold"]) & set(per_mode["nofold"]))
@@ -831,7 +905,10 @@ def build_report(run_dir: Path, price_in: float | None = None, price_out: float 
         folded = [t for t in common if a[t]["folds"] > 0]
         paired = {
             "n": len(common),
-            "both": both, "fold_only": fold_only, "nofold_only": nofold_only, "neither": neither,
+            "both": both,
+            "fold_only": fold_only,
+            "nofold_only": nofold_only,
+            "neither": neither,
             "mcnemar_p": _mcnemar_exact(fold_only, nofold_only),
             "folded_subset": {
                 "n": len(folded),
@@ -871,8 +948,9 @@ def _load_mode_results(spec: str) -> tuple[str, dict[str, dict[str, Any]]]:
     return f"{run}:{mode}", rows
 
 
-def compare_runs(specs: list[str], ids: set[str] | None = None, price_in: float | None = None,
-                 price_out: float | None = None) -> dict[str, Any]:
+def compare_runs(
+    specs: list[str], ids: set[str] | None = None, price_in: float | None = None, price_out: float | None = None
+) -> dict[str, Any]:
     """Paired comparison of several run:mode result sets on their common tasks."""
     loaded = [_load_mode_results(s) for s in specs]
     common = set.intersection(*(set(rows) for _, rows in loaded))
@@ -880,16 +958,25 @@ def compare_runs(specs: list[str], ids: set[str] | None = None, price_in: float 
         common &= ids
     tasks = sorted(common)
     out: dict[str, Any] = {"n": len(tasks), "arms": {}, "pairs": []}
-    md = [f"# Paired comparison on {len(tasks)} common tasks", "",
-          "| Arm | Pass@1 | 95% CI | Avg turns | Avg in tok | Avg out tok | Avg peak ctx | Folded tasks | Refused folds | Overflow | Timeout | Forced | Cost |",
-          "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    md = [
+        f"# Paired comparison on {len(tasks)} common tasks",
+        "",
+        "| Arm | Pass@1 | 95% CI | Avg turns | Avg in tok | Avg out tok | Avg peak ctx | Folded tasks | Refused folds | Overflow | Timeout | Forced | Cost |",
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
     for label, rows in loaded:
         rs = [rows[t] for t in tasks]
         k = sum(r["correct"] for r in rs)
         lo, hi = _wilson(k, len(rs))
-        cost = sum(task_cost(r, price_in, price_out) for r in rs) if price_in is not None and price_out is not None else None
+        cost = (
+            sum(task_cost(r, price_in, price_out) for r in rs)
+            if price_in is not None and price_out is not None
+            else None
+        )
         arm = {
-            "correct": k, "pass_at_1": k / len(rs) if rs else 0.0, "ci95": [lo, hi],
+            "correct": k,
+            "pass_at_1": k / len(rs) if rs else 0.0,
+            "ci95": [lo, hi],
             "avg_turns": _mean([r["turns"] for r in rs]),
             "avg_input_tokens": _mean([r["input_tokens"] for r in rs]),
             "avg_output_tokens": _mean([r["output_tokens"] for r in rs]),
@@ -902,11 +989,13 @@ def compare_runs(specs: list[str], ids: set[str] | None = None, price_in: float 
             "cost_usd": cost,
         }
         out["arms"][label] = arm
-        md.append(f"| {label} | **{100 * arm['pass_at_1']:.1f}%** ({k}) | {100 * lo:.1f}-{100 * hi:.1f}% | "
-                  f"{arm['avg_turns']:.1f} | {arm['avg_input_tokens']:,.0f} | {arm['avg_output_tokens']:,.0f} | "
-                  f"{arm['avg_peak_input_tokens']:,.0f} | {arm['tasks_with_fold']} | {arm['fold_refusals']} | "
-                  f"{arm['overflow']} | {arm['timeout']} | {arm['forced_final']} | "
-                  f"{'$%.3f' % cost if cost is not None else '-'} |")
+        md.append(
+            f"| {label} | **{100 * arm['pass_at_1']:.1f}%** ({k}) | {100 * lo:.1f}-{100 * hi:.1f}% | "
+            f"{arm['avg_turns']:.1f} | {arm['avg_input_tokens']:,.0f} | {arm['avg_output_tokens']:,.0f} | "
+            f"{arm['avg_peak_input_tokens']:,.0f} | {arm['tasks_with_fold']} | {arm['fold_refusals']} | "
+            f"{arm['overflow']} | {arm['timeout']} | {arm['forced_final']} | "
+            f"{'$%.3f' % cost if cost is not None else '-'} |"
+        )
     md += ["", "| A vs B | both | A only | B only | neither | McNemar p |", "|---|---:|---:|---:|---:|---:|"]
     for i in range(len(loaded)):
         for j in range(i + 1, len(loaded)):
@@ -915,9 +1004,20 @@ def compare_runs(specs: list[str], ids: set[str] | None = None, price_in: float 
             a_only = sum(a[t]["correct"] and not b[t]["correct"] for t in tasks)
             b_only = sum(b[t]["correct"] and not a[t]["correct"] for t in tasks)
             p = _mcnemar_exact(a_only, b_only)
-            out["pairs"].append({"a": la, "b": lb, "both": both, "a_only": a_only, "b_only": b_only,
-                                 "neither": len(tasks) - both - a_only - b_only, "mcnemar_p": p})
-            md.append(f"| {la} vs {lb} | {both} | {a_only} | {b_only} | {len(tasks) - both - a_only - b_only} | {p:.3f} |")
+            out["pairs"].append(
+                {
+                    "a": la,
+                    "b": lb,
+                    "both": both,
+                    "a_only": a_only,
+                    "b_only": b_only,
+                    "neither": len(tasks) - both - a_only - b_only,
+                    "mcnemar_p": p,
+                }
+            )
+            md.append(
+                f"| {la} vs {lb} | {both} | {a_only} | {b_only} | {len(tasks) - both - a_only - b_only} | {p:.3f} |"
+            )
     out["markdown"] = "\n".join(md)
     return out
 
@@ -940,9 +1040,11 @@ def cmd_report(args: argparse.Namespace) -> None:
 # CLI
 # --------------------------------------------------------------------------- #
 
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m eval.run_gaia", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        prog="python -m eval.run_gaia", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="Run (or resume) an evaluation")
@@ -959,8 +1061,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--api-base", default=None, help="Override API base URL")
     run.add_argument("--max-turns", type=int, default=30, help="Tool-use turns per task")
     run.add_argument("--timeout", type=int, default=900, help="Wall-clock seconds per task")
-    run.add_argument("--context-window", type=int, default=None,
-                     help="Simulated context budget in tokens (e.g. 32000) to stress long-horizon behaviour")
+    run.add_argument(
+        "--context-window",
+        type=int,
+        default=None,
+        help="Simulated context budget in tokens (e.g. 32000) to stress long-horizon behaviour",
+    )
     run.add_argument("--workers", type=int, default=1, help="Parallel task subprocesses")
     run.add_argument("--with-skills", action="store_true", help="Keep Skills retrieval/catalogue enabled")
     run.add_argument("--no-mcp", action="store_true", help="Run without MCP servers (no browser)")
@@ -972,8 +1078,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--price-out", type=float, default=None, help="USD per 1M output tokens")
     run.add_argument("--cache-write-mult", type=float, default=1.25, help="Cache write price / input price")
     run.add_argument("--cache-read-mult", type=float, default=0.1, help="Cache read price / input price")
-    run.add_argument("--budget-usd", type=float, default=None,
-                     help="Stop scheduling new tasks once the run has spent this much (needs prices)")
+    run.add_argument(
+        "--budget-usd",
+        type=float,
+        default=None,
+        help="Stop scheduling new tasks once the run has spent this much (needs prices)",
+    )
     run.set_defaults(func=cmd_run)
 
     rep = sub.add_parser("report", help="Aggregate results of a run")

@@ -316,13 +316,15 @@ async def run_repl(agent: Agent) -> None:
         if inp.startswith("/"):
             space_idx = inp.find(" ")
             cmd_name = inp[1:space_idx] if space_idx > 0 else inp[1:]
-            cmd_args = inp[space_idx + 1:] if space_idx > 0 else ""
+            cmd_args = inp[space_idx + 1 :] if space_idx > 0 else ""
             skill = get_skill_by_name(cmd_name)
             if skill and skill.user_invocable:
                 print_info(f"Invoking skill: {skill.name}")
                 try:
                     if skill.context == "fork":
-                        await agent.chat(f'Use the skill tool to invoke "{skill.name}" with args: {cmd_args or "(none)"}')
+                        await agent.chat(
+                            f'Use the skill tool to invoke "{skill.name}" with args: {cmd_args or "(none)"}'
+                        )
                     else:
                         result = execute_skill(skill.name, cmd_args)
                         if not result:
@@ -442,10 +444,12 @@ Examples:
         if session_id:
             session = load_session(session_id)
             if session:
-                agent.restore_session({
-                    "anthropicMessages": session.get("anthropicMessages"),
-                    "openaiMessages": session.get("openaiMessages"),
-                })
+                agent.restore_session(
+                    {
+                        "anthropicMessages": session.get("anthropicMessages"),
+                        "openaiMessages": session.get("openaiMessages"),
+                    }
+                )
             else:
                 print_info("No session found to resume.")
         else:

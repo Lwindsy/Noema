@@ -246,9 +246,7 @@ def _log(dossier, error):
         "UnboundLocalError",
     }:
         return _RULES["local-exception"].opinion()
-    if (
-        tool == "pip" or re.search(r"pypi|registry|package index|files\.pythonhosted\.org", text, re.I)
-    ) and re.search(
+    if (tool == "pip" or re.search(r"pypi|registry|package index|files\.pythonhosted\.org", text, re.I)) and re.search(
         r"\b(?:HTTP(?:/[\d.]+)?(?: error| status)?\s*[:=]?\s*(?:5\d\d|429)|(?:5\d\d|429)\s+(?:server error|too many requests|bad gateway|service unavailable)|(?:status(?: code)?|returned|responded with)\s*[:=]?\s*(?:5\d\d|429))\b",
         text,
         re.I,
@@ -282,12 +280,7 @@ def _diff(dossier, error):
         return _RULES["changed-file"].opinion()
     if tests and all(_docs(p) for p in changed):
         return _RULES["docs-only"].opinion()
-    if any(
-        p.parent != PurePosixPath(".") and p.parent == c.parent
-        for p in paths
-        for c in changed
-        if not _docs(c)
-    ):
+    if any(p.parent != PurePosixPath(".") and p.parent == c.parent for p in paths for c in changed if not _docs(c)):
         return _RULES["same-package"].opinion()
     return _uncertain("The changed paths do not locate the cause of the primary failure.")
 

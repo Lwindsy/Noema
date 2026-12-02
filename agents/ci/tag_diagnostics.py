@@ -5,10 +5,16 @@ import re
 from .job_identity import require_yaml
 
 
-_TAG_COMMAND = re.compile(r"(?:^|[;&|])\s*git\s+(?:describe\b|fetch\b[^\r\n;&|]*"
-                          r"(?:(?<![\w-])--tags\b|refs/tags/))", re.I | re.M)
-_TAG_STEP = re.compile(r"(?:get|fetch|retrieve|load)\s+(?:(?:git|repository|remote)\s+)?tags?"
-                       r"(?:\s+from\s+(?:origin|upstream))?", re.I)
+_TAG_COMMAND = re.compile(
+    r"(?:^|[;&|])\s*git\s+(?:describe\b|fetch\b[^\r\n;&|]*"
+    r"(?:(?<![\w-])--tags\b|refs/tags/))",
+    re.I | re.M,
+)
+_TAG_STEP = re.compile(
+    r"(?:get|fetch|retrieve|load)\s+(?:(?:git|repository|remote)\s+)?tags?"
+    r"(?:\s+from\s+(?:origin|upstream))?",
+    re.I,
+)
 
 
 def _archived_step_commands(workflow):
@@ -40,8 +46,12 @@ def failed_tag_steps(arm, workflow):
     for job in arm.get("jobs") or ():
         name = job.get("failed_step")
         actual_failures = job.get("failed_steps")
-        if (job.get("status") == "completed" and job.get("conclusion") == "failure" and isinstance(name, str)
-                and (actual_failures is None or name in actual_failures)):
+        if (
+            job.get("status") == "completed"
+            and job.get("conclusion") == "failure"
+            and isinstance(name, str)
+            and (actual_failures is None or name in actual_failures)
+        ):
             names.add(name.strip())
     tagged = {name for name in names if _TAG_STEP.fullmatch(name) or _TAG_COMMAND.search(name.removeprefix("Run "))}
     if names - tagged:

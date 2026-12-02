@@ -43,16 +43,27 @@ def _outcome(directory, task_id):
 def _rate(rows, ids):
     verdicts = Counter(rows[i].verdict for i in ids)
     n, fixed = len(ids), verdicts["fixed"]
-    return dict(n=n, fixed=fixed, rate=fixed / n if n else None,
-                wilson95=list(_wilson(fixed, n)) if n else None, verdicts=dict(sorted(verdicts.items())))
+    return dict(
+        n=n,
+        fixed=fixed,
+        rate=fixed / n if n else None,
+        wilson95=list(_wilson(fixed, n)) if n else None,
+        verdicts=dict(sorted(verdicts.items())),
+    )
 
 
 def _pair(left, right, ids):
     counts = Counter((left[i].fixed, right[i].fixed) for i in ids)
     left_only, right_only = counts[True, False], counts[False, True]
-    return dict(n=len(ids), both_fixed=counts[True, True], left_only=left_only, right_only=right_only,
-                neither=counts[False, False], delta=(right_only - left_only) / len(ids) if ids else None,
-                mcnemar_p=_mcnemar_exact(left_only, right_only) if ids else None)
+    return dict(
+        n=len(ids),
+        both_fixed=counts[True, True],
+        left_only=left_only,
+        right_only=right_only,
+        neither=counts[False, False],
+        delta=(right_only - left_only) / len(ids) if ids else None,
+        mcnemar_p=_mcnemar_exact(left_only, right_only) if ids else None,
+    )
 
 
 def _cluster_interval(left, right, groups, draws, rng):
@@ -143,25 +154,54 @@ def analyze(directories, import_dir, *, forks_plan=None, exclude_repos=(), draws
     if len(set(names)) != len(names):
         raise ValueError("Expected distinct run directories")
     clean_ids = [i for i in ids if all(rows[i].verdict != "error" for rows in runs)]
-    report = dict(method=dict(seed=seed, draws=draws, dev_trial=dev_trial, largest_repos=largest,
-                              forks_plan=str(plan_path), forks_plan_sha256=sha256(plan_data).hexdigest(),
-                              repository_identity="Forks of the same upstream project count as one evaluation repository."
-                              + (" Unmapped development tasks use their upstream repository." if dev_trial else ""),
-                              clusters=len(groups), upstream_fallback_tasks=fallback,
-                              delta="Right minus left; rates and differences are proportions.",
-                              injected="At least one arm of the pair injected a skill.",
-                              bootstrap="Sample repositories with replacement; pool their tasks; percentile 95% CI.",
-                              permutation="Two-sided task-level sign flip of paired means with plus-one correction.",
-                              primary="no-skill vs layered-skill; two-sided exact McNemar p < 0.05."),
-                  runs=[], success=[], pairs=[], injection=[], repositories=[], macro_average=[],
-                  sensitivity=[], secondary=[], secondary_pairs=[], error_free_success=[], error_free_pairs=[])
+    report = dict(
+        method=dict(
+            seed=seed,
+            draws=draws,
+            dev_trial=dev_trial,
+            largest_repos=largest,
+            forks_plan=str(plan_path),
+            forks_plan_sha256=sha256(plan_data).hexdigest(),
+            repository_identity="Forks of the same upstream project count as one evaluation repository."
+            + (" Unmapped development tasks use their upstream repository." if dev_trial else ""),
+            clusters=len(groups),
+            upstream_fallback_tasks=fallback,
+            delta="Right minus left; rates and differences are proportions.",
+            injected="At least one arm of the pair injected a skill.",
+            bootstrap="Sample repositories with replacement; pool their tasks; percentile 95% CI.",
+            permutation="Two-sided task-level sign flip of paired means with plus-one correction.",
+            primary="no-skill vs layered-skill; two-sided exact McNemar p < 0.05.",
+        ),
+        runs=[],
+        success=[],
+        pairs=[],
+        injection=[],
+        repositories=[],
+        macro_average=[],
+        sensitivity=[],
+        secondary=[],
+        secondary_pairs=[],
+        error_free_success=[],
+        error_free_pairs=[],
+    )
     metrics = ("cost_usd", "wall_seconds")
     for name, run, rows in zip(names, records, runs):
         cfg = run["config"]
-        report["runs"].append(dict(run=name, arm=cfg["arm"], model=cfg["repair"]["model"], commit=run["git_commit"],
-                                   tasks=len(ids), manifest_sha256=run.get("manifest_sha256"), config=cfg))
+        report["runs"].append(
+            dict(
+                run=name,
+                arm=cfg["arm"],
+                model=cfg["repair"]["model"],
+                commit=run["git_commit"],
+                tasks=len(ids),
+                manifest_sha256=run.get("manifest_sha256"),
+                config=cfg,
+            )
+        )
         injected = sum(row.injected for row in rows.values())
-        report["success"].append(dict(run=name, **_rate(rows, ids), injected=injected, injection_rate=injected / len(ids)))
+        report["success"].append(
+            dict(run=name, **_rate(rows, ids), injected=injected, injection_rate=injected / len(ids))
+        )
         report["error_free_success"].append(dict(run=name, **_rate(rows, clean_ids)))
         rates = []
         for repo, subset in sorted(groups.items()):
@@ -190,15 +230,23 @@ def analyze(directories, import_dir, *, forks_plan=None, exclude_repos=(), draws
         report["pairs"].append(dict(**overall, cluster95=interval))
         subset = [i for i in ids if left[i].injected or right[i].injected]
         injected_pair = _pair(left, right, subset)
-        report["injection"].append(dict(**label, overall_delta=overall["delta"], injected_delta=injected_pair.pop("delta"),
-                                        injection_rate=len(subset) / len(ids), **injected_pair))
+        report["injection"].append(
+            dict(
+                **label,
+                overall_delta=overall["delta"],
+                injected_delta=injected_pair.pop("delta"),
+                injection_rate=len(subset) / len(ids),
+                **injected_pair,
+            )
+        )
         for repo in exclusions:
             report["sensitivity"].append(dict(excluded=repo, **comparison([i for i in ids if repos[i] != repo])))
         report["error_free_pairs"].append(comparison(clean_ids))
         for metric in metrics:
             diffs = [getattr(right[i], metric) - getattr(left[i], metric) for i in ids]
-            report["secondary_pairs"].append(dict(**label, metric=metric, mean_delta=mean(diffs),
-                                                  sign_flip_p=_sign_flip(diffs, draws, Random(seed))))
+            report["secondary_pairs"].append(
+                dict(**label, metric=metric, mean_delta=mean(diffs), sign_flip_p=_sign_flip(diffs, draws, Random(seed)))
+            )
     return report
 
 
@@ -232,17 +280,32 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("comparisons", nargs="+", type=Path)
-    parser.add_argument("--import-dir", type=Path, required=True, help="Replay import directory containing tasks/<split>.jsonl")
+    parser.add_argument(
+        "--import-dir", type=Path, required=True, help="Replay import directory containing tasks/<split>.jsonl"
+    )
     parser.add_argument("--out", type=Path, required=True, help="Directory for report.md and report.json")
     parser.add_argument("--forks-plan", type=Path, help="Local path to the common evaluation-forks plan")
-    parser.add_argument("--exclude-repo", action="append", default=[], help="Additional evaluation repository to exclude")
+    parser.add_argument(
+        "--exclude-repo", action="append", default=[], help="Additional evaluation repository to exclude"
+    )
     parser.add_argument("--seed", type=int, default=32)
     parser.add_argument("--draws", type=int, default=10000)
-    parser.add_argument("--dev-trial", action="store_true", help="Allow different commits, models and manifest hashes in development trials")
+    parser.add_argument(
+        "--dev-trial",
+        action="store_true",
+        help="Allow different commits, models and manifest hashes in development trials",
+    )
     args = parser.parse_args(argv)
     try:
-        report = analyze([args.baseline, *args.comparisons], args.import_dir, forks_plan=args.forks_plan,
-                         exclude_repos=args.exclude_repo, draws=args.draws, seed=args.seed, dev_trial=args.dev_trial)
+        report = analyze(
+            [args.baseline, *args.comparisons],
+            args.import_dir,
+            forks_plan=args.forks_plan,
+            exclude_repos=args.exclude_repo,
+            draws=args.draws,
+            seed=args.seed,
+            dev_trial=args.dev_trial,
+        )
         md = markdown(report)
         data = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
     except (OSError, KeyError, TypeError, ValueError) as exc:

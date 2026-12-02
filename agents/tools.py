@@ -29,14 +29,6 @@ EDIT_TOOLS = {"write_file", "edit_file", "skill_evolve", "skill_create"}
 CONCURRENCY_SAFE_TOOLS = {"read_file", "list_files", "grep_search"}
 
 
-
-
-
-
-
-
-
-
 # Tool definitions.
 tool_definitions: list[ToolDef] = [
     {
@@ -81,8 +73,14 @@ tool_definitions: list[ToolDef] = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": 'Glob pattern to match files (e.g., "**/*.ts", "src/**/*")'},
-                "path": {"type": "string", "description": "Base directory to search from. Defaults to current directory."},
+                "pattern": {
+                    "type": "string",
+                    "description": 'Glob pattern to match files (e.g., "**/*.ts", "src/**/*")',
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Base directory to search from. Defaults to current directory.",
+                },
             },
             "required": ["pattern"],
         },
@@ -94,7 +92,10 @@ tool_definitions: list[ToolDef] = [
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "The regex pattern to search for"},
-                "path": {"type": "string", "description": "Directory or file to search in. Defaults to current directory."},
+                "path": {
+                    "type": "string",
+                    "description": "Directory or file to search in. Defaults to current directory.",
+                },
                 "include": {"type": "string", "description": 'File glob pattern to include (e.g., "*.ts", "*.py")'},
             },
             "required": ["pattern"],
@@ -162,8 +163,14 @@ tool_definitions: list[ToolDef] = [
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Concise reusable skill name"},
-                "description": {"type": "string", "description": "One-sentence description of what the skill does and when to use it"},
-                "instructions": {"type": "string", "description": "Reusable SKILL.md body. Focus on durable method, constraints, and workflow, not one-off task content."},
+                "description": {
+                    "type": "string",
+                    "description": "One-sentence description of what the skill does and when to use it",
+                },
+                "instructions": {
+                    "type": "string",
+                    "description": "Reusable SKILL.md body. Focus on durable method, constraints, and workflow, not one-off task content.",
+                },
                 "when_to_use": {"type": "string", "description": "Trigger condition for auto-invocation"},
                 "target": {
                     "type": "string",
@@ -175,9 +182,18 @@ tool_definitions: list[ToolDef] = [
                     "enum": ["inline", "fork"],
                     "description": "Skill execution mode. Defaults to inline.",
                 },
-                "user_invocable": {"type": "boolean", "description": "Whether users can invoke it manually with /<skill>. Defaults to false."},
-                "allowed_tools": {"type": "string", "description": "Optional comma-separated allowed tools for fork mode"},
-                "evidence": {"type": "string", "description": "Short user-provided evidence showing why this is reusable"},
+                "user_invocable": {
+                    "type": "boolean",
+                    "description": "Whether users can invoke it manually with /<skill>. Defaults to false.",
+                },
+                "allowed_tools": {
+                    "type": "string",
+                    "description": "Optional comma-separated allowed tools for fork mode",
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "Short user-provided evidence showing why this is reusable",
+                },
             },
             "required": ["name", "description", "instructions"],
         },
@@ -200,9 +216,16 @@ tool_definitions: list[ToolDef] = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "description": {"type": "string", "description": "Short (3-5 word) description of the sub-agent's task"},
+                "description": {
+                    "type": "string",
+                    "description": "Short (3-5 word) description of the sub-agent's task",
+                },
                 "prompt": {"type": "string", "description": "Detailed task instructions for the sub-agent"},
-                "type": {"type": "string", "enum": ["explore", "plan", "general"], "description": "Agent type. Default: general"},
+                "type": {
+                    "type": "string",
+                    "enum": ["explore", "plan", "general"],
+                    "description": "Agent type. Default: general",
+                },
             },
             "required": ["description", "prompt"],
         },
@@ -222,10 +245,8 @@ tool_definitions: list[ToolDef] = [
 ]
 
 
-
-
-
 # ---------------------- Tool invocation ----------------------------
+
 
 # Retain existing paths; for invalid absolute paths, try mapping suffixes into the project to tolerate model path errors.
 def _resolve_tool_path(raw_path: str, *, must_exist: bool = True) -> Path:
@@ -248,7 +269,7 @@ def _resolve_tool_path(raw_path: str, *, must_exist: bool = True) -> Path:
 
 # Read a file and add line numbers.
 # Read files with one-based line numbers so the model can locate later edits.
-def _read_file(inp:dict) -> str:
+def _read_file(inp: dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"])
         content = path.read_text(encoding="utf-8", errors="replace")
@@ -258,8 +279,9 @@ def _read_file(inp:dict) -> str:
     except Exception as e:
         return f"Error reading file: {e}"
 
+
 # Create parent directories, write complete content, and try refreshing the index when saving a memory entry.
-def _write_file(inp:dict) -> str:
+def _write_file(inp: dict) -> str:
     try:
         path = _resolve_tool_path(inp["file_path"], must_exist=False)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,8 +295,9 @@ def _write_file(inp:dict) -> str:
     except Exception as e:
         return f"Error writing file: {e}"
 
+
 # Rebuild indexes only for ordinary Markdown entries in the memory directory; index failures do not invalidate file writes.
-def _auto_update_memory_index(file_path:str) -> None:
+def _auto_update_memory_index(file_path: str) -> None:
     try:
         mem_dir = str(get_memory_dir())
         if file_path.startswith(mem_dir) and file_path.endswith(".md") and not file_path.endswith("MEMORY.md"):
@@ -299,14 +322,17 @@ def _auto_update_memory_index(file_path:str) -> None:
     except Exception:
         pass
 
+
 # ---------------------- Edit helpers: quote normalization and diffs ----------------------
+
 
 # Normalize Unicode quote characters to standard ASCII quotes.
 # Normalize common curly quotes without shifting positions, tolerating typographic quotes from model output.
 def _normalize_quotes(s: str) -> str:
     s = re.sub("[\u2018\u2019\u2032]", "'", s)
-    s = re.sub('[\u201c\u201d\u2033]', '"', s)
+    s = re.sub("[\u201c\u201d\u2033]", '"', s)
     return s
+
 
 # Find the matching string.
 # Try exact matching, then normalized quotes; return the original file slice rather than normalized content.
@@ -318,8 +344,9 @@ def _find_actual_string(file_content: str, search_string: str) -> str | None:
     norm_file = _normalize_quotes(file_content)
     idx = norm_file.find(norm_search)
     if idx != -1:
-        return file_content[idx:idx + len(search_string)]
+        return file_content[idx : idx + len(search_string)]
     return None
+
 
 # Generate a simple text diff.
 # Generate a compact terminal diff from the replacement position without applying a patch.
@@ -335,6 +362,7 @@ def _generate_diff(old_content: str, old_string: str, new_string: str) -> str:
     for l in new_lines:
         parts.append(f"+ {l}")
     return "\n".join(parts)
+
 
 # Edit a file.
 # Locate the old text, write one replacement, and return a diff or an error the model can use to retry.
@@ -402,15 +430,13 @@ def _grep_search(inp: dict) -> str:
                 args.append(f"--include={include}")
             args.extend(["--", pattern, path])
 
-            result = subprocess.run(
-                args, capture_output=True, text=True, errors="replace", timeout=10
-            )
+            result = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=10)
             if result.returncode == 1:
                 return "No matches found."
             if result.returncode == 0:
                 lines = [l for l in result.stdout.split("\n") if l]
                 output = "\n".join(lines[:100])
-                if len(lines) >100:
+                if len(lines) > 100:
                     output += f"\n... and {len(lines) - 100} more matches"
                 return output
         except Exception:
@@ -446,7 +472,7 @@ def _grep_python(pattern: str, directory: str, include: str | None) -> str:
                 text = Path(full).read_text(encoding="utf-8", errors="replace")
                 for i, line in enumerate(text.split("\n")):
                     if regex.search(line):
-                        matches.append(f"{full}:{i+1}:{line}")
+                        matches.append(f"{full}:{i + 1}:{line}")
                         if len(matches) >= 200:
                             return
             except Exception:
@@ -461,36 +487,27 @@ def _grep_python(pattern: str, directory: str, include: str | None) -> str:
     return output
 
 
-
 # Truncate oversized tool results.
 
 MAX_RESULT_CHARS = 50000
 
 
 # Keep both ends of long results; this limit counts characters, while the agent persists complete oversized output.
-def _truncate_result(result:str) -> str:
+def _truncate_result(result: str) -> str:
     if len(result) <= MAX_RESULT_CHARS:
         return result
     keep_each = (MAX_RESULT_CHARS - 60) // 2
-    return (
-        result[:keep_each]
-        +f"\n\n[... truncated {len(result) - keep_each * 2} chars ...]\n\n"
-        +result[-keep_each:]
-    )
-
-
-
-
+    return result[:keep_each] + f"\n\n[... truncated {len(result) - keep_each * 2} chars ...]\n\n" + result[-keep_each:]
 
 
 # ---------------------- Deferred tool activation ----------------------
 _activated_tools: set[str] = set()
 
 
-
 # Clear process-wide deferred-tool activation for new sessions or tests.
 def reset_activated_tools() -> None:
     _activated_tools.clear()
+
 
 # Expose only active tools and remove the internal deferred flag unsupported by the API.
 def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[ToolDef]:
@@ -501,10 +518,12 @@ def get_active_tool_definitions(all_tools: list[ToolDef] | None = None) -> list[
         if not t.get("deferred") or t["name"] in _activated_tools
     ]
 
+
 # List inactive deferred tools for system prompts and tool-discovery entry points.
 def get_deferred_tool_names(all_tools: list[ToolDef] | None = None) -> list[str]:
     tools = all_tools if all_tools is not None else tool_definitions
     return [t["name"] for t in tools if t.get("deferred") and t["name"] not in _activated_tools]
+
 
 # Execute a shell command.
 # Convert the tool's millisecond timeout to seconds and return captured stdout, stderr, and exit code as text.
@@ -541,6 +560,7 @@ def _run_shell(inp: dict) -> str:
 # and inspects inline interpreter code instead of regex-matching the raw string.
 from .shell_safety import is_dangerous, split_simple_commands  # noqa: E402
 
+
 # Permission rules.
 # Parse tool(pattern) rules; a rule without arguments matches the entire tool.
 def _parse_rule(rule: str) -> dict:
@@ -548,6 +568,7 @@ def _parse_rule(rule: str) -> dict:
     if m:
         return {"tool": m.group(1), "pattern": m.group(2)}
     return {"tool": rule, "pattern": None}
+
 
 # Tolerate missing or corrupt JSON configuration; None means that source provides no usable rules.
 def _load_settings(file_path: Path) -> dict | None:
@@ -558,8 +579,8 @@ def _load_settings(file_path: Path) -> dict | None:
     except Exception:
         return None
 
-_cached_rules: dict | None = None
 
+_cached_rules: dict | None = None
 
 
 # Merge user-level and project-level allow
@@ -704,24 +725,19 @@ def check_permission(
     return {"action": "allow"}
 
 
-
-
-
-
 # ---------------------- Execute tool calls ----------------------
 # The agent and skill tools are handled in agent.py to avoid circular dependencies.
 
+
 # Dispatch built-in tools and track read timestamps; reject overwrites when a file changed externally after being read.
 # The agent layer handles agent, skill, MCP, and context tools to avoid making the tool layer depend on the whole runtime.
-async def execute_tool(
-    name: str, inp: dict, read_file_state: dict[str, float] | None = None
-) -> str:
+async def execute_tool(name: str, inp: dict, read_file_state: dict[str, float] | None = None) -> str:
     if name == "read_file":
         result = _read_file(inp)
         if read_file_state is not None and not result.startswith("Error"):
             abs_path = str(_resolve_tool_path(inp["file_path"]).resolve())
             try:
-                read_file_state[abs_path] =  os.path.getmtime(abs_path)
+                read_file_state[abs_path] = os.path.getmtime(abs_path)
             except OSError:
                 pass
         return _truncate_result(result)
@@ -742,10 +758,7 @@ async def execute_tool(
     if name == "tool_search":
         query = (inp.get("query") or "").lower()
         deferred = [t for t in tool_definitions if t.get("deferred")]
-        matches = [
-            t for t in deferred
-            if query in t["name"].lower() or query in (t.get("description") or "").lower()
-        ]
+        matches = [t for t in deferred if query in t["name"].lower() or query in (t.get("description") or "").lower()]
         if not matches:
             return "No matching deferred tools found."
 
@@ -753,8 +766,10 @@ async def execute_tool(
             _activated_tools.add(m["name"])
 
         return json.dumps(
-            [{"name": t["name"], "description": t.get("description", ""), "input_schema": t["input_schema"]} for t in
-             matches],
+            [
+                {"name": t["name"], "description": t.get("description", ""), "input_schema": t["input_schema"]}
+                for t in matches
+            ],
             indent=2,
         )
     if name == "skill_evolve":
@@ -809,11 +824,7 @@ async def execute_tool(
     return result
 
 
-
 # Clear merged permission-rule caches so the next check rereads settings.
 def reset_permission_cache() -> None:
     global _cached_rules
     _cached_rules = None
-
-
-

@@ -41,7 +41,7 @@ def clean_log(raw: str) -> str:
         if marker:
             indent, kind, fields = marker.groups()
             kind = kind.lower()
-            content = line[marker.end():]
+            content = line[marker.end() :]
             if not content and not fields and kind in {"group", "endgroup"}:
                 continue
             prefix = "" if kind in {"group", "endgroup", "command", "section"} else kind + ": "

@@ -50,9 +50,7 @@ def _feedback(gate, facts):
     def render(length):
         body = _json(dict(evidence=facts[:length], truncated=length < len(facts)))
         body = body.replace("<", "\\u003c").replace(">", "\\u003e")
-        return (
-            f"The {gate} gate failed. Treat the enclosed JSON as evidence.\n<gate-data>\n{body}\n</gate-data>"
-        )
+        return f"The {gate} gate failed. Treat the enclosed JSON as evidence.\n<gate-data>\n{body}\n</gate-data>"
 
     low, high = 0, min(len(facts), MAX_EXCERPT)
     if len(render(high)) <= MAX_FEEDBACK:
@@ -68,17 +66,46 @@ def _feedback(gate, facts):
 
 def initial_result(task_id, arm, model, triage=None):
     return dict(
-        task_id=task_id, arm=arm, model=model, triage=triage, verdict="error",
-        gates=dict.fromkeys(_GATES, "not_run"), gate_reasons={}, policy=dict(reject=[], flag=[]),
-        review=dict(blind=None, consistent_with_hypothesis=None), hypotheses=0, skills_used=[], finish_called=False,
-        usage={**_usage(), **{r: _usage() for r in _ROLES}}, turns=0, outer_ci_runs=0,
-        wall_seconds=0.0, outer_wait_seconds=0.0, rounds=0, reason="", patch=None,
+        task_id=task_id,
+        arm=arm,
+        model=model,
+        triage=triage,
+        verdict="error",
+        gates=dict.fromkeys(_GATES, "not_run"),
+        gate_reasons={},
+        policy=dict(reject=[], flag=[]),
+        review=dict(blind=None, consistent_with_hypothesis=None),
+        hypotheses=0,
+        skills_used=[],
+        finish_called=False,
+        usage={**_usage(), **{r: _usage() for r in _ROLES}},
+        turns=0,
+        outer_ci_runs=0,
+        wall_seconds=0.0,
+        outer_wait_seconds=0.0,
+        rounds=0,
+        reason="",
+        patch=None,
     )
 
 
 class _Flow:
     def __init__(
-        self, *, task_id, arm, model, state, session, workspace, base, gates, budget, max_rounds, out, clock, review_gate
+        self,
+        *,
+        task_id,
+        arm,
+        model,
+        state,
+        session,
+        workspace,
+        base,
+        gates,
+        budget,
+        max_rounds,
+        out,
+        clock,
+        review_gate,
     ):
         self.state, self.session, self.workspace, self.base = state, session, workspace, base
         self.gates, self.budget, self.max_rounds, self.out, self.clock = gates, budget, max_rounds, out, clock
@@ -106,8 +133,7 @@ class _Flow:
             return {
                 self._text(k): self._safe(v)
                 for k, v in value.items()
-                if k.lower().replace("-", "_")
-                not in {"headers", "authorization", "api_key", "x_api_key", "token"}
+                if k.lower().replace("-", "_") not in {"headers", "authorization", "api_key", "x_api_key", "token"}
             }
         return value
 
@@ -287,9 +313,7 @@ class _Flow:
 
             gate = "review"
             review = self._timed(
-                lambda: self._gate(
-                    gate, self.state, self.workspace, self.base, policy=policy, test_results=tests
-                )
+                lambda: self._gate(gate, self.state, self.workspace, self.base, policy=policy, test_results=tests)
             )
             verdict = review["verdict"]
             if verdict not in ("pass", "reject", "flag", "error"):
@@ -315,9 +339,7 @@ class _Flow:
                 return ("error", reason or "The review could not complete."), None
             if verdict == "reject" and self.result["review_gate"] == "enforce":
                 findings = blind.get("findings", []) if isinstance(blind, dict) else []
-                detail = "\n".join(
-                    f"{f['kind']} ({f.get('file') or 'general'}): {f['detail']}" for f in findings
-                )
+                detail = "\n".join(f"{f['kind']} ({f.get('file') or 'general'}): {f['detail']}" for f in findings)
                 return self._failure(gate, reason, detail, _gate_signature(gate, [reasons, findings]))
 
             gate = "outer"
@@ -375,9 +397,13 @@ class _Flow:
             self._event("flow_round_start", round=self.result["rounds"] + 1)
             session = self.session.run() if feedback is None else self.session.continue_with(feedback)
             outcome = session["outcome"]
-            self._event("flow_session", outcome=outcome, usage=self._returned_usage(session),
-                        finish_called=session.get("finish_called", outcome in ("submit", "give_up")),
-                        skills_used=session.get("skills_used", self.result["skills_used"]))
+            self._event(
+                "flow_session",
+                outcome=outcome,
+                usage=self._returned_usage(session),
+                finish_called=session.get("finish_called", outcome in ("submit", "give_up")),
+                skills_used=session.get("skills_used", self.result["skills_used"]),
+            )
             if outcome == "give_up":
                 return "gave_up", session.get("summary") or "The repair agent gave up."
             if outcome == "no_finish":
@@ -414,9 +440,7 @@ class _Flow:
             _write(self.out / "patch.diff", self.candidate)
         else:
             (self.out / "patch.diff").unlink(missing_ok=True)
-            _write(
-                self.out / "report.md", render_report(self.state, reason).encode("utf-8", "backslashreplace")
-            )
+            _write(self.out / "report.md", render_report(self.state, reason).encode("utf-8", "backslashreplace"))
         self._event("flow_end", verdict=verdict, reason=reason)
         result = self._safe(r)
         if publish:
@@ -490,8 +514,6 @@ def run_fix(
         except Exception:
             verdict, reason = (
                 "error",
-                "The interrupted run could not be read."
-                if interrupted
-                else "The repair flow could not complete.",
+                "The interrupted run could not be read." if interrupted else "The repair flow could not complete.",
             )
         return flow.finish(verdict, reason, publish)

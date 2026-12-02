@@ -126,15 +126,11 @@ def fail(gate, signature="fixture-sig"):
     if gate == "policy":
         return dict(
             verdict="reject",
-            findings=[
-                dict(rule="test-case-deleted", severity="reject", file="source.py", detail=reason, line=1)
-            ],
+            findings=[dict(rule="test-case-deleted", severity="reject", file="source.py", detail=reason, line=1)],
             changed_files=["source.py"],
         )
     if gate == "review":
-        return dict(
-            verdict="reject", reasons=[reason], blind={"verdict": "reject"}, consistent_with_hypothesis=None
-        )
+        return dict(verdict="reject", reasons=[reason], blind={"verdict": "reject"}, consistent_with_hypothesis=None)
     return dict(
         status="fail",
         reason=reason,
@@ -145,17 +141,22 @@ def fail(gate, signature="fixture-sig"):
     )
 
 
-@pytest.mark.parametrize("mode,outer_status,verdict", [
-    ("enforce", "pass", "rejected"), ("record", "pass", "fixed"), ("record", "fail", "rejected"),
-    ("record", "infra", "error"),
-])
+@pytest.mark.parametrize(
+    "mode,outer_status,verdict",
+    [
+        ("enforce", "pass", "rejected"),
+        ("record", "pass", "fixed"),
+        ("record", "fail", "rejected"),
+        ("record", "infra", "error"),
+    ],
+)
 def test_review_rejection_enforcement(flow, mode, outer_status, verdict):
     flow.results = dict(review=[fail("review")], outer=[dict(status=outer_status, reason="fixture", wait_seconds=0)])
     result = flow.invoke(rounds=1, review_gate=mode)
     assert result["review_gate"] == mode and result["gates"]["review"] == "fail"
     assert result["verdict"] == verdict and ("outer" in flow.calls) == (mode == "record")
     rows = [json.loads(line) for line in (flow.out / "trace.jsonl").read_text().splitlines()]
-    event, = [r for r in rows if r.get("gate") == "review" and r["event"] == "flow_gate"]
+    (event,) = [r for r in rows if r.get("gate") == "review" and r["event"] == "flow_gate"]
     assert event["review_gate"] == mode and event["reason"] == "facts from review"
 
 
@@ -172,9 +173,7 @@ def test_fixed_artifacts_timing_and_idempotence(flow):
     assert result["gates"] == dict.fromkeys(("policy", "inner", "review", "outer"), "pass")
     assert result["rounds"] == result["turns"] == result["hypotheses"] == result["outer_ci_runs"] == 1
     assert (
-        flow.state.budget_used["seconds"] == 9
-        and result["wall_seconds"] == 39
-        and result["outer_wait_seconds"] == 30
+        flow.state.budget_used["seconds"] == 9 and result["wall_seconds"] == 39 and result["outer_wait_seconds"] == 30
     )
     assert result["usage"]["input_tokens"] == 20 and result["usage"]["output_tokens"] == 7
     assert result["usage"]["cache_read_tokens"] == result["usage"]["cache_write_tokens"] == 3
@@ -185,9 +184,7 @@ def test_fixed_artifacts_timing_and_idempotence(flow):
         result["patch"] == "patch.diff"
         and (flow.out / "patch.diff").read_bytes() == worktree_patch(flow.repo, flow.base)[0]
     )
-    assert (
-        flow.state.hypotheses[-1]["status"] == "confirmed" and flow.state.attempts[-1]["gate_failed"] is None
-    )
+    assert flow.state.hypotheses[-1]["status"] == "confirmed" and flow.state.attempts[-1]["gate_failed"] is None
     assert not (flow.out / "report.md").exists()
     trace = [json.loads(line) for line in (flow.out / "trace.jsonl").read_bytes().splitlines()]
     assert [r["gate"] for r in trace if r["event"] == "flow_gate"] == flow.calls[1:]
@@ -202,27 +199,19 @@ def test_gate_failures_feedback_and_retry_from_policy(flow, gate):
     gates = ["session", "policy", "inner", "review", "outer"]
     assert flow.calls == gates[: gates.index(gate) + 1] + gates
     assert result["verdict"] == "fixed" and result["rounds"] == 2
-    assert (
-        len(flow.feedback) == 1
-        and "facts from " + gate in flow.feedback[0]
-        and "<gate-data>" in flow.feedback[0]
-    )
+    assert len(flow.feedback) == 1 and "facts from " + gate in flow.feedback[0] and "<gate-data>" in flow.feedback[0]
     if gate == "policy":
         assert "test-case-deleted" in flow.feedback[0] and "source.py" in flow.feedback[0]
     first = flow.state.attempts[0]
     assert (
-        first["gate_failed"] == gate
-        and "facts from " + gate in first["failure_excerpt"]
-        and first["error_signature"]
+        first["gate_failed"] == gate and "facts from " + gate in first["failure_excerpt"] and first["error_signature"]
     )
     assert (flow.out / first["diff_ref"]).read_bytes() == (flow.out / "patch.diff").read_bytes()
 
 
 def test_flags_and_skipped_tests_reach_review(flow):
     flow.expected_scope = ["tests/"]
-    flagged = dict(
-        rule="test-modified", severity="flag", file="source.py", line=None, detail="Expectation changed."
-    )
+    flagged = dict(rule="test-modified", severity="flag", file="source.py", line=None, detail="Expectation changed.")
     flow.results["policy"] = [dict(verdict="flag", findings=[flagged], changed_files=["source.py"])]
     flow.results["inner"] = [dict(status="skipped", reason="No runnable tests", test_results=None)]
     flow.results["review"] = [
@@ -241,13 +230,8 @@ def test_flags_and_skipped_tests_reach_review(flow):
 
     flow.before_review = inspect
     r = flow.invoke()
-    assert r["verdict"] == "fixed" and r["gates"] == dict(
-        policy="flag", inner="skipped", review="flag", outer="pass"
-    )
-    assert (
-        r["gate_reasons"]["inner"] == "No runnable tests"
-        and r["review"]["consistent_with_hypothesis"] is False
-    )
+    assert r["verdict"] == "fixed" and r["gates"] == dict(policy="flag", inner="skipped", review="flag", outer="pass")
+    assert r["gate_reasons"]["inner"] == "No runnable tests" and r["review"]["consistent_with_hypothesis"] is False
     assert {f["rule"] for f in r["policy"]["flag"]} == {"test-modified", "out-of-scope"}
 
 
@@ -286,11 +270,7 @@ def test_gate_exception_detail_only_in_trace(flow, gate):
     assert event["status"] == "error" and event["error_type"] == "RuntimeError"
     assert event["reason"] == result["reason"]
     assert event["message"].startswith("Trace-only detail [REDACTED:github]")
-    assert (
-        len(event["message"]) == 300
-        and secret not in event["message"]
-        and str(flow.repo) not in event["message"]
-    )
+    assert len(event["message"]) == 300 and secret not in event["message"] and str(flow.repo) not in event["message"]
     assert not flow.state.attempts and not flow.feedback
 
 
@@ -363,9 +343,7 @@ def test_budget_between_rounds(flow, key, cap, gate):
 
 def test_outer_budget_checked_before_use(flow):
     r = flow.invoke(outer_ci_runs=0)
-    assert (
-        r["verdict"] == "budget_exceeded" and r["gates"]["outer"] == "not_run" and "outer" not in flow.calls
-    )
+    assert r["verdict"] == "budget_exceeded" and r["gates"]["outer"] == "not_run" and "outer" not in flow.calls
     assert flow.state.budget_used["outer_ci_runs"] == 0
 
 
@@ -454,9 +432,7 @@ def test_feedback_is_bounded_and_result_is_safe(flow):
         + flow.feedback[0]
     )
     assert secret not in public and str(flow.repo) not in public
-    assert (
-        flow.feedback[0].count("</gate-data>") == 1 and len(flow.state.attempts[0]["failure_excerpt"]) <= 4000
-    )
+    assert flow.feedback[0].count("</gate-data>") == 1 and len(flow.state.attempts[0]["failure_excerpt"]) <= 4000
     assert len(flow.feedback[0]) <= fix_flow.MAX_FEEDBACK
     evidence = json.loads(flow.feedback[0].splitlines()[2])
     assert evidence["truncated"] and "</gate-data>" in evidence["evidence"]

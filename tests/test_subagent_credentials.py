@@ -15,9 +15,7 @@ def test_child_agent_inherits_parent_credentials(env, monkeypatch, protocol, too
 
     class FakeAgent:
         def __init__(self, **kwargs):
-            child_credentials.append(
-                (kwargs.get("api_key"), kwargs.get("api_base"), kwargs.get("anthropic_base_url"))
-            )
+            child_credentials.append((kwargs.get("api_key"), kwargs.get("api_base"), kwargs.get("anthropic_base_url")))
 
         async def run_once(self, prompt):
             return {"text": "Child completed.", "tokens": {"input": 0, "output": 0}}
@@ -26,6 +24,7 @@ def test_child_agent_inherits_parent_credentials(env, monkeypatch, protocol, too
     if tool == "agent":
         result = asyncio.run(parent._execute_agent_tool({"prompt": "Summarize this example."}))
     else:
+
         def execute_fork_skill(skill_name, args):
             return {"context": "fork", "prompt": "Summarize this example."}
 

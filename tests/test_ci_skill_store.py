@@ -19,11 +19,19 @@ AFTER = "2025-06-02T12:00:00.000001Z"
 
 @pytest.fixture
 def skill():
-    return Skill(name="markupsafe-soft-unicode", description='  Import failed: "soft_unicode"\nDetails  ',
-                 signature="pytest::ImportError::cannot import name <NAME>", variables=["soft_unicode", "x:y"],
-                 language="python", repo=ORIGIN, available_from=LEARNED,
-                 provenance=[{"task_id": "fix-α", "ci_passes": 2}], forbidden=["deleting the failing import test"],
-                 verify="pytest tests/test_x.py", body="\n  1. First step\r\n---\n2. Verify.  \n\n")
+    return Skill(
+        name="markupsafe-soft-unicode",
+        description='  Import failed: "soft_unicode"\nDetails  ',
+        signature="pytest::ImportError::cannot import name <NAME>",
+        variables=["soft_unicode", "x:y"],
+        language="python",
+        repo=ORIGIN,
+        available_from=LEARNED,
+        provenance=[{"task_id": "fix-α", "ci_passes": 2}],
+        forbidden=["deleting the failing import test"],
+        verify="pytest tests/test_x.py",
+        body="\n  1. First step\r\n---\n2. Verify.  \n\n",
+    )
 
 
 def test_round_trip_restart_update_and_arm_isolation(tmp_path, skill):
@@ -77,8 +85,13 @@ def test_repository_visibility_ignores_case(tmp_path, skill):
 def test_update_revises_content_and_provenance_only(tmp_path, skill):
     store = SkillStore(tmp_path, True)
     store.add(skill)
-    edits = dict(body="new steps", description="new description", forbidden=["skip"], verify="check",
-                 provenance=[*skill.provenance, {"task_id": "another", "ci_passes": 2}])
+    edits = dict(
+        body="new steps",
+        description="new description",
+        forbidden=["skip"],
+        verify="check",
+        provenance=[*skill.provenance, {"task_id": "another", "ci_passes": 2}],
+    )
     assert store.update(skill.name, **edits) == replace(skill, **edits)
     for key in ("name", "repo", "signature", "language", "available_from", "scope", "global_from"):
         with pytest.raises(TypeError):
@@ -137,6 +150,7 @@ def test_interrupted_replace_preserves_previous_record(tmp_path, skill, monkeypa
     store = SkillStore(tmp_path, True)
     store.add(skill)
     with monkeypatch.context() as m:
+
         def interrupt(source, dest):
             assert source.parent == dest.parent == tmp_path
             raise OSError("interrupted publication")

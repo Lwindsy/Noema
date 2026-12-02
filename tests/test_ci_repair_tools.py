@@ -46,9 +46,7 @@ def setup(tmp_path):
 
 @pytest.mark.parametrize("runner,lookup", [(False, False), (True, False), (False, True), (True, True)])
 def test_allowlist_and_definitions(setup, runner, lookup):
-    tools = RepairTools(
-        *setup, test_runner=Mock() if runner else None, skill_lookup=Mock() if lookup else None
-    )
+    tools = RepairTools(*setup, test_runner=Mock() if runner else None, skill_lookup=Mock() if lookup else None)
     expected = CORE | ({"run_tests"} if runner else set()) | ({"query_skill"} if lookup else set())
     defs = tools.definitions()
     assert {d["name"] for d in defs} == expected and len(defs) == len(expected)
@@ -115,9 +113,7 @@ def test_workspace_io_and_instance_freshness(setup, tmp_path, monkeypatch):
     os.utime(repo / "a.txt", ns=(old.st_atime_ns, old.st_mtime_ns + 2_000_000_000))
     for name, args in [("write_file", inp), ("edit_file", edit)]:
         assert "modified externally" in tools.execute(name, args)
-    assert not tools.execute("write_file", dict(file_path="new/child.txt", content="new")).startswith(
-        "Error:"
-    )
+    assert not tools.execute("write_file", dict(file_path="new/child.txt", content="new")).startswith("Error:")
     assert (repo / "new/child.txt").read_bytes() == b"new" and not list(elsewhere.iterdir())
     assert tools.execute("read_file", dict(file_path="new/../a.txt")) == "updated\n"
 
@@ -219,9 +215,7 @@ def test_symlink_confinement_and_retarget_after_read(setup, tmp_path):
         assert tools.execute("write_file", dict(file_path=path, content="replacement")).startswith("Error:")
     assert tools.execute("read_file", {"file_path": "flow"}) == "workflow"
     assert "finish summary" in tools.execute("write_file", dict(file_path="flow", content="replacement"))
-    assert "finish summary" in tools.execute(
-        "edit_file", dict(file_path="flow", old_string="workflow", new_string="x")
-    )
+    assert "finish summary" in tools.execute("edit_file", dict(file_path="flow", old_string="workflow", new_string="x"))
     assert tools.execute("list_files", dict(path="linked-dir")).startswith("Error:")
     assert tools.execute("search", dict(path="linked-dir", text="sentinel")).startswith("Error:")
     listing = json.loads(tools.execute("list_files", dict(pattern="**/*")))["entries"]
@@ -280,9 +274,7 @@ def test_multiline_edit_accepts_runtime_newlines_and_preserves_surrounding_bytes
     dest.write_bytes(b"before\r\nold\r\nvalue\r\nafter\r\n")
     tools = RepairTools(*setup)
     tools.execute("read_file", dict(file_path="source.txt"))
-    result = tools.execute(
-        "edit_file", dict(file_path="source.txt", old_string="old\nvalue", new_string="new\nvalue")
-    )
+    result = tools.execute("edit_file", dict(file_path="source.txt", old_string="old\nvalue", new_string="new\nvalue"))
     assert "@@" in result and dest.read_bytes() == b"before\r\nnew\r\nvalue\r\nafter\r\n"
 
 
@@ -310,9 +302,7 @@ def test_read_search_and_list_bounds(setup):
     assert entries == dict(entries=["root.py", "src/one.py"], truncated=True)
     assert json.loads(tools.execute("list_files", {})) == dict(entries=["root.py", "src/"], truncated=False)
     found = json.loads(tools.execute("search", dict(path="src", text="alpha", include="*.py")))
-    assert found == dict(
-        matches=[dict(file="src/one.py", line=1, text="alpha-0", truncated=True)], truncated=True
-    )
+    assert found == dict(matches=[dict(file="src/one.py", line=1, text="alpha-0", truncated=True)], truncated=True)
     assert tools.execute("search", {"pattern": "["}).startswith("Error:")
 
 
@@ -366,16 +356,12 @@ def test_long_search_lines_are_drained_in_bounded_reads(setup, monkeypatch):
     assert len(last) == 1 and last[0]["text"] == "abcde" and last[0]["truncated"]
 
 
-@pytest.mark.parametrize(
-    "name,key,args", [("search", "matches", {"text": "hit"}), ("list_files", "entries", {})]
-)
+@pytest.mark.parametrize("name,key,args", [("search", "matches", {"text": "hit"}), ("list_files", "entries", {})])
 def test_scan_deadline_returns_partial_results(setup, monkeypatch, name, key, args):
     for path in ("a", "b", "c"):
         (setup[0] / path).write_text("hit\n")
     now = [0.0]
-    tools = RepairTools(
-        *setup, clock=lambda: now[0], limits=ToolLimits(max_search_seconds=2, max_list_seconds=2)
-    )
+    tools = RepairTools(*setup, clock=lambda: now[0], limits=ToolLimits(max_search_seconds=2, max_list_seconds=2))
     original = tools._checked
 
     def checked(path, **kw):
@@ -392,9 +378,7 @@ def test_scan_deadline_returns_partial_results(setup, monkeypatch, name, key, ar
 def test_search_deadline_applies_while_skipping_a_long_line(setup, monkeypatch):
     (setup[0] / "file").touch()
     now = [0]
-    tools = RepairTools(
-        *setup, clock=lambda: now[0], limits=ToolLimits(max_search_seconds=2, max_search_line_bytes=4)
-    )
+    tools = RepairTools(*setup, clock=lambda: now[0], limits=ToolLimits(max_search_seconds=2, max_search_line_bytes=4))
 
     class TimedStream(BytesIO):
         def readline(self, size=-1):
@@ -418,10 +402,7 @@ def test_writes_require_current_active_hypothesis(setup):
     tools = RepairTools(*setup)
     assert tools.execute("read_file", dict(file_path="existing")) == "first"
     assert json.loads(tools.execute("search", dict(text="first")))["matches"]
-    assert (
-        json.loads(tools.execute("run_command", dict(cmd="diagnose")))["exit_code"] == 0
-        and backend.run.called
-    )
+    assert json.loads(tools.execute("run_command", dict(cmd="diagnose")))["exit_code"] == 0 and backend.run.called
     write = dict(file_path="sub/new", content="new")
     edit = dict(file_path="existing", old_string="first", new_string="second")
     for name, args in [("write_file", write), ("edit_file", edit)]:
@@ -465,11 +446,7 @@ def test_commands_are_backend_only_and_bounded(setup, monkeypatch):
     monkeypatch.setattr(os, "system", lambda *a: pytest.fail("unexpected host command"))
     setup[2].run.return_value = (17, "prefix" + "x" * 100 + "suffix")
     result = json.loads(tools.execute("run_command", dict(cmd="fixture command", timeout=123)))
-    assert (
-        result["exit_code"] == 17
-        and result["output"].startswith("prefix")
-        and result["output"].endswith("suffix")
-    )
+    assert result["exit_code"] == 17 and result["output"].startswith("prefix") and result["output"].endswith("suffix")
     assert "100 bytes omitted" in result["output"]
     setup[2].run.assert_called_once_with(setup[3], "fixture command", 7)
     setup[2].run.return_value = (0, "raw token")
@@ -492,11 +469,7 @@ def test_injected_callbacks_and_audit(setup):
     lookup.side_effect = ValueError("lookup failed")
     assert tools.execute("query_skill", dict(query="a")) == "Error: lookup failed"
     log = tools.calls[0]
-    assert (
-        set(log) == {"name", "ok", "seconds", "input_bytes", "output_bytes"}
-        and log["seconds"] >= 0
-        and log["ok"]
-    )
+    assert set(log) == {"name", "ok", "seconds", "input_bytes", "output_bytes"} and log["seconds"] >= 0 and log["ok"]
     assert log["input_bytes"] == len(json.dumps(args, separators=(",", ":")).encode())
     assert log["output_bytes"] == len(out.encode()) and len(tools.calls) == 3 and not tools.calls[-1]["ok"]
 

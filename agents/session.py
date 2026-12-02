@@ -14,7 +14,6 @@ import json
 SESSION_DIR = Path.home() / ".noema" / "sessions"
 
 
-
 # Create the user-level full-session directory only when needed.
 def _ensure_dir() -> None:
     SESSION_DIR.mkdir(parents=True, exist_ok=True)

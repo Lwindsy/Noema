@@ -34,11 +34,29 @@ from agents.session_memory import (
 )
 from agents.session import save_folded_session_memory, save_session
 from agents.subagent import get_sub_agent_config
-from agents.tools import ToolDef, tool_definitions, execute_tool, CONCURRENCY_SAFE_TOOLS, check_permission, \
-    get_active_tool_definitions
-from agents.ui import print_info, print_divider, print_assistant_text, print_sub_agent_start, print_sub_agent_end, \
-    start_spinner, stop_spinner, print_cost, print_tool_call, print_tool_result, print_confirmation, print_retry, \
-    print_error
+from agents.tools import (
+    ToolDef,
+    tool_definitions,
+    execute_tool,
+    CONCURRENCY_SAFE_TOOLS,
+    check_permission,
+    get_active_tool_definitions,
+)
+from agents.ui import (
+    print_info,
+    print_divider,
+    print_assistant_text,
+    print_sub_agent_start,
+    print_sub_agent_end,
+    start_spinner,
+    stop_spinner,
+    print_cost,
+    print_tool_call,
+    print_tool_result,
+    print_confirmation,
+    print_retry,
+    print_error,
+)
 
 
 # Retry with exponential backoff.
@@ -69,10 +87,7 @@ def _sanitize_for_utf8(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_sanitize_for_utf8(item) for item in value)
     if isinstance(value, dict):
-        return {
-            _sanitize_for_utf8(key): _sanitize_for_utf8(item)
-            for key, item in value.items()
-        }
+        return {_sanitize_for_utf8(key): _sanitize_for_utf8(item) for key, item in value.items()}
     return value
 
 
@@ -84,11 +99,12 @@ async def _with_retry(fn, max_retries: int = 3):
         except Exception as error:
             if attempt >= max_retries or not _is_retryable(error):
                 raise
-            delay = min(1000 * (2 ** attempt), 30000) / 1000 + (hash(str(time.time())) % 1000) / 1000
+            delay = min(1000 * (2**attempt), 30000) / 1000 + (hash(str(time.time())) % 1000) / 1000
             status = getattr(error, "status_code", None) or getattr(error, "status", None)
             reason = f"HTTP {status}" if status else (getattr(error, "code", None) or "network error")
             print_retry(attempt + 1, max_retries, reason)
             await asyncio.sleep(delay)
+
 
 MODEL_CONTEXT = {
     "claude-opus-4-6": 200000,
@@ -98,11 +114,12 @@ MODEL_CONTEXT = {
     "claude-opus-4-20250514": 200000,
     "gpt-4o": 128000,
     "gpt-4o-mini": 128000,
-    "deepseek-chat":200000
+    "deepseek-chat": 200000,
 }
 
+
 # Read local context-window estimates; unknown models use the default, which does not reflect live server capabilities.
-def _get_context_windows(model:str)->int:
+def _get_context_windows(model: str) -> int:
     return MODEL_CONTEXT.get(model, 200000)
 
 
@@ -117,7 +134,6 @@ KEEP_RECENT_RESULTS = 3
 TOOL_ABORTED_RESULT = "Tool execution aborted before this call ran."
 
 
-
 # Select output budgets by model name, reserving room for Anthropic thinking requests.
 def _get_max_output_tokens(model: str) -> int:
     m = model.lower()
@@ -128,6 +144,7 @@ def _get_max_output_tokens(model: str) -> int:
     if any(x in m for x in ("opus-4", "sonnet-4", "haiku-4")):
         return 32000
     return 16384
+
 
 # Convert tools to the OpenAI format.
 # Convert internal Anthropic-style tool schemas to OpenAI function calling definitions.
@@ -226,23 +243,25 @@ def _with_runtime_guidance(messages: list, guidance: str, *, openai_format: bool
 # Store protocol clients, tools, message history, and runtime state for one session.
 class Agent:
     # Initialize independent session state, choose the protocol based on api_base, and reserve context space for output.
-    def __init__(self,
-                 *,
-                 permission_mode:str="default",
-                 model:str="deepseek-chat",
-                 api_base: str | None=None,
-                 reasoning_effort: str | None=None,
-                 anthropic_base_url: str | None=None,
-                 api_key: str | None=None,
-                 thinking: bool=False,
-                 max_cost_usd: float | None=None,
-                 max_turns: int | None=None,
-                 confirm_fn:Callable[[str], Awaitable[bool]] | None=None,
-                 custom_system_prompt: str | None=None,
-                 custom_tools: list[ToolDef] | None=None,
-                 is_sub_agent: bool=False,
-                 retry_requests: bool=True,
-                 enable_mcp: bool=True,):
+    def __init__(
+        self,
+        *,
+        permission_mode: str = "default",
+        model: str = "deepseek-chat",
+        api_base: str | None = None,
+        reasoning_effort: str | None = None,
+        anthropic_base_url: str | None = None,
+        api_key: str | None = None,
+        thinking: bool = False,
+        max_cost_usd: float | None = None,
+        max_turns: int | None = None,
+        confirm_fn: Callable[[str], Awaitable[bool]] | None = None,
+        custom_system_prompt: str | None = None,
+        custom_tools: list[ToolDef] | None = None,
+        is_sub_agent: bool = False,
+        retry_requests: bool = True,
+        enable_mcp: bool = True,
+    ):
         self.permission_mode = permission_mode
         self.thinking = thinking
         self.model = model
@@ -257,9 +276,9 @@ class Agent:
         self.max_turns = max_turns
         self.confirm_fn = confirm_fn
         self._custom_system_prompt = custom_system_prompt
-        self.effective_window=_get_context_windows(model) -20000
+        self.effective_window = _get_context_windows(model) - 20000
         self.session_id = uuid.uuid4().hex[:8]
-        self.session_start_time= time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())
+        self.session_start_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
         self.total_input_tokens = 0
         self.total_output_tokens = 0
@@ -277,30 +296,28 @@ class Agent:
         self.current_turns = 0
         self.last_api_call_time = 0
 
-
         self._aborted = False
         # Store the asynchronous task.
-        self._current_task:asyncio.Task | None = None
+        self._current_task: asyncio.Task | None = None
         # Permission allowlist.
         self._confirmed_paths: set[str] = set()
 
-
         # Plan mode state variables.
-        self._pre_plan_mode: str | None=None
-        self._plan_file_path: str | None=None
-        self._plan_approval_fn : Callable[[str], Awaitable[dict]] | None=None
-        self._context_cleared : bool=False
+        self._pre_plan_mode: str | None = None
+        self._plan_file_path: str | None = None
+        self._plan_approval_fn: Callable[[str], Awaitable[dict]] | None = None
+        self._context_cleared: bool = False
 
         # Thinking mode.
         self._thinking_mode = self._resolve_thinking_mode()
 
         # Subagent output buffer.
-        self._output_buffer: list[str] | None=None
+        self._output_buffer: list[str] | None = None
         self._turn_output_buffer: list[str] | None = None
 
         # Read before editing.
         # Record the mtime last seen by read_file; the tool layer prevents overwriting unread or subsequently changed files.
-        self._read_file_state: dict[str, float] ={}
+        self._read_file_state: dict[str, float] = {}
 
         # MCP integration.
         self._mcp_manager = McpManager() if enable_mcp else None
@@ -340,12 +357,13 @@ class Agent:
 
         # Initialize model clients.
         if self.use_openai:
-            self._openai_client = openai.AsyncOpenAI(base_url=api_base, api_key=api_key,
-                                                     **({} if retry_requests else {"max_retries": 0}))
+            self._openai_client = openai.AsyncOpenAI(
+                base_url=api_base, api_key=api_key, **({} if retry_requests else {"max_retries": 0})
+            )
             self._anthropic_client = None
             self._openai_messages.append({"role": "system", "content": self._system_prompt})
         else:
-            kwargs : dict[str,Any] = {}
+            kwargs: dict[str, Any] = {}
             if not retry_requests:
                 kwargs["max_retries"] = 0
             if api_key:
@@ -377,6 +395,7 @@ class Agent:
         if "claude" in m and any(x in m for x in ("opus", "sonnet", "haiku")):
             return True
         return False
+
     # Identify models allowed to use adaptive thinking by local rules.
     def _model_supports_adaptive_thinking(self) -> bool:
         m = self.model.lower()
@@ -414,7 +433,7 @@ class Agent:
     # Track whether the main conversation task is running; background learning tasks are tracked separately.
     # This reflects only the main conversation task, excluding background skill tasks.
     @property
-    def is_processing(self)->bool:
+    def is_processing(self) -> bool:
         return self._current_task is not None and not self._current_task.done()
 
     # Build an Anthropic/OpenAI-compatible sideQuery callable for memory recall.
@@ -424,12 +443,15 @@ class Agent:
         if self._anthropic_client:
             client = self._anthropic_client
             model = self.model
+
             # Join auxiliary Anthropic text blocks; log diagnostics for empty responses.
-            async def _sq(system:str, user_message:str)->str:
+            async def _sq(system: str, user_message: str) -> str:
 
                 resp = await client.messages.create(
-                    model=model, max_tokens=max(1, int(max_tokens)), system=system,
-                messages=[{"role": "user", "content": user_message}],
+                    model=model,
+                    max_tokens=max(1, int(max_tokens)),
+                    system=system,
+                    messages=[{"role": "user", "content": user_message}],
                 )
                 self._record_side_usage(getattr(resp, "usage", None), anthropic=True)
                 text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
@@ -442,12 +464,14 @@ class Agent:
                         block_types,
                     )
                 return text
+
             return _sq
         if self._openai_client:
             client = self._openai_client
             model = self.model
+
             # Extract text from the first OpenAI choice, handling missing choices or empty content.
-            async def _sq_openai(system:str, user_message:str)->str:
+            async def _sq_openai(system: str, user_message: str) -> str:
                 resp = await client.chat.completions.create(
                     model=model,
                     **self._openai_reasoning,
@@ -456,7 +480,6 @@ class Agent:
                         {"role": "system", "content": system},
                         {"role": "user", "content": user_message},
                     ],
-
                 )
                 self._record_side_usage(getattr(resp, "usage", None), anthropic=False)
                 if not resp.choices:
@@ -472,8 +495,10 @@ class Agent:
                         choice.message,
                     )
                 return content
+
             return _sq_openai
         return None
+
     # Cancel the asynchronous task (abort).
     # Mark the turn aborted and cancel its main task; chat cleanup handles cancellation.
     def abort(self) -> None:
@@ -482,13 +507,12 @@ class Agent:
             self._current_task.cancel()
 
     # Inject the interaction layer's confirmation callback so the runtime need not depend directly on the REPL.
-    def set_confirm_fn(self, fn:Callable[[str], Awaitable[bool]]) -> None:
+    def set_confirm_fn(self, fn: Callable[[str], Awaitable[bool]]) -> None:
         self.confirm_fn = fn
 
     # Register the plan-approval callback used by exit_plan_mode.
-    def set_plan_approval_fn(self, fn:Callable[[str], Awaitable[dict]]) -> None:
+    def set_plan_approval_fn(self, fn: Callable[[str], Awaitable[dict]]) -> None:
         self._plan_approval_fn = fn
-
 
     # Toggle plan mode while preserving the previous state.
     def toggle_plan_mode(self) -> str:
@@ -503,7 +527,7 @@ class Agent:
             self._plan_file_path = None
             self._system_prompt = self._base_system_prompt
             if self.use_openai and self._openai_messages:
-                self._openai_messages[0]["content"] =self._system_prompt
+                self._openai_messages[0]["content"] = self._system_prompt
             print_info(f"Exited plan mode -> {self.permission_mode} mode")
             return self.permission_mode
         else:
@@ -516,13 +540,13 @@ class Agent:
 
     # Expose accumulated token usage for operations such as merging subagent costs.
     def get_token_usage(self) -> dict:
-        return {"input":self.total_input_tokens, "output":self.total_output_tokens}
+        return {"input": self.total_input_tokens, "output": self.total_output_tokens}
 
     # Main entry point.
 
     # Coordinate a turn: connect MCP as needed, retrieve skills, run the protocol loop, save, and schedule background tasks.
     # Keep original input separate from retrieval-augmented input so runtime additions do not become preference evidence.
-    async def  chat(self, user_message:str)->None:
+    async def chat(self, user_message: str) -> None:
         # Lazily initialize MCP services on the first chat.
         if self._mcp_manager is not None and not self._mcp_initialized and not self.is_sub_agent:
             self._mcp_initialized = True
@@ -572,11 +596,9 @@ class Agent:
             print_divider()
             self._auto_save()
 
-
-
-   # Run one exchange, collect its model output, and return its token usage.
+    # Run one exchange, collect its model output, and return its token usage.
     # Temporarily buffer subtask output, then return the text and token-usage delta.
-    async def run_once(self, prompt:str)->None:
+    async def run_once(self, prompt: str) -> None:
         self._output_buffer = []
         prev_in = self.total_input_tokens
         prev_out = self.total_output_tokens
@@ -585,16 +607,13 @@ class Agent:
         self._output_buffer = None
         return {
             "text": text,
-            "tokens":{
-                "input":self.total_input_tokens-prev_in,
-                "output":self.total_output_tokens-prev_out
-            },
+            "tokens": {"input": self.total_input_tokens - prev_in, "output": self.total_output_tokens - prev_out},
         }
 
     # Handle model output centrally according to whether output collection is enabled,
     # storing text in a buffer or printing it directly to the terminal.
     # Maintain both turn and subagent buffers; only normal main sessions print directly to the terminal.
-    def _emit_text(self, text:str)->None:
+    def _emit_text(self, text: str) -> None:
         text = _safe_utf8_text(text)
         if self._turn_output_buffer is not None:
             self._turn_output_buffer.append(text)
@@ -830,7 +849,9 @@ class Agent:
             side_query=side_query,
             retrieved_reference=window.get("retrieved_reference") or None,
             hint=str(window.get("hint") or ""),
-            confirm_write=self._confirm_online_skill_write if interactive_confirm else self._confirm_background_online_skill_write,
+            confirm_write=self._confirm_online_skill_write
+            if interactive_confirm
+            else self._confirm_background_online_skill_write,
             target=os.environ.get("NOEMA_AUTO_SKILL_TARGET", "project"),
         )
         if result.get("ok"):
@@ -875,9 +896,8 @@ class Agent:
         self._pending_skill_extraction_window = None
         return {"ok": True}
 
-
     # Clear messages, learning windows, and counters; retain the initial system message in OpenAI history.
-    def clear_history(self)->None:
+    def clear_history(self) -> None:
         self._anthropic_messages = []
         self._openai_messages = []
         self._pending_skill_extraction_window = None
@@ -889,7 +909,7 @@ class Agent:
         self._same_tool_repeat_count = 0
         self._last_tool_name = ""
         if self.use_openai:
-            self._openai_messages.append({"role": "system", "content":self._system_prompt})
+            self._openai_messages.append({"role": "system", "content": self._system_prompt})
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.total_cache_read_tokens = 0
@@ -903,7 +923,8 @@ class Agent:
         budget_info = f" / ${self.max_cost_usd} budget" if self.max_cost_usd else ""
         turn_info = f" | Turns: {self.current_turns}/{self.max_turns}" if self.max_turns else ""
         print_info(
-            f"Tokens: {self.total_input_tokens} in / {self.total_output_tokens} out\n  Estimated cost: ${total:.4f}{budget_info}{turn_info}")
+            f"Tokens: {self.total_input_tokens} in / {self.total_output_tokens} out\n  Estimated cost: ${total:.4f}{budget_info}{turn_info}"
+        )
 
     # Get the current cost.
     # Estimate cost using fixed input/output prices from the code, without querying live model pricing.
@@ -911,8 +932,13 @@ class Agent:
         return self._cost_estimate()[0]
 
     def _cost_estimate(self) -> tuple[float, bool]:
-        return estimate_cost(self.model, self.total_input_tokens, self.total_output_tokens,
-                             self.total_cache_read_tokens, self.total_cache_write_tokens)
+        return estimate_cost(
+            self.model,
+            self.total_input_tokens,
+            self.total_output_tokens,
+            self.total_cache_read_tokens,
+            self.total_cache_write_tokens,
+        )
 
     def _print_cost(self) -> None:
         cost, priced = self._cost_estimate()
@@ -933,7 +959,9 @@ class Agent:
             self.total_input_tokens += getattr(usage, "prompt_tokens", 0) or 0
             self.total_output_tokens += getattr(usage, "completion_tokens", 0) or 0
             details = getattr(usage, "prompt_tokens_details", None)
-            self.total_cache_read_tokens += getattr(details, "cached_tokens", 0) or getattr(usage, "prompt_cache_hit_tokens", 0) or 0
+            self.total_cache_read_tokens += (
+                getattr(details, "cached_tokens", 0) or getattr(usage, "prompt_cache_hit_tokens", 0) or 0
+            )
 
     async def aclose(self) -> None:
         """Finish background work and shut MCP servers down while the event loop still runs."""
@@ -948,22 +976,24 @@ class Agent:
     # Check accumulated cost and tool-call rounds; return a structured result shared by both protocol loops.
     def _check_budget(self) -> dict:
         if self.max_cost_usd is not None and self._get_current_cost_usd() >= self.max_cost_usd:
-            return {"exceeded": True, "reason": f"Cost limit reached (${self._get_current_cost_usd():.4f} >= ${self.max_cost_usd})"}
+            return {
+                "exceeded": True,
+                "reason": f"Cost limit reached (${self._get_current_cost_usd():.4f} >= ${self.max_cost_usd})",
+            }
         if self.max_turns is not None and self.current_turns >= self.max_turns:
             return {"exceeded": True, "reason": f"Turn limit reached ({self.current_turns} >= {self.max_turns})"}
         return {"exceeded": False}
 
     # Compact the session.
     # Handle manual compaction; with insufficient history, report that fact without rewriting messages.
-    async def compact(self)->None:
+    async def compact(self) -> None:
         compacted = await self._compact_conversation(trigger="manual")
         if not compacted:
             print_info("Nothing to compact yet.")
 
-
     # Restore session data.
     # Restore protocol history and folds, sanitize encoding, and repair Anthropic tool pairs; cost is not restored here.
-    def restore_session(self, data:dict)->None:
+    def restore_session(self, data: dict) -> None:
         if data.get("anthropicMessages"):
             self._anthropic_messages = self._normalize_anthropic_messages(_sanitize_for_utf8(data["anthropicMessages"]))
         if data.get("openaiMessages"):
@@ -972,9 +1002,7 @@ class Agent:
             self._folded_session_memories = _sanitize_for_utf8(data["foldedSessionMemories"])
         print_info(f"Session restored ({self._get_message_count()} messages).")
 
-
-
-# Normalize Anthropic history, correct roles, and discard invalid tool-call messages.
+    # Normalize Anthropic history, correct roles, and discard invalid tool-call messages.
     # Fix historical tool_use roles and discard calls without complete, immediately adjacent tool_result messages.
     def _normalize_anthropic_messages(self, messages: list[dict]) -> list[dict]:
         role_normalized = []
@@ -1037,30 +1065,33 @@ class Agent:
     # Save protocol history, fold records, and display metadata; persistence failures do not interrupt chat.
     def _auto_save(self) -> None:
         try:
-            save_session(self.session_id, {
-                "metadata": {
-                    "id": self.session_id,
-                    "model": self.model,
-                    "cwd": str(Path.cwd()),
-                    "startTime": self.session_start_time,
-                    "messageCount": self._get_message_count(),
+            save_session(
+                self.session_id,
+                {
+                    "metadata": {
+                        "id": self.session_id,
+                        "model": self.model,
+                        "cwd": str(Path.cwd()),
+                        "startTime": self.session_start_time,
+                        "messageCount": self._get_message_count(),
+                    },
+                    "anthropicMessages": _sanitize_for_utf8(self._anthropic_messages) if not self.use_openai else None,
+                    "openaiMessages": _sanitize_for_utf8(self._openai_messages) if self.use_openai else None,
+                    "foldedSessionMemories": _sanitize_for_utf8(self._folded_session_memories),
                 },
-                "anthropicMessages": _sanitize_for_utf8(self._anthropic_messages) if not self.use_openai else None,
-                "openaiMessages": _sanitize_for_utf8(self._openai_messages) if self.use_openai else None,
-                "foldedSessionMemories": _sanitize_for_utf8(self._folded_session_memories),
-            })
+            )
         except Exception:
             pass
 
     # Automatic compaction.
     # Estimate context pressure from the latest API input-token count and fold automatically above the threshold.
-    async def _check_and_compact(self)->None:
+    async def _check_and_compact(self) -> None:
         if self.last_input_token_count > self.effective_window * AUTO_COMPACT_THRESHOLD:
             print_info("Context window filling up, compacting conversation...")
             await self._compact_conversation(trigger="auto")
 
     # Dispatch structured folding by protocol and return whether history was actually rewritten.
-    async def _compact_conversation(self, *, trigger: str = "manual")->bool:
+    async def _compact_conversation(self, *, trigger: str = "manual") -> bool:
         if self.use_openai:
             compacted = await self._compact_openai(trigger=trigger)
         else:
@@ -1070,8 +1101,8 @@ class Agent:
         return compacted
 
     # Convert nonempty history into structured memory and replace it with one new user message.
-    async def _compact_anthropic(self, *, trigger: str)->bool:
-        if len (self._anthropic_messages)<4:
+    async def _compact_anthropic(self, *, trigger: str) -> bool:
+        if len(self._anthropic_messages) < 4:
             return False
 
         transcript = build_anthropic_transcript(_sanitize_for_utf8(self._anthropic_messages))
@@ -1087,8 +1118,8 @@ class Agent:
         return True
 
     # Keep the system message and replace the remaining history with structured session memory.
-    async def _compact_openai(self, *, trigger: str)->bool:
-        if len (self._openai_messages)<4:
+    async def _compact_openai(self, *, trigger: str) -> bool:
+        if len(self._openai_messages) < 4:
             return False
         # OpenAI includes its system prompt in messages, so folding must preserve the initial system position.
         system_msg = self._openai_messages[0]
@@ -1098,11 +1129,11 @@ class Agent:
         memory = await self._generate_folded_session_memory(transcript)
         self._record_folded_session_memory(trigger, memory)
         self._record_fold_event()
-        self._openai_messages=[
+        self._openai_messages = [
             system_msg,
             {"role": "user", "content": format_folded_memory(memory)},
         ]
-        self.last_input_token_count=0
+        self.last_input_token_count = 0
         self._refresh_runtime_system_prompt()
         return True
 
@@ -1133,7 +1164,7 @@ class Agent:
 
     # Multi-level compaction pipeline.
     # Apply per-result limits, stale-result pruning, and idle cleanup in order before checking whole-history folding.
-    def _run_compression_pipeline(self)->None:
+    def _run_compression_pipeline(self) -> None:
         # Lightweight compaction changes rereadable tool bodies; a separate threshold check triggers structured folding.
         if self.use_openai:
             self._budget_tool_results_openai()
@@ -1146,7 +1177,7 @@ class Agent:
 
     # First compaction level: budget-based truncation.
     # Shorten user/tool_result text under context pressure, retaining both ends for explanations and trailing errors.
-    def _budget_tool_results_anthropic(self)->None:
+    def _budget_tool_results_anthropic(self) -> None:
         # Compute utilization as used tokens divided by the effective context window.
         utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
         # Return without changes below 50% utilization, when sufficient context space remains.
@@ -1157,20 +1188,28 @@ class Agent:
         budget = 15000 if utilization > 0.7 else 30000
 
         for msg in self._anthropic_messages:
-
             # Handle only user messages here; tool results are usually sent to the model in the user role.
 
             if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
                 continue
             for block in msg["content"]:
-                if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), str) and len(block["content"]) > budget:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_result"
+                    and isinstance(block.get("content"), str)
+                    and len(block["content"]) > budget
+                ):
                     # Set keep = (budget - 80) // 2, reserving about 80 characters for a notice and splitting the rest between both ends.
                     keep = (budget - 80) // 2
                     # Rebuild content as the opening section, notice, and closing section.
-                    block["content"] = block["content"][:keep] + f"\n\n[... budgeted: {len(block['content']) - keep * 2} chars truncated ...]\n\n" + block["content"][-keep:]
+                    block["content"] = (
+                        block["content"][:keep]
+                        + f"\n\n[... budgeted: {len(block['content']) - keep * 2} chars truncated ...]\n\n"
+                        + block["content"][-keep:]
+                    )
 
     # Apply the same character budget to role=tool messages without changing message identity or call ids.
-    def _budget_tool_results_openai(self)->None:
+    def _budget_tool_results_openai(self) -> None:
         # Compute utilization as used tokens divided by the effective context window.
         utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
         # Return without changes below 50% utilization, when sufficient context space remains.
@@ -1183,8 +1222,11 @@ class Agent:
         for msg in self._openai_messages:
             if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > budget:
                 keep = (budget - 80) // 2
-                msg["content"] = msg["content"][:keep] + f"\n\n[... budgeted: {len(msg['content']) - keep * 2} chars truncated ...]\n\n" + msg["content"][-keep:]
-
+                msg["content"] = (
+                    msg["content"][:keep]
+                    + f"\n\n[... budgeted: {len(msg['content']) - keep * 2} chars truncated ...]\n\n"
+                    + msg["content"][-keep:]
+                )
 
     # Second strategy: prune stale tool results.
     # Retain recent results and remove superseded file reads, replacing only rereadable tool bodies.
@@ -1193,22 +1235,34 @@ class Agent:
         if utilization < SNIP_THRESHOLD:
             return
         results = []
-        for mindex,  msg in enumerate(self._anthropic_messages):
+        for mindex, msg in enumerate(self._anthropic_messages):
             if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
                 continue
 
             for bindex, block in enumerate(msg["content"]):
-                if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), str) and block["content"] != SNIP_PLACEHOLDER:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_result"
+                    and isinstance(block.get("content"), str)
+                    and block["content"] != SNIP_PLACEHOLDER
+                ):
                     tool_use_id = block.get("tool_use_id")
                     # Resolve each tool_result's source tool through tool_use_id.
                     tool_info = self._find_tool_use_by_id(tool_use_id)
                     if tool_info and tool_info["name"] in SNIPPABLE_TOOLS:
-                        results.append({"mindex": mindex, "bindex": bindex, "name": tool_info["name"], "file_path": tool_info.get("input", {}).get("file_path")})
+                        results.append(
+                            {
+                                "mindex": mindex,
+                                "bindex": bindex,
+                                "name": tool_info["name"],
+                                "file_path": tool_info.get("input", {}).get("file_path"),
+                            }
+                        )
 
         if len(results) <= KEEP_RECENT_RESULTS:
             return
 
-        to_snip =  set()
+        to_snip = set()
         seen_files: dict[str, list[int]] = {}
 
         for i, r in enumerate(results):
@@ -1216,12 +1270,12 @@ class Agent:
                 seen_files.setdefault(r["file_path"], []).append(i)
         # For repeated reads of a file, retain only the latest result and mark earlier content as snipped.
         for indices in seen_files.values():
-            if len (indices) >1 :
+            if len(indices) > 1:
                 for j in indices[:-1]:
-                    to_snip.add (j)
+                    to_snip.add(j)
 
         snip_before = len(results) - KEEP_RECENT_RESULTS
-        for i in range (snip_before):
+        for i in range(snip_before):
             to_snip.add(i)
 
         for idx in to_snip:
@@ -1255,10 +1309,15 @@ class Agent:
 
         all_results = []
         for mindex, msg in enumerate(self._anthropic_messages):
-            if msg.get("role")!="user" or not isinstance(msg.get("content"), list):
+            if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
                 continue
             for bindex, block in enumerate(msg["content"]):
-                if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), str) and block["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]"):
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_result"
+                    and isinstance(block.get("content"), str)
+                    and block["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]")
+                ):
                     all_results.append((mindex, bindex))
 
         clear_count = len(all_results) - KEEP_RECENT_RESULTS
@@ -1272,7 +1331,11 @@ class Agent:
             return
         tool_msgs = []
         for i, msg in enumerate(self._openai_messages):
-            if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and msg["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]"):
+            if (
+                msg.get("role") == "tool"
+                and isinstance(msg.get("content"), str)
+                and msg["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]")
+            ):
                 tool_msgs.append(i)
         clear_count = len(tool_msgs) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
@@ -1296,7 +1359,7 @@ class Agent:
     def _persist_large_result(self, tool_name: str, result: str) -> str:
         THRESHOLD = 30 * 1024  # 30 KB
         # Convert to bytes.
-        if (len (result.encode())) <= THRESHOLD:
+        if (len(result.encode())) <= THRESHOLD:
             return result
 
         d = Path.home() / ".noema" / "tool-results"
@@ -1374,10 +1437,10 @@ class Agent:
             f"{suffix}"
         )
 
-
     # Inline skills return prompts to the main conversation; forked skills isolate a subagent and collect its text and cost.
     async def _execute_skill_tool(self, inp: dict) -> str:
         from .skills import execute_skill
+
         result = execute_skill(inp.get("skill_name", ""), inp.get("args", ""))
 
         if not result:
@@ -1387,12 +1450,12 @@ class Agent:
         if result["context"] == "fork":
             # result["allowed_tools"] accesses the key directly.
             tools = (
-                [t for t in self.tools if t["name"] in  result["allowed_tools"] ]
+                [t for t in self.tools if t["name"] in result["allowed_tools"]]
                 # result.get("allowed_tools") accesses the key safely.
                 # An existing key returns its value, such as None, [], or ["tool1"].
                 # A missing key returns None without raising an exception.
                 if result.get("allowed_tools")
-                else  [t for t in self.tools if t["name"] != "agent"]
+                else [t for t in self.tools if t["name"] != "agent"]
             )
 
             print_sub_agent_start("skill-fork", inp.get("skill_name", ""))
@@ -1425,7 +1488,7 @@ class Agent:
                 return "Already in plan mode."
             self._pre_plan_mode = self.permission_mode
             self.permission_mode = "plan"
-            self._plan_file_path =  self._generate_plan_file_path()
+            self._plan_file_path = self._generate_plan_file_path()
             self._system_prompt = self._base_system_prompt + self._build_plan_mode_prompt()
             if self.use_openai and self._openai_messages:
                 self._openai_messages[0]["content"] = self._system_prompt
@@ -1442,7 +1505,7 @@ class Agent:
                 result = await self._plan_approval_fn(plan_content)
                 choice = result.get("choice", "manual-execute")
 
-                if choice =="keep-planning":
+                if choice == "keep-planning":
                     feedback = result.get("feedback") or "Please revise the plan."
                     return (
                         f"User rejected the plan and wants to keep planning.\n\n"
@@ -1509,7 +1572,7 @@ class Agent:
         self._last_tool_name = ""
 
     # Create an isolated subtask from agent configuration, aggregate tokens, and return final text as the tool result.
-    async def _execute_agent_tool(self, inp:dict) -> str:
+    async def _execute_agent_tool(self, inp: dict) -> str:
         agent_type = inp.get("type", "general")
         description = inp.get("description", "sub-agent task")
         prompt = inp.get("prompt", "")
@@ -1603,7 +1666,9 @@ class Agent:
                         *(self._run_approved_tool(c, early_executions.get(c["id"])) for c in batch)
                     )
                     for call, (raw, res) in zip(batch, pairs):
-                        self._record_tool_outcome(call["name"], not self._looks_like_tool_failure(call["name"], raw, res))
+                        self._record_tool_outcome(
+                            call["name"], not self._looks_like_tool_failure(call["name"], raw, res)
+                        )
                         results[call["id"]] = res
                     continue
                 for call in batch:
@@ -1634,7 +1699,8 @@ class Agent:
         res = self._persist_large_result(call["name"], raw)
         print_tool_result(call["name"], res)
         return raw, res
-# -------------- Anthropic backend ---------------
+
+    # -------------- Anthropic backend ---------------
     # Run the Anthropic inference/tool loop, preserving adjacent assistant/tool_use and user/tool_result pairs.
     def _request_messages(self, messages):
         """Allow a caller to augment the wire payload without changing the saved history."""
@@ -1643,7 +1709,7 @@ class Agent:
     def _model_response_recorded(self, stop_reason, message):
         """Observe a complete response after usage accounting and before tool execution."""
 
-    async def  _chat_anthropic(self, user_message: str) -> None:
+    async def _chat_anthropic(self, user_message: str) -> None:
         self._anthropic_messages = self._normalize_anthropic_messages(_sanitize_for_utf8(self._anthropic_messages))
         user_message = _safe_utf8_text(user_message)
         # Append this turn's user input to Anthropic history so subsequent model calls include it.
@@ -1651,13 +1717,15 @@ class Agent:
 
         # Prefetch memory asynchronously only for the main agent; subagents do not inject extra memory.
         # Start a background task without blocking the current model request.
-        memory_prefetch:MemoryPrefetch | None = None
+        memory_prefetch: MemoryPrefetch | None = None
         if not self.is_sub_agent:
             sq = self._build_side_query()
             if sq:
                 memory_prefetch = start_memory_prefetch(
-                    user_message, sq,
-                    self._already_surfaced_memories, self._session_memory_bytes,
+                    user_message,
+                    sq,
+                    self._already_surfaced_memories,
+                    self._session_memory_bytes,
                 )
         while True:
             # End the agent loop when an external request aborts it.
@@ -1700,21 +1768,18 @@ class Agent:
             if not self.is_sub_agent:
                 start_spinner()
 
-
             # Store early tool tasks keyed by Anthropic tool_use block id.
             early_executions: dict[str, asyncio.Task] = {}
 
-
             # Schedule permitted, concurrency-safe tools once their complete arguments arrive; cache tasks by tool_use id.
-            def _on_tool_block(block:dict):
+            def _on_tool_block(block: dict):
                 # When a complete tool_use block arrives in the stream, a concurrency-safe and permitted tool
                 # can start early to reduce idle time after the full model response.
                 if block["name"] in CONCURRENCY_SAFE_TOOLS:
                     perm = check_permission(block["name"], block["input"], self.permission_mode, self._plan_file_path)
-                    if perm["action"]=="allow":
-                        task =asyncio.create_task(self._execute_tool_call(block["name"], block["input"]))
+                    if perm["action"] == "allow":
+                        task = asyncio.create_task(self._execute_tool_call(block["name"], block["input"]))
                         early_executions[block["id"]] = task
-
 
             # Call the Anthropic streaming interface; completed tool blocks trigger _on_tool_block during streaming.
             response = await self._call_anthropic_stream(on_tool_block_complete=_on_tool_block)
@@ -1738,10 +1803,12 @@ class Agent:
             tool_uses = [b for b in response.content if b.type == "tool_use"]
 
             # Store all returned content blocks in history so later tool_result messages match the tool_use blocks.
-            self._anthropic_messages.append({
-                "role": "assistant",
-                "content": [self._block_to_dict(b) for b in response.content],
-            })
+            self._anthropic_messages.append(
+                {
+                    "role": "assistant",
+                    "content": [self._block_to_dict(b) for b in response.content],
+                }
+            )
             self._model_response_recorded(getattr(response, "stop_reason", None), self._anthropic_messages[-1])
 
             # No tool calls means the model has produced its final response and the turn is complete.
@@ -1756,17 +1823,19 @@ class Agent:
             if budget["exceeded"]:
                 print_info(f"Budget exceeded: {budget['reason']}")
                 # Every tool_use must be answered, otherwise the next request is rejected.
-                self._anthropic_messages.append({
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": tu.id,
-                            "content": f"Tool execution skipped: {budget['reason']}",
-                        }
-                        for tu in tool_uses
-                    ],
-                })
+                self._anthropic_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tu.id,
+                                "content": f"Tool execution skipped: {budget['reason']}",
+                            }
+                            for tu in tool_uses
+                        ],
+                    }
+                )
                 for task in early_executions.values():
                     task.cancel()
                 break
@@ -1782,14 +1851,19 @@ class Agent:
                 # compact_context replaced the history; continue from the folded state.
                 self._anthropic_messages.append({"role": "user", "content": reset_text})
             else:
-                self._anthropic_messages.append({
-                    "role": "user",
-                    "content": [
-                        {"type": "tool_result", "tool_use_id": c["id"],
-                         "content": results.get(c["id"], TOOL_ABORTED_RESULT)}
-                        for c in calls
-                    ],
-                })
+                self._anthropic_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": c["id"],
+                                "content": results.get(c["id"], TOOL_ABORTED_RESULT),
+                            }
+                            for c in calls
+                        ],
+                    }
+                )
 
             self._context_cleared = False
 
@@ -1803,8 +1877,13 @@ class Agent:
         if block.type == "text":
             return {"type": "text", "text": _safe_utf8_text(block.text)}
         if block.type == "tool_use":
-            raw_input = dict(block.input) if hasattr(block.input, 'items') else block.input
-            return {"type": "tool_use", "id": _safe_utf8_text(block.id), "name": _safe_utf8_text(block.name), "input": _sanitize_for_utf8(raw_input)}
+            raw_input = dict(block.input) if hasattr(block.input, "items") else block.input
+            return {
+                "type": "tool_use",
+                "id": _safe_utf8_text(block.id),
+                "name": _safe_utf8_text(block.name),
+                "input": _sanitize_for_utf8(raw_input),
+            }
         # Fallback
         return {"type": _safe_utf8_text(block.type)}
 
@@ -1813,7 +1892,7 @@ class Agent:
 
         # Wrap one streaming request so the outer retry helper can repeat it after temporary failures.
         async def _do():
-            max_output =  _get_max_output_tokens(self.model)
+            max_output = _get_max_output_tokens(self.model)
 
             create_params: dict[str, Any] = {
                 "model": self.model,
@@ -1829,26 +1908,28 @@ class Agent:
                 self._request_messages(create_params["messages"]), self._runtime_guidance, openai_format=False
             )
             # Add thinking parameters to Anthropic requests when thinking mode is enabled.
-            if self._thinking_mode  in ("adaptive", "enabled"):
-                create_params["thinking"]={"type": "enabled", "budget_tokens": max_output - 1}
+            if self._thinking_mode in ("adaptive", "enabled"):
+                create_params["thinking"] = {"type": "enabled", "budget_tokens": max_output - 1}
 
             first_text = True
 
             # Argument fragments for different blocks may interleave; buffer them by block index rather than as one JSON string.
             tool_blocks_by_index: dict[int, dict] = {}
 
-            async with self._anthropic_client.messages.stream(**create_params)as stream:
+            async with self._anthropic_client.messages.stream(**create_params) as stream:
                 async for event in stream:
-                    if not hasattr(event, 'type'):
+                    if not hasattr(event, "type"):
                         continue
                     # When a tool-call start event arrives:
                     if event.type == "content_block_start":
-                        cb = getattr(event, 'content_block', None)
+                        cb = getattr(event, "content_block", None)
                         # Record the call if the block type is tool_use.
-                        if cb and getattr(cb, 'type', None) == "tool_use":
+                        if cb and getattr(cb, "type", None) == "tool_use":
                             # Initialize input_json as an empty string because tool arguments arrive as streamed JSON fragments.
-                            tool_blocks_by_index[event.index]= {
-                                "id": cb.id, "name": cb.name, "input_json": "",
+                            tool_blocks_by_index[event.index] = {
+                                "id": cb.id,
+                                "name": cb.name,
+                                "input_json": "",
                             }
                     # Handle three types of content-delta events.
                     elif event.type == "content_block_delta":
@@ -1864,7 +1945,7 @@ class Agent:
                             self._emit_text(delta.text)
                         # Second, handle thinking content.
                         # Display returned thinking content with a [thinking] prefix.
-                        elif hasattr(delta, 'thinking'):
+                        elif hasattr(delta, "thinking"):
                             if first_text:
                                 stop_spinner()
                                 self._emit_text("\n  [thinking] ")
@@ -1872,7 +1953,7 @@ class Agent:
                             self._emit_text(delta.thinking)
                         # Third, tool-argument JSON arrives in fragments
                         # that are appended incrementally to input_json.
-                        elif hasattr(delta, 'partial_json'):
+                        elif hasattr(delta, "partial_json"):
                             tb = tool_blocks_by_index.get(event.index)
                             if tb:
                                 tb["input_json"] += _safe_utf8_text(delta.partial_json)
@@ -1882,6 +1963,7 @@ class Agent:
                         tb = tool_blocks_by_index.pop(event.index, None)
                         if tb and on_tool_block_complete:
                             import json as _json
+
                             try:
                                 parsed = _json.loads(tb["input_json"] or "{}")
                             except Exception:
@@ -1889,22 +1971,27 @@ class Agent:
                             # Then invoke the callback.
                             # The callback typically starts execution as soon as the complete call is available,
                             # without waiting for the rest of the assistant message.
-                            on_tool_block_complete({
-                                "type": "tool_use", "id": _safe_utf8_text(tb["id"]),
-                                "name": _safe_utf8_text(tb["name"]), "input": _sanitize_for_utf8(parsed),
-                            })
+                            on_tool_block_complete(
+                                {
+                                    "type": "tool_use",
+                                    "id": _safe_utf8_text(tb["id"]),
+                                    "name": _safe_utf8_text(tb["name"]),
+                                    "input": _sanitize_for_utf8(parsed),
+                                }
+                            )
                 final_message = await stream.get_final_message()
 
             # Filter thinking messages from history to avoid inflated context and incompatible API message formats.
             final_message.content = [b for b in final_message.content if b.type != "thinking"]
             return final_message
-# Call _do(); _with_retry() handles retryable errors.
+
+        # Call _do(); _with_retry() handles retryable errors.
         return await _with_retry(_do) if self._retry_requests else await _do()
 
     # OpenAI backend.
 
     # Run the OpenAI inference/tool loop, returning each tool_call_id's result in a separate tool message.
-    async def _chat_openai(self, user_message:str) -> None:
+    async def _chat_openai(self, user_message: str) -> None:
         user_message = _safe_utf8_text(user_message)
         self._openai_messages.append({"role": "user", "content": user_message})
 
@@ -1914,8 +2001,10 @@ class Agent:
             sq = self._build_side_query()
             if sq:
                 memory_prefetch = start_memory_prefetch(
-                    user_message, sq,
-                    self._already_surfaced_memories, self._session_memory_bytes,
+                    user_message,
+                    sq,
+                    self._already_surfaced_memories,
+                    self._session_memory_bytes,
                 )
 
         while True:
@@ -1980,11 +2069,13 @@ class Agent:
                 print_info(f"Budget exceeded: {budget['reason']}")
                 # Every tool_call must be answered, otherwise the next request is rejected.
                 for tc in tool_calls:
-                    self._openai_messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.get("id"),
-                        "content": f"Tool execution skipped: {budget['reason']}",
-                    })
+                    self._openai_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id"),
+                            "content": f"Tool execution skipped: {budget['reason']}",
+                        }
+                    )
                 break
 
             calls: list[dict] = []
@@ -1997,8 +2088,9 @@ class Agent:
                     inp = json.loads(tc["function"].get("arguments") or "{}")
                 except Exception:
                     inp = {}
-                calls.append({"id": tc["id"], "name": tc["function"]["name"],
-                              "input": inp if isinstance(inp, dict) else {}})
+                calls.append(
+                    {"id": tc["id"], "name": tc["function"]["name"], "input": inp if isinstance(inp, dict) else {}}
+                )
 
             # Shared with the Anthropic loop: permissions, confirmation, batching, execution.
             results, reset_text = await self._dispatch_tool_calls(calls)
@@ -2023,7 +2115,9 @@ class Agent:
                 **self._openai_reasoning,
                 tools=_sanitize_for_utf8(_to_openai_tools(get_active_tool_definitions(self.tools))),
                 messages=_with_runtime_guidance(
-                    self._request_messages(_sanitize_for_utf8(self._openai_messages)), self._runtime_guidance, openai_format=True
+                    self._request_messages(_sanitize_for_utf8(self._openai_messages)),
+                    self._runtime_guidance,
+                    openai_format=True,
                 ),
                 stream=True,
                 stream_options={"include_usage": True},
@@ -2039,8 +2133,11 @@ class Agent:
                 # Usage may arrive in a trailing chunk without choices; record it before handling empty choices.
                 if chunk.usage:
                     details = getattr(chunk.usage, "prompt_tokens_details", None)
-                    cached = (getattr(details, "cached_tokens", 0) if details else 0) or \
-                        getattr(chunk.usage, "prompt_cache_hit_tokens", 0) or 0
+                    cached = (
+                        (getattr(details, "cached_tokens", 0) if details else 0)
+                        or getattr(chunk.usage, "prompt_cache_hit_tokens", 0)
+                        or 0
+                    )
                     usage = {
                         "prompt_tokens": chunk.usage.prompt_tokens,
                         "completion_tokens": chunk.usage.completion_tokens,
@@ -2084,14 +2181,16 @@ class Agent:
                 ]
 
             return {
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "content": content or None,
-                        "tool_calls": assembled,
-                    },
-                    "finish_reason": finish_reason or "stop",
-                }],
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": content or None,
+                            "tool_calls": assembled,
+                        },
+                        "finish_reason": finish_reason or "stop",
+                    }
+                ],
                 "usage": usage or {"prompt_tokens": 0, "completion_tokens": 0},
             }
 

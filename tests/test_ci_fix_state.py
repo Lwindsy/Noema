@@ -89,9 +89,7 @@ def test_hypothesis_history_and_copies(state, tmp_path):
 
 def tree_digest(repo):
     status = _git(repo, "--no-optional-locks", "status", "--porcelain=v2", "-z", binary=True).stdout
-    files = {
-        p.relative_to(repo): hashlib.sha256(p.read_bytes()).digest() for p in repo.rglob("*") if p.is_file()
-    }
+    files = {p.relative_to(repo): hashlib.sha256(p.read_bytes()).digest() for p in repo.rglob("*") if p.is_file()}
     return status, files
 
 
@@ -116,9 +114,7 @@ def test_attempt_captures_applicable_patch_without_mutating_checkout(state, chec
         "staged",
         "unstaged",
     ]
-    assert (
-        record["hypothesis_id"] == record["round"] == 1 and len(record["failure_excerpt"]) == fs.MAX_EXCERPT
-    )
+    assert record["hypothesis_id"] == record["round"] == 1 and len(record["failure_excerpt"]) == fs.MAX_EXCERPT
     diff = (tmp_path / "state" / record["diff_ref"]).read_bytes()
     assert b"GIT binary patch" in diff and b"private" not in diff
     clean = tmp_path / "clean"
@@ -285,13 +281,9 @@ def test_named_patterns_and_directories_only_cover_matching_changes(state, tmp_p
 
 def test_scope_is_case_sensitive_with_whole_path_globs():
     changed = ["pkg/x", "pkg2/x", "nested/a/t.py", "doc/x", "item.7", "config.ini", "DOC/x", "src/ab", "lost"]
-    findings = fs.scope_findings(
-        changed, ["pkg", "doc/", "config.ini", "nested/*.py", "item.[0-9]", "src/a?"]
-    )
+    findings = fs.scope_findings(changed, ["pkg", "doc/", "config.ini", "nested/*.py", "item.[0-9]", "src/a?"])
     assert [f["file"] for f in findings] == ["DOC/x", "lost", "pkg2/x"]
-    assert all(
-        f["rule"] == "out-of-scope" and f["severity"] == "flag" and f["line"] is None for f in findings
-    )
+    assert all(f["rule"] == "out-of-scope" and f["severity"] == "flag" and f["line"] is None for f in findings)
 
 
 def test_report_preserves_structure_redacts_and_is_deterministic(state, checkout):

@@ -17,7 +17,7 @@ from .triage import route, triage
 
 def _load_dossier(args, *, dev_only=False):
     root = args.import_dir.resolve()
-    for split in (("dev",) if dev_only else ("dev", "test")):
+    for split in ("dev",) if dev_only else ("dev", "test"):
         manifest = root / "tasks" / f"{split}.jsonl"
         if not manifest.exists():
             continue
@@ -25,12 +25,17 @@ def _load_dossier(args, *, dev_only=False):
             if task.id == args.task:
                 if dev_only and (task.split != "dev" or task.log_snapshot != f"logs/{task.id}.txt"):
                     raise ValueError("Expected a development task and its own log snapshot")
-                path = (pilot._artifact(root, "logs", task.id, ".txt") if dev_only
-                        else (root / task.log_snapshot).resolve())
+                path = (
+                    pilot._artifact(root, "logs", task.id, ".txt") if dev_only else (root / task.log_snapshot).resolve()
+                )
                 if path.parent != root / "logs":
                     raise ValueError("Expected a snapshot in the import's logs directory")
-                return build_dossier(task, read_log_snapshot(path), args.workspace,
-                                     max_tokens=getattr(args, "max_tokens", DEFAULT_MAX_TOKENS))
+                return build_dossier(
+                    task,
+                    read_log_snapshot(path),
+                    args.workspace,
+                    max_tokens=getattr(args, "max_tokens", DEFAULT_MAX_TOKENS),
+                )
     if dev_only:
         raise ValueError(f"Task outside the development manifest: {args.task}")
     raise ValueError(f"Task not found: {args.task}")

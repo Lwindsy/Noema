@@ -16,8 +16,18 @@ def _advance(skill, applied, succeeded, promote_after, retire_after):
     return stats, status
 
 
-def update_lifecycle(store: SkillStore, skills_injected, skills_used, verdict, repo, t_fail, *,
-                     usage_judgment=None, promote_after=1, retire_after=3):
+def update_lifecycle(
+    store: SkillStore,
+    skills_injected,
+    skills_used,
+    verdict,
+    repo,
+    t_fail,
+    *,
+    usage_judgment=None,
+    promote_after=1,
+    retire_after=3,
+):
     """Apply one observation per injected name. An optional judge(name, declared) overrides attribution.
 
     The declared argument is True or False for a completed finish and None for a missing finish.

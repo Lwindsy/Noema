@@ -236,11 +236,7 @@ def _validate(data, directory):
         if (
             not isinstance(paths, list)
             or not all(
-                isinstance(p, str)
-                and p
-                and not p.startswith("/")
-                and "\0" not in p
-                and ".." not in p.split("/")
+                isinstance(p, str) and p and not p.startswith("/") and "\0" not in p and ".." not in p.split("/")
                 for p in paths
             )
             or paths != sorted(set(paths))

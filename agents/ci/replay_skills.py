@@ -53,19 +53,29 @@ def _call(role, clean, operation, *args, **kwargs):
             key = os.getenv(role["api_key_env"])
             if not key:
                 raise ValueError("Missing configured repair credential")
-            agent = Agent(model=role["model"], api_key=key,
-                          api_base=role["api_base"] if openai else None,
-                          anthropic_base_url=None if openai else role["api_base"],
-                          reasoning_effort=role.get("reasoning_effort"), custom_system_prompt=system,
-                          is_sub_agent=True, retry_requests=True, enable_mcp=False)
+            agent = Agent(
+                model=role["model"],
+                api_key=key,
+                api_base=role["api_base"] if openai else None,
+                anthropic_base_url=None if openai else role["api_base"],
+                reasoning_effort=role.get("reasoning_effort"),
+                custom_system_prompt=system,
+                is_sub_agent=True,
+                retry_requests=True,
+                enable_mcp=False,
+            )
         return clean(await agent._build_side_query(max_tokens=2200)(system, clean(user)))
 
     def snapshot():
         if agent is None:
             return _usage()
-        return dict(input_tokens=agent.total_input_tokens, output_tokens=agent.total_output_tokens,
-                    cache_read_tokens=agent.total_cache_read_tokens, cache_write_tokens=agent.total_cache_write_tokens,
-                    cost_usd=agent._get_current_cost_usd())
+        return dict(
+            input_tokens=agent.total_input_tokens,
+            output_tokens=agent.total_output_tokens,
+            cache_read_tokens=agent.total_cache_read_tokens,
+            cache_write_tokens=agent.total_cache_write_tokens,
+            cost_usd=agent._get_current_cost_usd(),
+        )
 
     async def invoke():
         try:
@@ -73,6 +83,7 @@ def _call(role, clean, operation, *args, **kwargs):
         finally:
             if agent is not None:
                 await (agent._openai_client if agent.use_openai else agent._anthropic_client).close()
+
     return asyncio.run(invoke())
 
 
@@ -111,8 +122,12 @@ def restore_selection(saved):
     if set(texts) != set(names):
         raise ValueError("Completed skill selection is missing its injection context")
     return Retrieval(
-        [tuple(candidate) for candidate in saved["skill_candidates"]], names, saved["skills_text"],
-        saved["selection_usage"], saved["selection_reason"], selected_lookup(texts),
+        [tuple(candidate) for candidate in saved["skill_candidates"]],
+        names,
+        saved["skills_text"],
+        saved["selection_usage"],
+        saved["selection_reason"],
+        selected_lookup(texts),
     )
 
 
@@ -130,11 +145,31 @@ def select(task, config, out, dossier, clean):
             _materialize(store, view)
         error = primary_error(dossier.get("errors", [])) or {}
         options = {k: config["skills"][k] for k in ("top_k", "max_selected", "max_chars")}
-        found = _call(config["repair"], clean, retrieve_skills, store, repo, task.failed_at,
-                      dossier.get("signature") or "", dossier.get("variables", []), error.get("message", ""), **options)
-    save(selection, dict(skill_repo=repo, skill_candidates=found.candidates, skills_selected=found.skills_injected,
-                         skills_text=found.skills_text, skill_texts={n: found.skill_lookup(n) for n in found.skills_injected},
-                         selection_seconds=monotonic() - start, selection_reason=found.reason, selection_usage=found.usage))
+        found = _call(
+            config["repair"],
+            clean,
+            retrieve_skills,
+            store,
+            repo,
+            task.failed_at,
+            dossier.get("signature") or "",
+            dossier.get("variables", []),
+            error.get("message", ""),
+            **options,
+        )
+    save(
+        selection,
+        dict(
+            skill_repo=repo,
+            skill_candidates=found.candidates,
+            skills_selected=found.skills_injected,
+            skills_text=found.skills_text,
+            skill_texts={n: found.skill_lookup(n) for n in found.skills_injected},
+            selection_seconds=monotonic() - start,
+            selection_reason=found.reason,
+            selection_usage=found.usage,
+        ),
+    )
     return found
 
 
@@ -160,7 +195,12 @@ def checkpoint(result, out, config, *, injected=False):
             selection["selection_seconds"] = min(elapsed, result["wall_seconds"])
         seconds = selection.get("selection_seconds", 0)
         if not injected:
-            reason = result.get("selection_reason") or result.get("reason") or selection.get("selection_reason") or "not_injected"
+            reason = (
+                result.get("selection_reason")
+                or result.get("reason")
+                or selection.get("selection_reason")
+                or "not_injected"
+            )
             failed = result["verdict"] == "error" and result.get("reason") and not result.get("selection_reason")
             if failed or reason.startswith("selection_failed:"):
                 reason = "pre_injection_error: " + reason
@@ -170,7 +210,9 @@ def checkpoint(result, out, config, *, injected=False):
             result["wall_seconds"] += seconds
         else:
             result["wall_seconds"] = max(result["wall_seconds"], seconds)
-        result.update(selection, skills_injected=selection.get("skills_selected", []) if injected else [], skill_seconds=seconds)
+        result.update(
+            selection, skills_injected=selection.get("skills_selected", []) if injected else [], skill_seconds=seconds
+        )
         _charge(result, result.get("selection_usage", {}))
         result["skill_updates_complete"] = False
     save(out / "result.json", result)
@@ -196,13 +238,30 @@ def _prepare_update(task, config, out, result, store, clean):
         except Exception as exc:
             identity_error = clean(f"Cannot resolve skill repository: {exc}")[:300]
     names = result["skills_injected"]
-    events = [dict(event="retrieve", candidates=result.get("skill_candidates", []), reason=result.get("selection_reason", "not_run")),
-              dict(event="inject", skills=names, skills_used=result.get("skills_used", []),
-                   finish_called=result.get("finish_called"), verdict=result["verdict"])]
+    events = [
+        dict(
+            event="retrieve",
+            candidates=result.get("skill_candidates", []),
+            reason=result.get("selection_reason", "not_run"),
+        ),
+        dict(
+            event="inject",
+            skills=names,
+            skills_used=result.get("skills_used", []),
+            finish_called=result.get("finish_called"),
+            verdict=result["verdict"],
+        ),
+    ]
     if repo is None:
         events.append(dict(event="not_learned", skill=None, reason=identity_error))
-        return dict(skills={}, events=[dict(task_id=task.id, repo=None, task_repo=task.repo, failed_at=task.failed_at, **e)
-                                       for e in events], usage=_usage(), seconds=monotonic() - start)
+        return dict(
+            skills={},
+            events=[
+                dict(task_id=task.id, repo=None, task_repo=task.repo, failed_at=task.failed_at, **e) for e in events
+            ],
+            usage=_usage(),
+            seconds=monotonic() - start,
+        )
     task_repo = task.repo
     task = replace(task, repo=repo)
     before = _records(store)
@@ -213,29 +272,57 @@ def _prepare_update(task, config, out, result, store, clean):
         if names:
             settings = config["skills"]
             declared = result["skills_used"] if result["finish_called"] else None
-            update_lifecycle(stage, names, declared, result["verdict"], task.repo, task.failed_at,
-                             promote_after=settings["promote_after"], retire_after=settings["retire_after"])
+            update_lifecycle(
+                stage,
+                names,
+                declared,
+                result["verdict"],
+                task.repo,
+                task.failed_at,
+                promote_after=settings["promote_after"],
+                retire_after=settings["retire_after"],
+            )
             used = _records(stage)
             events.extend(_transitions(before, used))
-        source = (_artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "")
-                  if result["shared_from"] else out)
+        source = _artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "") if result["shared_from"] else out
         minimum = config["learning"]["ci_passes"]
         reason = learning_gate(result, minimum, True)
         if not reason:
             state = read(source / "state.json")
-            learned = _call(config["repair"], clean, learn_skill, stage, task, result, state["dossier"],
-                            state["hypotheses"], (source / "patch.diff").read_bytes(),
-                            min_ci_passes=minimum, baseline_reproduced=True)
+            learned = _call(
+                config["repair"],
+                clean,
+                learn_skill,
+                stage,
+                task,
+                result,
+                state["dossier"],
+                state["hypotheses"],
+                (source / "patch.diff").read_bytes(),
+                min_ci_passes=minimum,
+                baseline_reproduced=True,
+            )
         else:
             learned = dict(learned=False, action="none", name=None, reason=reason, usage=_usage())
         after = _records(stage)
-    events.append(dict(event=learned["action"] if learned["learned"] else "not_learned", skill=learned["name"],
-                       action=learned["action"], reason=learned["reason"]))
+    events.append(
+        dict(
+            event=learned["action"] if learned["learned"] else "not_learned",
+            skill=learned["name"],
+            action=learned["action"],
+            reason=learned["reason"],
+        )
+    )
     events.extend(_transitions(used, after))
     changed = {k: s for k, s in after.items() if s != before.get(k)}
-    return dict(skills=changed, events=[dict(task_id=task.id, repo=task.repo, task_repo=task_repo,
-                                             failed_at=task.failed_at, **e) for e in events],
-                usage=learned["usage"], seconds=monotonic() - start)
+    return dict(
+        skills=changed,
+        events=[
+            dict(task_id=task.id, repo=task.repo, task_repo=task_repo, failed_at=task.failed_at, **e) for e in events
+        ],
+        usage=learned["usage"],
+        seconds=monotonic() - start,
+    )
 
 
 def complete(task, config, out, clean):

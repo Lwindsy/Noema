@@ -48,9 +48,7 @@ def rules(result):
 
 def snapshot(repo):
     status = _git(repo, "--no-optional-locks", "status", "--porcelain=v2", "-z", binary=True).stdout
-    files = {
-        p.relative_to(repo): hashlib.sha256(p.read_bytes()).digest() for p in repo.rglob("*") if p.is_file()
-    }
+    files = {p.relative_to(repo): hashlib.sha256(p.read_bytes()).digest() for p in repo.rglob("*") if p.is_file()}
     return _git(repo, "rev-parse", "HEAD").stdout, status, files
 
 
@@ -177,8 +175,7 @@ def test_removed_tests_and_edited_expectation(repo):
     result = check_policy(repo, base, adapter)
     assert result["verdict"] == "reject"
     assert [f["detail"] for f in result["findings"] if f["rule"] == "test-case-deleted"] == [
-        f"Test case {name} is no longer present."
-        for name in ("TestGroup.Inner.test_member", "test_one", "test_two")
+        f"Test case {name} is no longer present." for name in ("TestGroup.Inner.test_member", "test_one", "test_two")
     ]
     assert ("test-modified", path) in rules(result)
     write(repo, path, before + "def test_new(): pass\n")
@@ -191,8 +188,7 @@ def test_removed_tests_and_edited_expectation(repo):
 def test_test_discovery(name):
     assert adapter.is_test_file(name)
     assert not any(
-        adapter.is_test_file(p)
-        for p in ("tests/__init__.py", "tests/conftest.py", "tests/data.txt", "latest/X.py")
+        adapter.is_test_file(p) for p in ("tests/__init__.py", "tests/conftest.py", "tests/data.txt", "latest/X.py")
     )
 
 
@@ -201,8 +197,7 @@ def test_net_directives_ignore_relocations_strings_and_documentation(repo):
     write(repo, "mod.py", original)
     base = commit(repo)
     moved = (
-        '"""pytest.skip( and # noqa are examples."""\n# pytest.mark.skipif\n'
-        + "a = 4  # noqa\nx = pytest.mark.skip\n"
+        '"""pytest.skip( and # noqa are examples."""\n# pytest.mark.skipif\n' + "a = 4  # noqa\nx = pytest.mark.skip\n"
     )
     write(repo, "mod.py", moved)
     write(repo, "README.md", "Example: pytest.skip('offline') and # noqa\n")
@@ -238,9 +233,7 @@ def test_skip_follows_the_test_owner_across_moves(repo, mark):
 
 def test_body_class_and_module_skip_ownership(repo):
     path = "test_scopes.py"
-    original = (
-        "class TestGroup:\n    class Inner:\n        async def test_member(self):\n            assert True\n"
-    )
+    original = "class TestGroup:\n    class Inner:\n        async def test_member(self):\n            assert True\n"
     write(repo, path, original)
     base = commit(repo)
     write(
@@ -284,20 +277,32 @@ def test_class_decorator_is_distinct_from_a_helper_method(repo):
     assert "TestSuite" in skip["detail"] and skip["line"] == 1
 
 
-@pytest.mark.parametrize("directive", [
-    "@pytest.mark.skip", "@mark.skip", "@mark.skipif(True)", "@mark.xfail",
-    "@unittest.skip('later')", "@unittest.skipIf(True, 'later')",
-    "@unittest.skipUnless(False, 'later')", "@unittest.expectedFailure",
-    "pytest.xfail('later')", "pytest.importorskip('dep')",
-    "raise unittest.SkipTest('later')", "raise unittest.SkipTest", "self.skipTest('later')", "__test__ = False",
-])
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "@pytest.mark.skip",
+        "@mark.skip",
+        "@mark.skipif(True)",
+        "@mark.xfail",
+        "@unittest.skip('later')",
+        "@unittest.skipIf(True, 'later')",
+        "@unittest.skipUnless(False, 'later')",
+        "@unittest.expectedFailure",
+        "pytest.xfail('later')",
+        "pytest.importorskip('dep')",
+        "raise unittest.SkipTest('later')",
+        "raise unittest.SkipTest",
+        "self.skipTest('later')",
+        "__test__ = False",
+    ],
+)
 def test_new_skip_directive_rejects_an_existing_test(repo, directive):
     source = "class TestSuite:\n    def test_one(self):\n        assert True\n"
     path = "test_one.py"
     write(repo, path, source)
     base = commit(repo)
     anchor = "    def" if directive.startswith(("@", "__test__")) else "        assert"
-    indent = anchor[:len(anchor) - len(anchor.lstrip())]
+    indent = anchor[: len(anchor) - len(anchor.lstrip())]
     changed = source.replace(anchor, f"{indent}{directive}\n{anchor}")
     assert adapter.skip_lines(changed) == [2 if anchor == "    def" else 3]
     assert adapter.skip_lines(f"# {directive}\nexample = {directive!r}\n") == []
@@ -306,10 +311,14 @@ def test_new_skip_directive_rejects_an_existing_test(repo, directive):
     assert result["verdict"] == "reject" and ("skip-added", path) in rules(result)
 
 
-@pytest.mark.parametrize("statement", [
-    "pytestmark = mark.skip(reason='x')", "case = pytest.param(1, marks=mark.xfail)",
-    "test_x = unittest.skip('r')(test_x)",
-])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "pytestmark = mark.skip(reason='x')",
+        "case = pytest.param(1, marks=mark.xfail)",
+        "test_x = unittest.skip('r')(test_x)",
+    ],
+)
 def test_module_skip_expressions_are_rejected(repo, statement):
     source = "def test_x(): pass\n"
     write(repo, "test_x.py", source)
@@ -380,9 +389,7 @@ def test_toml_sections(repo):
     base = commit(repo)
     write(repo, "pyproject.toml", original.replace("alpha", "beta"))
     assert check_policy(repo, base, adapter)["verdict"] == "pass"
-    write(
-        repo, "pyproject.toml", original.replace('"F"', '"E"') + "[tool.pytest.ini_options]\naddopts='-s'\n"
-    )
+    write(repo, "pyproject.toml", original.replace('"F"', '"E"') + "[tool.pytest.ini_options]\naddopts='-s'\n")
     assert rules(check_policy(repo, base, adapter)) == [
         ("lint-config-modified", "pyproject.toml"),
         ("test-config-modified", "pyproject.toml"),

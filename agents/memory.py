@@ -24,14 +24,15 @@ from typing import Any
 
 from .frontmatter import parse_frontmatter, format_frontmatter
 from typing import Callable
+
 # A side query is an async function taking system and user prompts and returning model text.
 # Use Any here to avoid introducing complex Awaitable constraints at runtime.
 SideQueryFn = Callable[[str, str], Any]  # actually Awaitable[str]
 
 
 VALID_TYPES = {"user", "feedback", "project", "reference"}
-MAX_INDEX_LINES = 200       # Maximum MEMORY.md lines injected into the system prompt.
-MAX_INDEX_BYTES = 25000     # Maximum MEMORY.md bytes injected into the system prompt.
+MAX_INDEX_LINES = 200  # Maximum MEMORY.md lines injected into the system prompt.
+MAX_INDEX_BYTES = 25000  # Maximum MEMORY.md bytes injected into the system prompt.
 MIN_CJK_PREFETCH_CHARS = 4
 _CJK_PREFETCH_CHAR = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 
@@ -48,8 +49,6 @@ class MemoryEntry:
         self.type = type
         self.filename = filename
         self.content = content
-
-
 
 
 def _project_hash() -> str:
@@ -69,15 +68,11 @@ def _get_index_path() -> Path:
     return get_memory_dir() / "MEMORY.md"
 
 
-
-
 def _slugify(text: str) -> str:
     """Convert a memory name to a short filename-friendly slug."""
     s = re.sub(r"[^a-z0-9]+", "_", text.lower())
     s = s.strip("_")
     return s[:40]
-
-
 
 
 def list_memories() -> list[MemoryEntry]:
@@ -96,13 +91,15 @@ def list_memories() -> list[MemoryEntry]:
                 continue
             # Fall back to project for invalid types so malformed entries do not break listing.
             t = meta["type"] if meta["type"] in VALID_TYPES else "project"
-            entries.append(MemoryEntry(
-                name=meta["name"],
-                description=meta.get("description", ""),
-                type=t,
-                filename=f.name,
-                content=result.body,
-            ))
+            entries.append(
+                MemoryEntry(
+                    name=meta["name"],
+                    description=meta.get("description", ""),
+                    type=t,
+                    filename=f.name,
+                    content=result.body,
+                )
+            )
         except Exception:
             pass
     # Sort recently modified memories first for /memory display.
@@ -128,8 +125,6 @@ def delete_memory(filename: str) -> bool:
     filepath.unlink()
     _update_memory_index()
     return True
-
-
 
 
 def _update_memory_index() -> None:
@@ -158,14 +153,14 @@ def load_memory_index() -> str:
 
 # ─── Memory Header (lightweight scan) ──────────────────────
 
+
 class MemoryHeader:
     """Lightweight memory summary containing only metadata needed for recall filtering."""
 
     __slots__ = ("filename", "file_path", "mtime_ms", "description", "type")
 
     # Store lightweight candidate metadata; mtime_ms uses milliseconds rather than stat's seconds.
-    def __init__(self, filename: str, file_path: str, mtime_ms: float,
-                 description: str | None, type: str | None):
+    def __init__(self, filename: str, file_path: str, mtime_ms: float, description: str | None, type: str | None):
         self.filename = filename
         self.file_path = file_path
         self.mtime_ms = mtime_ms
@@ -173,9 +168,9 @@ class MemoryHeader:
         self.type = type
 
 
-MAX_MEMORY_FILES = 200                    # Maximum number of memory files considered for recall.
-MAX_MEMORY_BYTES_PER_FILE = 4096          # Maximum bytes injected from one memory entry.
-MAX_SESSION_MEMORY_BYTES = 60 * 1024      # Maximum total memory injected in one session.
+MAX_MEMORY_FILES = 200  # Maximum number of memory files considered for recall.
+MAX_MEMORY_BYTES_PER_FILE = 4096  # Maximum bytes injected from one memory entry.
+MAX_SESSION_MEMORY_BYTES = 60 * 1024  # Maximum total memory injected in one session.
 
 
 def scan_memory_headers() -> list[MemoryHeader]:
@@ -194,13 +189,15 @@ def scan_memory_headers() -> list[MemoryHeader]:
             result = parse_frontmatter(first30)
             meta = result.meta
             t = meta.get("type")
-            headers.append(MemoryHeader(
-                filename=f.name,
-                file_path=str(f),
-                mtime_ms=stat.st_mtime * 1000,
-                description=meta.get("description"),
-                type=t if t in VALID_TYPES else None,
-            ))
+            headers.append(
+                MemoryHeader(
+                    filename=f.name,
+                    file_path=str(f),
+                    mtime_ms=stat.st_mtime * 1000,
+                    description=meta.get("description"),
+                    type=t if t in VALID_TYPES else None,
+                )
+            )
         except Exception:
             pass
     headers.sort(key=lambda h: h.mtime_ms, reverse=True)
@@ -222,6 +219,7 @@ def format_memory_manifest(headers: list[MemoryHeader]) -> str:
 
 # ─── Memory Age / Freshness ────────────────────────────────
 
+
 def memory_age(mtime_ms: float) -> str:
     """Convert modification time into a readable relative age."""
     days = max(0, int((time.time() * 1000 - mtime_ms) / 86_400_000))
@@ -237,10 +235,11 @@ def memory_freshness_warning(mtime_ms: float) -> str:
     days = max(0, int((time.time() * 1000 - mtime_ms) / 86_400_000))
     if days <= 1:
         return ""
-    return (f"This memory is {days} days old. Memories are point-in-time observations, "
-            "not live state — claims about code behavior may be outdated. "
-            "Verify against current code before asserting as fact.")
-
+    return (
+        f"This memory is {days} days old. Memories are point-in-time observations, "
+        "not live state — claims about code behavior may be outdated. "
+        "Verify against current code before asserting as fact."
+    )
 
 
 SELECT_MEMORIES_PROMPT = """You are selecting memories that will be useful to an AI coding assistant as it processes a user's query. You will be given the user's query and a list of available memory files with their filenames and descriptions.
@@ -325,14 +324,19 @@ async def select_relevant_memories(
             # Generate a header from modification time, adding a freshness warning for older memory.
             freshness = memory_freshness_warning(h.mtime_ms)
             header_text = (
-                f"{freshness}\n\nMemory: {h.file_path}:" if freshness
+                f"{freshness}\n\nMemory: {h.file_path}:"
+                if freshness
                 else f"Memory (saved {memory_age(h.mtime_ms)}): {h.file_path}:"
             )
             # Return RelevantMemory entries, later formatted as <system-reminder> blocks.
-            result.append(RelevantMemory(
-                path=h.file_path, content=content,
-                mtime_ms=h.mtime_ms, header=header_text,
-            ))
+            result.append(
+                RelevantMemory(
+                    path=h.file_path,
+                    content=content,
+                    mtime_ms=h.mtime_ms,
+                    header=header_text,
+                )
+            )
         return result
     except Exception as e:
         # Recall failures must not affect the main conversation; silence cancellation errors.
@@ -387,9 +391,7 @@ def start_memory_prefetch(
 
     # When eligible, start an asynchronous recall task alongside the main model request.
     # Return a handle rather than awaiting it; the model proceeds while later iterations inject memory once ready.
-    task = asyncio.create_task(
-        select_relevant_memories(query, side_query, already_surfaced)
-    )
+    task = asyncio.create_task(select_relevant_memories(query, side_query, already_surfaced))
     return MemoryPrefetch(task)
 
 

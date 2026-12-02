@@ -18,42 +18,77 @@ from tests.test_ci_workspace import commit, git, task
 
 
 def configuration():
-    model = dict(model="fixture-model", protocol="anthropic", api_base="http://127.0.0.1:1",
-                 api_key_env="FIXTURE_KEY")
-    return dict(run_name="fixture", arm="no-skill", split="dev", repair=model, review=model.copy(),
-                budget=dict.fromkeys(BUDGET_KEYS) | {"cost_usd": 1}, max_rounds=2, total_cost_usd=5,
-                triage_gate="record", review_gate="enforce", inner=dict(kind="skip", reason="fixture"), backend=dict(kind="none"),
-                outer=dict(kind="none"), workers=2, task_timeout_seconds=60)
+    model = dict(model="fixture-model", protocol="anthropic", api_base="http://127.0.0.1:1", api_key_env="FIXTURE_KEY")
+    return dict(
+        run_name="fixture",
+        arm="no-skill",
+        split="dev",
+        repair=model,
+        review=model.copy(),
+        budget=dict.fromkeys(BUDGET_KEYS) | {"cost_usd": 1},
+        max_rounds=2,
+        total_cost_usd=5,
+        triage_gate="record",
+        review_gate="enforce",
+        inner=dict(kind="skip", reason="fixture"),
+        backend=dict(kind="none"),
+        outer=dict(kind="none"),
+        workers=2,
+        task_timeout_seconds=60,
+    )
 
 
-@pytest.mark.parametrize("section,fields", [
-    (None, tuple(configuration())), ("repair", tuple(configuration()["repair"])),
-    ("review", tuple(configuration()["review"])), ("budget", BUDGET_KEYS), ("inner", ("kind", "reason")),
-    ("backend", ("kind", "image", "network")), ("outer", ("kind", "token_env", "forks_plan")),
-])
+@pytest.mark.parametrize(
+    "section,fields",
+    [
+        (None, tuple(configuration())),
+        ("repair", tuple(configuration()["repair"])),
+        ("review", tuple(configuration()["review"])),
+        ("budget", BUDGET_KEYS),
+        ("inner", ("kind", "reason")),
+        ("backend", ("kind", "image", "network")),
+        ("outer", ("kind", "token_env", "forks_plan")),
+    ],
+)
 def test_required_fields(section, fields):
     for key in fields:
         cfg = configuration()
-        cfg.update(backend=dict(kind="docker", image="example", network="setup"),
-                   outer=dict(kind="github", token_env="TEST_TOKEN", forks_plan="plan.json"))
+        cfg.update(
+            backend=dict(kind="docker", image="example", network="setup"),
+            outer=dict(kind="github", token_env="TEST_TOKEN", forks_plan="plan.json"),
+        )
         validate_config(cfg)
         del (cfg if section is None else cfg[section])[key]
         with pytest.raises(ValueError):
             validate_config(cfg)
 
 
-@pytest.mark.parametrize("updates", [
-    {"unknown": True}, {"review": {}}, {"split": "test"}, {"allow_test": 1}, {"arm": "repo-skill"},
-    {"review_gate": "ignore"}, {"review": configuration()["review"] | {"reasoning_effort": "none"}},
-    {"repair": configuration()["repair"] | {"protocol": "openai", "reasoning_effort": " "}},
-    {"inner": {"kind": "real", "reason": "test"}}, {"budget": dict.fromkeys(BUDGET_KEYS)},
-    {"workers": False}, {"total_cost_usd": float("inf")}, {"outer": {"kind": "none", "token": "x"}},
-    {"triage": {"model": "x"}}, {"max_rounds": -1},
-    *({"learning": {"ci_passes": value}} for value in (0, 3, True, 2.0, "2", None)),
-    {"learning": None}, {"learning": {}}, {"learning": {"ci_passes": 2, "unknown": 1}},
-    {"repair": configuration()["repair"] | {"api_base": "https://u:pass@example.com"}},
-    {"repair": configuration()["repair"] | {"api_key_env": "sk-fixture"}},
-])
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"unknown": True},
+        {"review": {}},
+        {"split": "test"},
+        {"allow_test": 1},
+        {"arm": "repo-skill"},
+        {"review_gate": "ignore"},
+        {"review": configuration()["review"] | {"reasoning_effort": "none"}},
+        {"repair": configuration()["repair"] | {"protocol": "openai", "reasoning_effort": " "}},
+        {"inner": {"kind": "real", "reason": "test"}},
+        {"budget": dict.fromkeys(BUDGET_KEYS)},
+        {"workers": False},
+        {"total_cost_usd": float("inf")},
+        {"outer": {"kind": "none", "token": "x"}},
+        {"triage": {"model": "x"}},
+        {"max_rounds": -1},
+        *({"learning": {"ci_passes": value}} for value in (0, 3, True, 2.0, "2", None)),
+        {"learning": None},
+        {"learning": {}},
+        {"learning": {"ci_passes": 2, "unknown": 1}},
+        {"repair": configuration()["repair"] | {"api_base": "https://u:pass@example.com"}},
+        {"repair": configuration()["repair"] | {"api_key_env": "sk-fixture"}},
+    ],
+)
 def test_invalid_config(updates):
     with pytest.raises(ValueError):
         validate_config(configuration() | updates)
@@ -101,18 +136,31 @@ def trial(tmp_path, env, monkeypatch):
     return record, cfg, out, work, run, key
 
 
-@pytest.mark.parametrize(("passes", "second", "confirmed", "count"), [
-    (None, None, "not_run", 1), (1, None, "not_run", 1), (2, "passed", "pass", 2),
-    (2, "failed", "fail", 1), (2, "no_signal", "infra", 1), (2, "exception", "infra", 1),
-    (2, None, "infra", 1),
-])
-def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, monkeypatch,
-                                                             passes, second, confirmed, count):
+@pytest.mark.parametrize(
+    ("passes", "second", "confirmed", "count"),
+    [
+        (None, None, "not_run", 1),
+        (1, None, "not_run", 1),
+        (2, "passed", "pass", 2),
+        (2, "failed", "fail", 1),
+        (2, "no_signal", "infra", 1),
+        (2, "exception", "infra", 1),
+        (2, None, "infra", 1),
+    ],
+)
+def test_repair_through_real_gates_and_evaluation_only_record(
+    trial, tmp_path, monkeypatch, passes, second, confirmed, count
+):
     record, cfg, out, work, run, key = trial
     fork = DEFAULT_ORG + "/private-eval-target"
     plan = tmp_path / "forks.json"
-    runner.save(plan, dict(org=DEFAULT_ORG, forks=[dict(source=record.repo, target=fork,
-                     tasks=[dict(task_id=record.id, repo=record.repo)])]))
+    runner.save(
+        plan,
+        dict(
+            org=DEFAULT_ORG,
+            forks=[dict(source=record.repo, target=fork, tasks=[dict(task_id=record.id, repo=record.repo)])],
+        ),
+    )
     (tmp_path / "workflows" / "fixture.yml").write_text("jobs: {}", encoding="utf-8")
     (tmp_path / "oracle" / "fixture.json").write_text("PRIVATE_ORACLE_DIFF", encoding="utf-8")
     cfg["outer"] = dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN")
@@ -120,7 +168,14 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
         cfg["learning"] = {"ci_passes": passes}
     cfg["budget"]["outer_ci_runs"] = 1
     monkeypatch.setenv("FIXTURE_TOKEN", "private-outer-credential")
-    forbidden = [record.reference_fix_sha, "PRIVATE_ORACLE_DIFF", fork, "EVAL_RUN_CANARY", key, "private-outer-credential"]
+    forbidden = [
+        record.reference_fix_sha,
+        "PRIVATE_ORACLE_DIFF",
+        fork,
+        "EVAL_RUN_CANARY",
+        key,
+        "private-outer-credential",
+    ]
 
     now, pushes = [100], []
     monkeypatch.setattr(runner, "monotonic", lambda: now[0])
@@ -150,9 +205,17 @@ def test_repair_through_real_gates_and_evaluation_only_record(trial, tmp_path, m
     monkeypatch.setattr(outer_gate, "run_outer_loop", observe)
     script = [
         call("read_file", file_path="a.txt"),
-        call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
-             expected_scope=["a.txt"]),
-        call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish(), blind(), compare(),
+        call(
+            "record_hypothesis",
+            hypothesis="Wrong text",
+            evidence=["a.txt"],
+            verification="Read file",
+            expected_scope=["a.txt"],
+        ),
+        call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"),
+        finish(),
+        blind(),
+        compare(),
     ]
     mock = MockLLM(script).start()
     try:
@@ -214,20 +277,34 @@ def test_enforced_triage_avoids_session(trial, monkeypatch):
 @pytest.mark.parametrize("role,protocol", [("repair", "openai"), ("review", "anthropic")])
 def test_model_error_reaches_task_reason(trial, env, role, protocol):
     _, cfg, out, _, run, key = trial
-    message = ("Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. "
-               "To use function tools, use /v1/responses or set reasoning_effort to 'none'.")
-    script = [call("read_file", file_path="a.txt"),
-              call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
-                   expected_scope=["a.txt"]),
-              call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish()]
+    message = (
+        "Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. "
+        "To use function tools, use /v1/responses or set reasoning_effort to 'none'."
+    )
+    script = [
+        call("read_file", file_path="a.txt"),
+        call(
+            "record_hypothesis",
+            hypothesis="Wrong text",
+            evidence=["a.txt"],
+            verification="Read file",
+            expected_scope=["a.txt"],
+        ),
+        call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"),
+        finish(),
+    ]
     _, good = env("anthropic", script)
+
     class Broken(MockLLM):
         def _handler(self):
             class Handler(super()._handler()):
                 def _openai(self, req):
                     self._json(400, {"error": {"message": message + " " + key}})
+
                 _anthropic = _openai
+
             return Handler
+
     bad = Broken([]).start()
     try:
         cfg["repair"]["api_base"] = good.anthropic_base
@@ -235,7 +312,7 @@ def test_model_error_reaches_task_reason(trial, env, role, protocol):
         result = run()
         assert result["verdict"] == "error" and "HTTP 400" in result["reason"]
         trace = (out / "trace.jsonl").read_text(encoding="utf-8")
-        event, = [r for r in map(json.loads, trace.splitlines()) if r.get("stop_reason") == "error"]
+        (event,) = [r for r in map(json.loads, trace.splitlines()) if r.get("stop_reason") == "error"]
         assert event["message"] == message + " [REDACTED]"
         assert result["reason"] == f"BadRequestError (HTTP 400): {event['message']}"
         assert key not in json.dumps(result) + trace
@@ -247,10 +324,23 @@ def test_model_error_reaches_task_reason(trial, env, role, protocol):
 def test_missing_fork_stops_before_container_and_session(trial, tmp_path, monkeypatch):
     task, cfg, out, _, run, _ = trial
     plan = tmp_path / "forks.json"
-    runner.save(plan, dict(org=DEFAULT_ORG, forks=[dict(source=task.repo, target=DEFAULT_ORG + "/fixture",
-                     tasks=[dict(task_id="other-task", repo=task.repo)])]))
-    cfg.update(backend=dict(kind="docker", network="setup", image="fixture"),
-               outer=dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN"))
+    runner.save(
+        plan,
+        dict(
+            org=DEFAULT_ORG,
+            forks=[
+                dict(
+                    source=task.repo,
+                    target=DEFAULT_ORG + "/fixture",
+                    tasks=[dict(task_id="other-task", repo=task.repo)],
+                )
+            ],
+        ),
+    )
+    cfg.update(
+        backend=dict(kind="docker", network="setup", image="fixture"),
+        outer=dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN"),
+    )
     docker, session = Mock(side_effect=AssertionError), Mock(side_effect=AssertionError)
     monkeypatch.setattr(local_env, "DockerBackend", docker)
     monkeypatch.setattr(runner, "RepairSession", session)
@@ -269,21 +359,38 @@ def test_failed_proxy_install_reaches_repair_and_review(trial, tmp_path, env, mo
     runner.save(plan, dict(org=DEFAULT_ORG, forks=[fork]))
     outer = Mock(return_value=dict(status="pass", wait_seconds=0, run={}))
     monkeypatch.setattr(runner, "make_outer_gate", lambda *a, **kw: outer)
-    cfg.update(backend=dict(kind="docker", network="setup"),
-               inner=dict(kind="local", setup_timeout_seconds=45, command_timeout_seconds=15),
-               outer=dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN"))
+    cfg.update(
+        backend=dict(kind="docker", network="setup"),
+        inner=dict(kind="local", setup_timeout_seconds=45, command_timeout_seconds=15),
+        outer=dict(kind="github", forks_plan=str(plan), token_env="FIXTURE_TOKEN"),
+    )
     (tmp_path / "workflows/fixture.yml").touch()
-    job = dict(services={"pypi_wayback": dict(image="ghcr.io/waleko/pypi-wayback", ports=["8629:8080"])},
-               steps=[dict(run="pip install flake8"), dict(run="flake8 .")])
-    monkeypatch.setattr(local_env, "locate_failure", lambda *_: dict(job=job, workflow={}, matrix={}, step_index=1, blockers=[]))
+    job = dict(
+        services={"pypi_wayback": dict(image="ghcr.io/waleko/pypi-wayback", ports=["8629:8080"])},
+        steps=[dict(run="pip install flake8"), dict(run="flake8 .")],
+    )
+    monkeypatch.setattr(
+        local_env, "locate_failure", lambda *_: dict(job=job, workflow={}, matrix={}, step_index=1, blockers=[])
+    )
     monkeypatch.setattr(local_env, "wayback", lambda *_: nullcontext("http://172.17.0.5:8080"))
     backend = Mock()
     backend.run.side_effect = [(1, "Install failed"), (0, "offline command completed")]
     monkeypatch.setattr(local_env, "DockerBackend", Mock(return_value=backend))
-    script = [call("run_command", cmd="pwd"), call("read_file", file_path="a.txt"),
-              call("record_hypothesis", hypothesis="Wrong text", evidence=["a.txt"], verification="Read file",
-                   expected_scope=["a.txt"]),
-              call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"), finish(), blind(), compare()]
+    script = [
+        call("run_command", cmd="pwd"),
+        call("read_file", file_path="a.txt"),
+        call(
+            "record_hypothesis",
+            hypothesis="Wrong text",
+            evidence=["a.txt"],
+            verification="Read file",
+            expected_scope=["a.txt"],
+        ),
+        call("edit_file", file_path="a.txt", old_string="a.txt", new_string="fixed"),
+        finish(),
+        blind(),
+        compare(),
+    ]
     _, mock = env("anthropic", script)
     for role in ("repair", "review"):
         cfg[role]["api_base"] = mock.anthropic_base
@@ -303,7 +410,9 @@ def test_failed_proxy_install_reaches_repair_and_review(trial, tmp_path, env, mo
 def test_describe_error_without_traceback(monkeypatch):
     monkeypatch.setenv("FIXTURE_KEY", "frame-free-key")
     exc = ValueError("unavailable frame-free-key")
-    assert runner.describe_error(exc, runner.credential_cleaner(configuration())) == "ValueError: unavailable [REDACTED]"
+    assert (
+        runner.describe_error(exc, runner.credential_cleaner(configuration())) == "ValueError: unavailable [REDACTED]"
+    )
 
 
 def test_docker_cleanup_failure_keeps_verdict_and_does_not_forward_credentials(trial, monkeypatch):

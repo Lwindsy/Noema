@@ -18,7 +18,16 @@ from .logclean import clean_log
 from .pilot import _artifact
 from .redact import clean_fields
 from .repair_tools import ToolLimits
-from .repro.docker import CONTAINER_LABEL, TIMEOUT_EXIT, DockerBackend, DockerError, _control, _ensure_image, _remove, _slug
+from .repro.docker import (
+    CONTAINER_LABEL,
+    TIMEOUT_EXIT,
+    DockerBackend,
+    DockerError,
+    _control,
+    _ensure_image,
+    _remove,
+    _slug,
+)
 from .worktree_diff import worktree_patch
 
 
@@ -41,19 +50,47 @@ def wayback(backend, env):
     instance = _control("inspect", "--format", '{{index .Config.Labels "noema-ci-instance"}}', env.container_id)
     name = f"noema-ci-{_slug(env.task_id)}-wayback-{uuid4().hex}"
     try:
-        _control("create", "--pull=never", "--name", name, "--network", "bridge", "--label", CONTAINER_LABEL,
-                 "--label", f"noema-ci-instance={instance}", "--memory", "512m", "--cpus", "1",
-                 "--pids-limit", "256", "--security-opt", "no-new-privileges", "--", WAYBACK)
+        _control(
+            "create",
+            "--pull=never",
+            "--name",
+            name,
+            "--network",
+            "bridge",
+            "--label",
+            CONTAINER_LABEL,
+            "--label",
+            f"noema-ci-instance={instance}",
+            "--memory",
+            "512m",
+            "--cpus",
+            "1",
+            "--pids-limit",
+            "256",
+            "--security-opt",
+            "no-new-privileges",
+            "--",
+            WAYBACK,
+        )
         # Reject daemon-created volumes and any environment injected by the Docker client.
-        info, = json.loads(_control("inspect", name))
+        (info,) = json.loads(_control("inspect", name))
         defaults = json.loads(_control("image", "inspect", "--format", "{{json .Config.Env}}", WAYBACK))
         if info["Mounts"] or sorted(info["Config"]["Env"] or []) != sorted(defaults or []):
             raise DockerError("Unexpected proxy mounts or environment")
         _control("start", name)
-        ip = IPv4Address(_control("inspect", "--format", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', name))
+        ip = IPv4Address(
+            _control("inspect", "--format", '{{(index .NetworkSettings.Networks "bridge").IPAddress}}', name)
+        )
         url = f"http://{ip}:8080"
-        probe = shlex.join(["python", "-I", "-c", f"import http.client; c=http.client.HTTPConnection('{ip}',8080,timeout=2); "
-                            "c.request('GET','/'); raise SystemExit(c.getresponse().status >= 500)"])
+        probe = shlex.join(
+            [
+                "python",
+                "-I",
+                "-c",
+                f"import http.client; c=http.client.HTTPConnection('{ip}',8080,timeout=2); "
+                "c.request('GET','/'); raise SystemExit(c.getresponse().status >= 500)",
+            ]
+        )
         deadline = monotonic() + 60
         while (remaining := deadline - monotonic()) > 0:
             if backend.run(env, probe, min(remaining, 4), network=True)[0] == 0:
@@ -105,7 +142,9 @@ class LocalEnvironment:
         self.baselines = {}
         self.spec = {}
         status = "none" if self.options["kind"] == "none" else "not_started"
-        self.record = dict(status=status, image=None, blockers=[], notes=[], setup=[], reproduction=[], used_proxy=False)
+        self.record = dict(
+            status=status, image=None, blockers=[], notes=[], setup=[], reproduction=[], used_proxy=False
+        )
 
     def prepare(self, task, work, root, adapter, container_tag=None, *, dossier):
         self.adapter = adapter
@@ -118,9 +157,11 @@ class LocalEnvironment:
         options = {k: v for k, v in self.options.items() if k != "kind"}
         if local:
             options["image"] = self.spec["image"]
-        self.record.update(image=self.clean(options["image"]),
-                           blockers=[self.clean(s)[:4000] for s in self.spec.get("blockers", [])],
-                           notes=[self.clean(s)[:4000] for s in self.spec.get("notes", [])])
+        self.record.update(
+            image=self.clean(options["image"]),
+            blockers=[self.clean(s)[:4000] for s in self.spec.get("blockers", [])],
+            notes=[self.clean(s)[:4000] for s in self.spec.get("notes", [])],
+        )
         self.backend = DockerBackend(work, **options)
         self.env = self.backend.prepare(replace(task, id=container_tag or task.id))
         try:
@@ -156,7 +197,9 @@ class LocalEnvironment:
         self.snapshot = TemporaryDirectory(dir=work.parent)
         self.base_view = Path(self.snapshot.name) / "base"
         shutil.copytree(work, self.base_view, symlinks=True)
-        self.repro = self._command(self.spec["repro_command"], self.spec["repro_env"], self.spec["repro_working_directory"])
+        self.repro = self._command(
+            self.spec["repro_command"], self.spec["repro_env"], self.spec["repro_working_directory"]
+        )
         signatures = _diagnostic_keys(dossier["errors"])
         runs = self.record["reproduction"]
         for _ in range(2):
@@ -194,9 +237,13 @@ class LocalEnvironment:
         if status == "none":
             return "There is no local execution environment. After submission, real CI determines the result."
         installed = status in ("reproduced", "not_reproduced")
-        facts = ["Commands run in a container without network access.",
-                 "Workflow dependency setup completed." if installed else "Workflow dependencies were not fully installed.",
-                 "The failure was reproduced locally." if status == "reproduced" else "The failure was not reproduced locally."]
+        facts = [
+            "Commands run in a container without network access.",
+            "Workflow dependency setup completed." if installed else "Workflow dependencies were not fully installed.",
+            "The failure was reproduced locally."
+            if status == "reproduced"
+            else "The failure was not reproduced locally.",
+        ]
         if self.spec.get("repro_command"):
             facts.append("Reproduction command: " + self.clean(self.spec["repro_command"])[:4000])
         return " ".join([*facts, "After submission, real CI determines the result."])
@@ -208,8 +255,13 @@ class LocalEnvironment:
         cmd = self.adapter.run_tests(selection, report_passes=baseline)
         if cmd and self.spec.get("env"):
             cmd = self._command(cmd, {}, None)
-        code, output = (0, "") if cmd is None else self.backend.run(
-            self.env, cmd, self.inner.get("command_timeout_seconds", ToolLimits().default_timeout), network=False)
+        code, output = (
+            (0, "")
+            if cmd is None
+            else self.backend.run(
+                self.env, cmd, self.inner.get("command_timeout_seconds", ToolLimits().default_timeout), network=False
+            )
+        )
         result = self.adapter.parse_test_results(code, output, report_passes=baseline)
         result["exit_code"] = code
         if not result["passed"] and (code != 1 or not result["failed"]):
@@ -228,23 +280,29 @@ class LocalEnvironment:
     def _gate(self, work, base):
         status = self.record["status"]
         if status != "reproduced":
-            reasons = {"blocked": ", ".join(self.record["blockers"]), "setup_failed": "Workflow setup failed.",
-                       "not_reproduced": "Failure not reproduced locally."}
+            reasons = {
+                "blocked": ", ".join(self.record["blockers"]),
+                "setup_failed": "Workflow setup failed.",
+                "not_reproduced": "Failure not reproduced locally.",
+            }
             return dict(status="skipped", reason=self.clean(reasons.get(status, self.inner.get("reason", "")))[:4000])
         _, changed = worktree_patch(work, base)
         if any(self.adapter.is_dependency_file(p) for p in changed):
-            return dict(status="skipped", reason="Dependency declarations changed; the local environment is no longer reliable.")
+            return dict(
+                status="skipped", reason="Dependency declarations changed; the local environment is no longer reliable."
+            )
         with _view(work, work):
             repro = self._observe(self.repro, network=False)
             if repro["exit_code"] is None:
                 return dict(status="error", reason=repro["output"])
             if repro["exit_code"]:
                 prefix = f"Reproduction exited {repro['exit_code']}: "
-                return dict(status="fail", reason=prefix + repro["output"][-(4000 - len(prefix)):])
+                return dict(status="fail", reason=prefix + repro["output"][-(4000 - len(prefix)) :])
             selection = tuple(sorted(self.adapter.related_tests(changed, work)))
             candidate = self._tests(selection)
-        verification = dict(reproduction=dict(command=self.spec["repro_command"], exit_code=repro["exit_code"]),
-                            files=list(selection))
+        verification = dict(
+            reproduction=dict(command=self.spec["repro_command"], exit_code=repro["exit_code"]), files=list(selection)
+        )
         candidate.update(verification)
         if candidate["passed"]:
             return dict(status="pass", test_results=candidate)
@@ -254,22 +312,35 @@ class LocalEnvironment:
                 if present:
                     self.baselines[selection] = self._tests(present, baseline=True)
                 else:
-                    self.baselines[selection] = dict(status="incomplete", exit_code=None, summary="No selected baseline files.")
+                    self.baselines[selection] = dict(
+                        status="incomplete", exit_code=None, summary="No selected baseline files."
+                    )
         original = self.baselines[selection]
         unavailable = original.get("status") == "incomplete"
         if unavailable or candidate.get("status") == "incomplete":
             # Docker exec can also return a nonzero exit code when the container is unavailable.
             probe = self._observe(":", network=False)
             if probe["exit_code"] != 0:
-                return dict(status="error", reason=f"Container check failed (exit {probe['exit_code']}).\n{probe['output']}")
-            detail = ("Related tests were unavailable on the local baseline and excluded. The reproduction command passed."
-                      if unavailable else "The candidate could not complete related tests that ran on the baseline.")
-            runs = [dict(name=name, exit_code=r["exit_code"], output=self.clean(r["summary"])[-1500:])
-                    for name, r in (("candidate", candidate), ("baseline", original))]
+                return dict(
+                    status="error", reason=f"Container check failed (exit {probe['exit_code']}).\n{probe['output']}"
+                )
+            detail = (
+                "Related tests were unavailable on the local baseline and excluded. The reproduction command passed."
+                if unavailable
+                else "The candidate could not complete related tests that ran on the baseline."
+            )
+            runs = [
+                dict(name=name, exit_code=r["exit_code"], output=self.clean(r["summary"])[-1500:])
+                for name, r in (("candidate", candidate), ("baseline", original))
+            ]
             diagnostics = "\n".join(f"{r['name']} exit {r['exit_code']}: {r['output']}" for r in runs)
-            return dict(status="pass" if unavailable else "fail", reason=f"{detail}\n{diagnostics}",
-                        test_results=dict(status="skipped" if unavailable else "incomplete", detail=detail, results=runs,
-                                          **verification))
+            return dict(
+                status="pass" if unavailable else "fail",
+                reason=f"{detail}\n{diagnostics}",
+                test_results=dict(
+                    status="skipped" if unavailable else "incomplete", detail=detail, results=runs, **verification
+                ),
+            )
         failed = set(candidate["failed"])
         candidate["already_failed"] = sorted(failed.intersection(original["failed"]))
         regressions = sorted(failed.intersection(original["passed_ids"]).difference(candidate["already_failed"]))

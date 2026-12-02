@@ -10,8 +10,14 @@ UNKNOWN, _TRUTHY, _FALSY = object(), object(), object()
 _UNRESOLVED = (UNKNOWN, _TRUTHY, _FALSY)
 _NUMBER = r"-?(?:0[xX][0-9a-fA-F]+|(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
 _TOKEN = re.compile(r"'(?:[^']|'')*'|" + _NUMBER + r"|[a-zA-Z_][\w-]*|&&|\|\||==|!=|<=|>=|[<>!.,()[\]]|\S")
-_COMPARE = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
-            ">": operator.gt, ">=": operator.ge}
+_COMPARE = {
+    "==": operator.eq,
+    "!=": operator.ne,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+}
 _LEVEL = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 4, "<=": 4, ">": 4, ">=": 4}
 
 
@@ -67,8 +73,11 @@ def _compare(op, left, right):
     if left in _UNRESOLVED or right in _UNRESOLVED:
         return UNKNOWN
     if isinstance(left, DisplayValue) or isinstance(right, DisplayValue):
-        options = {_compare(op, a, b) for a in (left.alternatives() if isinstance(left, DisplayValue) else (left,))
-                   for b in (right.alternatives() if isinstance(right, DisplayValue) else (right,))}
+        options = {
+            _compare(op, a, b)
+            for a in (left.alternatives() if isinstance(left, DisplayValue) else (left,))
+            for b in (right.alternatives() if isinstance(right, DisplayValue) else (right,))
+        }
         return options.pop() if len(options) == 1 else UNKNOWN
     if isinstance(left, str) and isinstance(right, str):
         return _COMPARE[op](left.casefold(), right.casefold())

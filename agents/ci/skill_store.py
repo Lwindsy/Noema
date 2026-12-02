@@ -112,11 +112,19 @@ class SkillStore:
             raise ValueError("Skill changed during maintenance")
         if fields.keys() - {"description", "body", "forbidden", "verify", "provenance"}:
             raise TypeError("Only skill content and provenance can be revised")
-        return replace(skill, status=skill.status if status is None else status,
-                       stats=skill.stats | (stats or {}), **fields)
+        return replace(
+            skill, status=skill.status if status is None else status, stats=skill.stats | (stats or {}), **fields
+        )
 
-    def update(self, name: str, *, status: str | None = None, stats: dict[str, int] | None = None,
-               expected: Skill | None = None, **fields) -> Skill:
+    def update(
+        self,
+        name: str,
+        *,
+        status: str | None = None,
+        stats: dict[str, int] | None = None,
+        expected: Skill | None = None,
+        **fields,
+    ) -> Skill:
         """Revise content, provenance, status or individual counters."""
         with directory_lock(self._inside(".store.lock")):
             return self._save(self._revision(self.get(name), fields, expected=expected, status=status, stats=stats))
@@ -124,12 +132,30 @@ class SkillStore:
     def visible(self, repo: str, before: str) -> list[Skill]:
         boundary = _instant(before)
         repository(repo)
-        return [s for s in self.list_all() if s.status != "retired" and _instant(s.available_from) < boundary
-                and (s.repo.casefold() == repo.casefold() or
-                     self.layered and s.scope == "global" and _instant(s.global_from) < boundary)]
+        return [
+            s
+            for s in self.list_all()
+            if s.status != "retired"
+            and _instant(s.available_from) < boundary
+            and (
+                s.repo.casefold() == repo.casefold()
+                or self.layered
+                and s.scope == "global"
+                and _instant(s.global_from) < boundary
+            )
+        ]
 
-    def record_helped(self, name: str, repo: str, at: str, *, expected: Skill | None = None,
-                      status: str | None = None, stats: dict[str, int] | None = None, **fields) -> Skill:
+    def record_helped(
+        self,
+        name: str,
+        repo: str,
+        at: str,
+        *,
+        expected: Skill | None = None,
+        status: str | None = None,
+        stats: dict[str, int] | None = None,
+        **fields,
+    ) -> Skill:
         """Publish the revision, independent evidence and first promotion in one replacement."""
         _instant(at)
         with directory_lock(self._inside(".store.lock")):

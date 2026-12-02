@@ -296,9 +296,7 @@ def test_reference_commit_arms_and_isolation(integration, tmp_path, monkeypatch,
     if reference == "commit":
         monkeypatch.setattr(pilot, "_read_patch", lambda *a: pytest.fail("unexpected patch read"))
     if bad_patch:
-        (args["import_dir"] / "oracle/demo.json").write_text(
-            json.dumps({"diff": PATCH.replace("-before", "-absent")})
-        )
+        (args["import_dir"] / "oracle/demo.json").write_text(json.dumps({"diff": PATCH.replace("-before", "-absent")}))
     args.update(reference=reference, with_baseline=True)
     outer = pilot.run_outer_loop
     calls = []
@@ -358,9 +356,7 @@ def test_preflight_both_compares_only_outside_workflows(integration, tmp_path, s
     (row,) = rows(out)
     assert row["commit_available"] and row["commit_touches_workflows"] and row["commit_file_count"] == 4
     assert row["arms"] == {"patch": {"verdict": "ok"}, "commit": {"verdict": "ok"}}
-    assert row["outside_workflows_equal"] is same and row["outside_workflows_file_count"] == (
-        0 if same else 3
-    )
+    assert row["outside_workflows_equal"] is same and row["outside_workflows_file_count"] == (0 if same else 3)
     assert "only-in-commit" not in out.read_text() and not list(args["workspace_root"].iterdir())
 
 
@@ -373,9 +369,7 @@ def test_reference_unavailable_is_environmental(integration, tmp_path, monkeypat
     assert row["verdict"] == "reference_unavailable" and row["commit_available"] is False
     assert pilot.summarize(out)["adjusted"]["total"] == 0
     (pre,) = rows(
-        pilot.preflight(
-            ["demo"], args["import_dir"], args["workspace_root"], tmp_path / "pre", reference="commit"
-        )
+        pilot.preflight(["demo"], args["import_dir"], args["workspace_root"], tmp_path / "pre", reference="commit")
     )
     assert pre["status"] == row["verdict"] and pre["commit_file_count"] is None
 
@@ -383,9 +377,7 @@ def test_reference_unavailable_is_environmental(integration, tmp_path, monkeypat
 def test_apply_failed_never_pushes_even_with_baseline(integration, monkeypatch):
     args, _, task = integration
     patch = PATCH.replace("-before", "-unmatched synthetic context")
-    (args["import_dir"] / "oracle" / (task.id + ".json")).write_text(
-        json.dumps({"diff": patch}), encoding="utf-8"
-    )
+    (args["import_dir"] / "oracle" / (task.id + ".json")).write_text(json.dumps({"diff": patch}), encoding="utf-8")
     monkeypatch.setattr(pilot, "run_outer_loop", lambda *a, **k: pytest.fail("apply failed before push"))
     path = pilot.run_pilot(**args, with_baseline=True)
     (outcome,) = rows(path)
@@ -526,29 +518,23 @@ def test_summary_confidence_latency_latest_rows_and_empty(tmp_path):
         ),
     ]
     path.write_text(
-        "".join(
-            json.dumps(dict(r, repo="sample/project", push_started="2025-01-01T00:00:00Z")) + "\n"
-            for r in data
-        ),
+        "".join(json.dumps(dict(r, repo="sample/project", push_started="2025-01-01T00:00:00Z")) + "\n" for r in data),
         encoding="utf-8",
     )
     s = pilot.summarize(path)
     assert s["sample_size"] == 4 and sum(s["verdicts"].values()) == 4 and s["deepened"] == 1
-    assert s["overall"]["rate"] == 0.25 and s["overall"]["wilson95"] == pytest.approx(
-        [0.045587, 0.699358], abs=1e-6
-    )
-    assert s["adjusted"]["rate"] == 0.5 and s["adjusted"]["wilson95"] == pytest.approx(
-        [0.094531, 0.905469], abs=1e-6
-    )
+    assert s["overall"]["rate"] == 0.25 and s["overall"]["wilson95"] == pytest.approx([0.045587, 0.699358], abs=1e-6)
+    assert s["adjusted"]["rate"] == 0.5 and s["adjusted"]["wilson95"] == pytest.approx([0.094531, 0.905469], abs=1e-6)
     assert s["latency"] == dict(median=16, p90=20, maximum=20, first_check_median=5)
     assert s["effective"] == 1 and len(s["baseline_pairs"]) == 2
 
 
 def test_evaluation_answer_directory_isolated_in_source():
     modules = Path(pilot.__file__).parent.rglob("*.py")
-    assert sorted(
-        p.name for p in modules if re.search(r"\boracle\b", p.read_text(encoding="utf-8"), re.I)
-    ) == ["crb_import.py", "pilot.py"]
+    assert sorted(p.name for p in modules if re.search(r"\boracle\b", p.read_text(encoding="utf-8"), re.I)) == [
+        "crb_import.py",
+        "pilot.py",
+    ]
     directory = Path(pilot.__file__).parent
     for path in directory.rglob("*.py"):
         relative = path.relative_to(directory).as_posix()
@@ -625,10 +611,7 @@ def test_batch_lock_released_after_exception(tmp_path):
 
 
 def added_file(name):
-    return (
-        f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n"
-        f"@@ -0,0 +1 @@\n+{FIXED}\n"
-    )
+    return f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{FIXED}\n"
 
 
 @pytest.mark.parametrize(
@@ -639,9 +622,7 @@ def added_file(name):
         (["src/private-patch.py", ".github/workflows-backup/private.yml"], False),
     ],
 )
-def test_preflight_check_only_and_run_agree_on_patch_scope(
-    integration, tmp_path, monkeypatch, capsys, names, touches
-):
+def test_preflight_check_only_and_run_agree_on_patch_scope(integration, tmp_path, monkeypatch, capsys, names, touches):
     args, _, task = integration
     root = args["import_dir"]
     (root / "oracle" / (task.id + ".json")).write_text(
@@ -712,9 +693,7 @@ def test_preflight_failure_privacy_and_resume(tmp_path, monkeypatch, capsys):
     name = "private-source-name.py"
     patch = PATCH.replace("a/item", "a/" + name).replace("b/item", "b/" + name)
     for t in tasks:
-        (args["import_dir"] / "oracle" / (t.id + ".json")).write_text(
-            json.dumps({"diff": patch}), encoding="utf-8"
-        )
+        (args["import_dir"] / "oracle" / (t.id + ".json")).write_text(json.dumps({"diff": patch}), encoding="utf-8")
     (args["import_dir"] / "workflows/workflow.yml").write_text("jobs: {}\n", encoding="utf-8")
 
     def checkout(t, path, *, timeout):
@@ -756,9 +735,7 @@ def test_preflight_failure_privacy_and_resume(tmp_path, monkeypatch, capsys):
     assert data["fidelity"]["reasons"] == [dict(kind="symlinks", example_count=1)]
     assert data["workflow"]["status"] == "error" and data["workflow"]["workflow_rewritable"] is False
     assert all(
-        r["reference_file_count"] == 1
-        and r["reference_touches_workflows"] is False
-        and r["checkout_seconds"] >= 0
+        r["reference_file_count"] == 1 and r["reference_touches_workflows"] is False and r["checkout_seconds"] >= 0
         for r in data.values()
     )
     public = out.read_text() + capsys.readouterr().out
@@ -859,10 +836,7 @@ def test_job_report_effective_rates_and_mapping(tmp_path):
     tasks = tmp_path / "dev.jsonl"
     write_tasks(
         tasks,
-        [
-            replace(record(k), failed_jobs=[dict(job_name=n, steps=["lint"]) for n in (old, "build")])
-            for k in task_ids
-        ],
+        [replace(record(k), failed_jobs=[dict(job_name=n, steps=["lint"]) for n in (old, "build")]) for k in task_ids],
     )
 
     def job(name, step=None):
@@ -900,10 +874,7 @@ def test_job_report_effective_rates_and_mapping(tmp_path):
                 file=stream,
             )
     dest = tmp_path / "report"
-    assert (
-        cli.main(["pilot", "report", "--tasks", str(tasks), "--results", str(result), "--out", str(dest)])
-        == 0
-    )
+    assert cli.main(["pilot", "report", "--tasks", str(tasks), "--results", str(result), "--out", str(dest)]) == 0
     data = json.loads((dest / "summary.json").read_text(encoding="utf-8"))
     assert data["baseline_job_counts"] == {"reproduced": 5, "fails_elsewhere": 1, "passes": 1, "missing": 1}
     assert data["runner_label_tasks"] == {"ubuntu-24.04": 4}
@@ -942,9 +913,7 @@ def test_legacy_baseline_row_without_job_metadata(tmp_path):
     manifest = tmp_path / "dev.jsonl"
     write_tasks(manifest, [task])
     results = tmp_path / "results.jsonl"
-    row = dict(
-        task_id=task.id, repo=task.repo, verdict="passed", with_baseline=True, baseline=dict(verdict="failed")
-    )
+    row = dict(task_id=task.id, repo=task.repo, verdict="passed", with_baseline=True, baseline=dict(verdict="failed"))
     results.write_text(json.dumps(row) + "\n", encoding="utf-8")
     summary = pilot.summarize(results, manifest)
     assert summary["verdicts"]["passed"] == sum(summary["verdicts"].values()) == 1
@@ -1057,9 +1026,7 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
                 {},
                 {
                     "workflow_runs": [
-                        dict(
-                            id=1, status="completed", conclusion="success", updated_at="2024-01-01T00:05:00Z"
-                        )
+                        dict(id=1, status="completed", conclusion="success", updated_at="2024-01-01T00:05:00Z")
                     ]
                 },
             )
@@ -1067,11 +1034,7 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
             return (
                 200,
                 {},
-                {
-                    "jobs": [
-                        dict(name="check", status="completed", conclusion="success", labels=["ubuntu-24.04"])
-                    ]
-                },
+                {"jobs": [dict(name="check", status="completed", conclusion="success", labels=["ubuntu-24.04"])]},
             )
         return (
             200,
@@ -1087,9 +1050,7 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
             },
         )
 
-    monkeypatch.setattr(
-        outer_loop, "GitHubAPI", lambda token, **kw: GitHubAPI(token, exchange=exchange, **kw)
-    )
+    monkeypatch.setattr(outer_loop, "GitHubAPI", lambda token, **kw: GitHubAPI(token, exchange=exchange, **kw))
     path = tmp_path / "results.jsonl"
     primary = dict(
         verdict="timeout",
@@ -1103,9 +1064,7 @@ def test_reattach_observes_published_arms_only(tmp_path, monkeypatch, legacy):
     row = dict(primary, task_id="id", repo="up/demo", attempt="original", baseline=base)
     if not legacy:
         row["arms"] = dict(commit=primary, patch=dict(verdict="apply_failed"), baseline=base)
-    path.write_text(
-        json.dumps(dict(row, attempt="superseded")) + "\n" + json.dumps(row) + "\n", encoding="utf-8"
-    )
+    path.write_text(json.dumps(dict(row, attempt="superseded")) + "\n" + json.dumps(row) + "\n", encoding="utf-8")
     cmd = [
         "pilot",
         "reattach",

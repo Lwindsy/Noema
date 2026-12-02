@@ -24,7 +24,7 @@ def validate_openai(messages: list[dict]) -> str | None:
         if m.get("role") == "assistant" and m.get("tool_calls"):
             wanted = [tc["id"] for tc in m["tool_calls"]]
             got = []
-            for nxt in messages[i + 1:]:
+            for nxt in messages[i + 1 :]:
                 if nxt.get("role") != "tool":
                     break
                 got.append(nxt.get("tool_call_id"))
@@ -131,12 +131,19 @@ class MockLLM:
             def _openai(self, req: dict) -> None:
                 if not req.get("stream"):
                     mock.side_queries += 1
-                    return self._json(200, {
-                        "id": "s", "object": "chat.completion", "created": 0, "model": "mock",
-                        "choices": [{"index": 0, "finish_reason": "stop",
-                                     "message": {"role": "assistant", "content": "[]"}}],
-                        "usage": {"prompt_tokens": 7777, "completion_tokens": 333, "total_tokens": 8110},
-                    })
+                    return self._json(
+                        200,
+                        {
+                            "id": "s",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "mock",
+                            "choices": [
+                                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "[]"}}
+                            ],
+                            "usage": {"prompt_tokens": 7777, "completion_tokens": 333, "total_tokens": 8110},
+                        },
+                    )
                 err = validate_openai(req["messages"])
                 if err:
                     mock.protocol_errors.append(err)
@@ -151,77 +158,154 @@ class MockLLM:
                 calls = turn.get("tool_calls") or []
                 if calls:
                     delta["tool_calls"] = [
-                        {"index": i, "id": f"call_{n}_{i}", "type": "function",
-                         "function": {"name": name, "arguments": json.dumps(args)}}
+                        {
+                            "index": i,
+                            "id": f"call_{n}_{i}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        }
                         for i, (name, args) in enumerate(calls)
                     ]
                 tokens = turn.get("input_tokens", 100)
                 base = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "mock"}
-                self._sse([
-                    (None, {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}),
-                    (None, {**base, "choices": [{"index": 0, "delta": {},
-                                                 "finish_reason": "tool_calls" if calls else "stop"}]}),
-                    (None, {**base, "choices": [],
-                            "usage": {"prompt_tokens": tokens, "completion_tokens": 10,
-                                      "total_tokens": tokens + 10,
-                                      "prompt_tokens_details": {"cached_tokens": turn.get("cache_read", 0)}}}),
-                    (None, "[DONE]"),
-                ])
+                self._sse(
+                    [
+                        (None, {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}),
+                        (
+                            None,
+                            {
+                                **base,
+                                "choices": [
+                                    {"index": 0, "delta": {}, "finish_reason": "tool_calls" if calls else "stop"}
+                                ],
+                            },
+                        ),
+                        (
+                            None,
+                            {
+                                **base,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": tokens,
+                                    "completion_tokens": 10,
+                                    "total_tokens": tokens + 10,
+                                    "prompt_tokens_details": {"cached_tokens": turn.get("cache_read", 0)},
+                                },
+                            },
+                        ),
+                        (None, "[DONE]"),
+                    ]
+                )
 
             # ---------------- Anthropic ---------------- #
             def _anthropic(self, req: dict) -> None:
                 if not req.get("stream"):
                     mock.side_queries += 1
-                    return self._json(200, {
-                        "id": "msg_s", "type": "message", "role": "assistant", "model": "mock",
-                        "content": [{"type": "text", "text": "[]"}], "stop_reason": "end_turn",
-                        "stop_sequence": None, "usage": {"input_tokens": 7777, "output_tokens": 333},
-                    })
+                    return self._json(
+                        200,
+                        {
+                            "id": "msg_s",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "mock",
+                            "content": [{"type": "text", "text": "[]"}],
+                            "stop_reason": "end_turn",
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": 7777, "output_tokens": 333},
+                        },
+                    )
                 err = validate_anthropic(req["messages"])
                 if err:
                     mock.protocol_errors.append(err)
-                    return self._json(400, {"type": "error",
-                                            "error": {"type": "invalid_request_error", "message": err}})
+                    return self._json(
+                        400, {"type": "error", "error": {"type": "invalid_request_error", "message": err}}
+                    )
                 with mock._lock:
                     mock.requests.append(req)
                 turn = mock._next_turn(req)
                 n = len(mock.requests)
                 tokens = turn.get("input_tokens", 100)
-                events: list[tuple[str | None, dict | str]] = [("message_start", {
-                    "type": "message_start",
-                    "message": {"id": f"msg_{n}", "type": "message", "role": "assistant", "model": "mock",
-                                "content": [], "stop_reason": None, "stop_sequence": None,
-                                "usage": {"input_tokens": tokens, "output_tokens": 1,
-                                          "cache_read_input_tokens": turn.get("cache_read", 0),
-                                          "cache_creation_input_tokens": turn.get("cache_write", 0)}},
-                })]
+                events: list[tuple[str | None, dict | str]] = [
+                    (
+                        "message_start",
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": f"msg_{n}",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "mock",
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {
+                                    "input_tokens": tokens,
+                                    "output_tokens": 1,
+                                    "cache_read_input_tokens": turn.get("cache_read", 0),
+                                    "cache_creation_input_tokens": turn.get("cache_write", 0),
+                                },
+                            },
+                        },
+                    )
+                ]
                 idx = 0
                 if turn.get("text"):
                     events += [
-                        ("content_block_start", {"type": "content_block_start", "index": idx,
-                                                 "content_block": {"type": "text", "text": ""}}),
-                        ("content_block_delta", {"type": "content_block_delta", "index": idx,
-                                                 "delta": {"type": "text_delta", "text": turn["text"]}}),
+                        (
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": idx,
+                                "content_block": {"type": "text", "text": ""},
+                            },
+                        ),
+                        (
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "text_delta", "text": turn["text"]},
+                            },
+                        ),
                         ("content_block_stop", {"type": "content_block_stop", "index": idx}),
                     ]
                     idx += 1
                 calls = turn.get("tool_calls") or []
                 for i, (name, args) in enumerate(calls):
                     events += [
-                        ("content_block_start", {"type": "content_block_start", "index": idx,
-                                                 "content_block": {"type": "tool_use", "id": f"toolu_{n}_{i}",
-                                                                   "name": name, "input": {}}}),
-                        ("content_block_delta", {"type": "content_block_delta", "index": idx,
-                                                 "delta": {"type": "input_json_delta",
-                                                           "partial_json": json.dumps(args)}}),
+                        (
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": f"toolu_{n}_{i}",
+                                    "name": name,
+                                    "input": {},
+                                },
+                            },
+                        ),
+                        (
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(args)},
+                            },
+                        ),
                         ("content_block_stop", {"type": "content_block_stop", "index": idx}),
                     ]
                     idx += 1
                 events += [
-                    ("message_delta", {"type": "message_delta",
-                                       "delta": {"stop_reason": "tool_use" if calls else "end_turn",
-                                                 "stop_sequence": None},
-                                       "usage": {"output_tokens": 10}}),
+                    (
+                        "message_delta",
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None},
+                            "usage": {"output_tokens": 10},
+                        },
+                    ),
                     ("message_stop", {"type": "message_stop"}),
                 ]
                 self._sse(events)

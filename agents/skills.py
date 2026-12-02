@@ -44,7 +44,7 @@ _cached_skills: list[SkillDefinition] | None = None
 
 
 # Resolve the named skill's prompt and execution constraints, recording an explicit invocation event.
-def execute_skill(skill_name:str, args:object)-> dict | None:
+def execute_skill(skill_name: str, args: object) -> dict | None:
     # Skill tool entry: find a skill by name and return its resolved prompt and execution configuration.
     skill = get_skill_by_name(skill_name)
     if not skill:
@@ -66,10 +66,10 @@ def execute_skill(skill_name:str, args:object)-> dict | None:
     }
 
 
-
 # Substitute user arguments and skill-directory placeholders while preserving the rest of the template.
 def resolve_skill_prompt(skill: SkillDefinition, args: object) -> str:
     import re
+
     prompt = skill.prompt_template
     # SKILL.md content can reference user arguments with $ARGUMENTS or ${ARGUMENTS}.
     prompt = re.sub(r"\$ARGUMENTS|\$\{ARGUMENTS\}", str(args or ""), prompt)
@@ -77,13 +77,15 @@ def resolve_skill_prompt(skill: SkillDefinition, args: object) -> str:
     prompt = prompt.replace("${CLAUDE_SKILL_DIR}", skill.skill_dir)
     return prompt
 
+
 # Look up the parsed name exactly using the discovery cache instead of rereading disk.
-def get_skill_by_name(skill_name:str)->SkillDefinition | None:
+def get_skill_by_name(skill_name: str) -> SkillDefinition | None:
     # Find a skill by its frontmatter name, falling back to its directory name.
     for s in discover_skills():
         if s.name == skill_name:
             return s
     return None
+
 
 # Load user skills before project skills, retain user versions on collision, and cache results in-process.
 def discover_skills() -> list[SkillDefinition]:
@@ -91,7 +93,7 @@ def discover_skills() -> list[SkillDefinition]:
     if _cached_skills is not None:
         return _cached_skills
 
-    skills: dict[str,SkillDefinition] = {}
+    skills: dict[str, SkillDefinition] = {}
     # Highest priority: user skills at ~/.noema/skills/<name>/SKILL.md.
     user_dir = Path.home() / ".noema" / "skills"
     _load_skills_from_dir(user_dir, "user", skills)
@@ -102,8 +104,11 @@ def discover_skills() -> list[SkillDefinition]:
     _cached_skills = list(skills.values())
     return _cached_skills
 
+
 # Recognize only SKILL.md in child directories; overwrite determines whether same-name definitions can be replaced.
-def _load_skills_from_dir( base_dir: Path, source: str, skills:dict[str, SkillDefinition], overwrite: bool = True) -> None:
+def _load_skills_from_dir(
+    base_dir: Path, source: str, skills: dict[str, SkillDefinition], overwrite: bool = True
+) -> None:
     # Load directory-based skills, not individual files such as .noema/skills/foo.md.
     if not base_dir.is_dir():
         return
@@ -111,7 +116,7 @@ def _load_skills_from_dir( base_dir: Path, source: str, skills:dict[str, SkillDe
         if not entry.is_dir():
             continue
         # The filename must be SKILL.md with matching case.
-        skill_file = entry/  "SKILL.md"
+        skill_file = entry / "SKILL.md"
         if not skill_file.exists():
             continue
         skill = _parse_skill_file(skill_file, source, str(entry))
@@ -120,6 +125,7 @@ def _load_skills_from_dir( base_dir: Path, source: str, skills:dict[str, SkillDe
             if not overwrite and skill.name in skills:
                 continue
             skills[skill.name] = skill
+
 
 # Convert simple frontmatter into runtime configuration; return None on failure so one bad skill does not block discovery.
 def _parse_skill_file(file_path: Path, source: str, skill_dir: str) -> SkillDefinition:
@@ -186,7 +192,9 @@ def build_skill_descriptions() -> str:
 
     if auto_only:
         lines.append("Auto-invocable skills:")
-        lines.append("When the user's request matches a skill's When to use, call the `skill` tool with that skill name before continuing. Do not ask the user to invoke it manually.")
+        lines.append(
+            "When the user's request matches a skill's When to use, call the `skill` tool with that skill name before continuing. Do not ask the user to invoke it manually."
+        )
         for s in auto_only:
             lines.append(f"- **{s.name}**: {s.description}")
             if s.when_to_use:
@@ -196,9 +204,15 @@ def build_skill_descriptions() -> str:
     lines.append("To invoke a skill programmatically, use the `skill` tool with the skill name and optional arguments.")
     lines.append("")
     lines.append("# Skill Evolution")
-    lines.append("Noema has an online skill evolution loop after each assistant response. Do not create or evolve skills during normal task execution unless the user explicitly asks for manual skill maintenance.")
-    lines.append("If manual maintenance is explicitly requested, call `skill_evolve` only for durable reusable feedback on an existing skill, and call `skill_create` only when no suitable existing skill exists.")
-    lines.append("Never create or evolve skills from one-off task content, private secrets, temporary project facts, or assistant-only guesses.")
+    lines.append(
+        "Noema has an online skill evolution loop after each assistant response. Do not create or evolve skills during normal task execution unless the user explicitly asks for manual skill maintenance."
+    )
+    lines.append(
+        "If manual maintenance is explicitly requested, call `skill_evolve` only for durable reusable feedback on an existing skill, and call `skill_create` only when no suitable existing skill exists."
+    )
+    lines.append(
+        "Never create or evolve skills from one-off task content, private secrets, temporary project facts, or assistant-only guesses."
+    )
     return "\n".join(lines)
 
 

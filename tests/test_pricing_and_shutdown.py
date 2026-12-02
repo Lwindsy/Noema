@@ -23,25 +23,31 @@ def test_haiku_one_liner_costs_fractions_of_a_cent():
     assert known and cost == pytest.approx(0.0015162)
 
 
-@pytest.mark.parametrize("model, expected", [
-    ("claude-sonnet-4-20250514", (3, 15)),
-    ("claude-opus-4-20250514", (15, 75)),
-    ("claude-opus-4-1-20250805", (15, 75)),
-    ("claude-opus-4-6", (5, 25)),
-    ("claude-sonnet-5-5", (2, 10)),
-    ("claude-sonnet-5", (2, 10)),
-    ("claude-haiku-5-5", (0.10, 0.50)),
-])
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("claude-sonnet-4-20250514", (3, 15)),
+        ("claude-opus-4-20250514", (15, 75)),
+        ("claude-opus-4-1-20250805", (15, 75)),
+        ("claude-opus-4-6", (5, 25)),
+        ("claude-sonnet-5-5", (2, 10)),
+        ("claude-sonnet-5", (2, 10)),
+        ("claude-haiku-5-5", (0.10, 0.50)),
+    ],
+)
 def test_price_lookup_uses_longest_prefix(model, expected):
     price, known = price_for(model)
     assert known and (price.input, price.output) == expected
 
 
-@pytest.mark.parametrize("model, snapshot, expected", [
-    ("gpt-5-nano", "2025-08-07", Price(0.05, 0.40, 0.1, 1.0)),
-    ("gpt-4o-mini", "2024-07-18", Price(0.15, 0.60, 0.5, 1.0)),
-    ("gpt-5.4-nano", "2026-03-17", Price(0.20, 1.25, 0.1, 1.0)),
-])
+@pytest.mark.parametrize(
+    "model, snapshot, expected",
+    [
+        ("gpt-5-nano", "2025-08-07", Price(0.05, 0.40, 0.1, 1.0)),
+        ("gpt-4o-mini", "2024-07-18", Price(0.15, 0.60, 0.5, 1.0)),
+        ("gpt-5.4-nano", "2026-03-17", Price(0.20, 1.25, 0.1, 1.0)),
+    ],
+)
 def test_candidate_prices_match_alias_and_snapshot(model, snapshot, expected):
     assert price_for(model) == (expected, True)
     assert price_for(f"{model}-{snapshot}") == (expected, True)

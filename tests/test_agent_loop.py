@@ -37,12 +37,19 @@ def _tool_results(protocol: str, request: dict) -> dict[str, str]:
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_multiple_tool_calls_in_one_turn_are_each_answered_once(env, protocol):
-    agent, mock = env(protocol, [
-        {"tool_calls": [("read_file", {"file_path": "a.txt"}),
-                        ("read_file", {"file_path": "b.txt"}),
-                        ("run_shell", {"command": "echo shell-ok"})]},
-        {"text": "all done"},
-    ])
+    agent, mock = env(
+        protocol,
+        [
+            {
+                "tool_calls": [
+                    ("read_file", {"file_path": "a.txt"}),
+                    ("read_file", {"file_path": "b.txt"}),
+                    ("run_shell", {"command": "echo shell-ok"}),
+                ]
+            },
+            {"text": "all done"},
+        ],
+    )
     _chat(agent, "read both files")
     assert mock.protocol_errors == []
     results = _tool_results(protocol, mock.requests[1])
@@ -53,10 +60,14 @@ def test_multiple_tool_calls_in_one_turn_are_each_answered_once(env, protocol):
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_denied_tool_still_gets_a_result(env, protocol):
-    agent, mock = env(protocol, [
-        {"tool_calls": [("run_shell", {"command": "echo hi"})]},
-        {"text": "ok"},
-    ], permission_mode="plan")
+    agent, mock = env(
+        protocol,
+        [
+            {"tool_calls": [("run_shell", {"command": "echo hi"})]},
+            {"text": "ok"},
+        ],
+        permission_mode="plan",
+    )
     _chat(agent, "try the shell")
     assert mock.protocol_errors == []
     (content,) = _tool_results(protocol, mock.requests[1]).values()
@@ -65,10 +76,14 @@ def test_denied_tool_still_gets_a_result(env, protocol):
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_turn_budget_leaves_history_valid_for_next_message(env, protocol):
-    agent, mock = env(protocol, [
-        {"tool_calls": [("run_shell", {"command": "echo 1"}), ("read_file", {"file_path": "a.txt"})]},
-        {"text": "resumed fine"},
-    ], max_turns=1)
+    agent, mock = env(
+        protocol,
+        [
+            {"tool_calls": [("run_shell", {"command": "echo 1"}), ("read_file", {"file_path": "a.txt"})]},
+            {"text": "resumed fine"},
+        ],
+        max_turns=1,
+    )
     _chat(agent, "first", "second")
     assert mock.protocol_errors == []
     assert len(mock.requests) == 2
@@ -78,10 +93,13 @@ def test_turn_budget_leaves_history_valid_for_next_message(env, protocol):
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_tool_exception_is_reported_not_raised(env, protocol):
-    agent, mock = env(protocol, [
-        {"tool_calls": [("read_file", {"file_path": "a.txt"}), ("read_file", {"file_path": "b.txt"})]},
-        {"text": "handled"},
-    ])
+    agent, mock = env(
+        protocol,
+        [
+            {"tool_calls": [("read_file", {"file_path": "a.txt"}), ("read_file", {"file_path": "b.txt"})]},
+            {"text": "handled"},
+        ],
+    )
     original = agent._execute_tool_call
 
     async def flaky(name, inp):
@@ -99,11 +117,14 @@ def test_tool_exception_is_reported_not_raised(env, protocol):
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_compact_context_tool_folds_history(env, protocol, monkeypatch):
     monkeypatch.setenv("NOEMA_FOLD_MIN_UTILIZATION", "0")  # test the fold mechanics, not the gate
-    agent, mock = env(protocol, [
-        {"tool_calls": [("run_shell", {"command": "echo step1"})]},
-        {"tool_calls": [("compact_context", {"reason": "test"})]},
-        {"text": "continuing after fold"},
-    ])
+    agent, mock = env(
+        protocol,
+        [
+            {"tool_calls": [("run_shell", {"command": "echo step1"})]},
+            {"tool_calls": [("compact_context", {"reason": "test"})]},
+            {"text": "continuing after fold"},
+        ],
+    )
     _chat(agent, "do a long task")
     assert mock.protocol_errors == []
     assert agent._fold_count == 1
@@ -116,11 +137,14 @@ def test_compact_context_tool_folds_history(env, protocol, monkeypatch):
 def test_side_query_tokens_are_counted(env, protocol, monkeypatch):
     monkeypatch.setenv("NOEMA_FOLD_MIN_UTILIZATION", "0")  # test the fold mechanics, not the gate
     # Folding calls a side query (mock usage: 7777 in / 333 out); it is billed, so it must count.
-    agent, mock = env(protocol, [
-        {"tool_calls": [("run_shell", {"command": "echo step1"})], "input_tokens": 100},
-        {"tool_calls": [("compact_context", {"reason": "test"})], "input_tokens": 100},
-        {"text": "done", "input_tokens": 100},
-    ])
+    agent, mock = env(
+        protocol,
+        [
+            {"tool_calls": [("run_shell", {"command": "echo step1"})], "input_tokens": 100},
+            {"tool_calls": [("compact_context", {"reason": "test"})], "input_tokens": 100},
+            {"text": "done", "input_tokens": 100},
+        ],
+    )
     _chat(agent, "go")
     assert mock.side_queries >= 1
     assert agent.total_input_tokens >= 300 + 7777

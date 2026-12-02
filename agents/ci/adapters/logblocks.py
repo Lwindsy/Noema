@@ -6,9 +6,7 @@ import re
 EXIT_STATUS = re.compile(r"(?:error:\s*)?Process completed with exit code -?\d+\.?", re.I)
 HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 FAILED_HOOK = re.compile(r"^(.+?)\.{3,}\s*Failed$", re.I)
-TRACE_HEADER = re.compile(
-    r"^(?:error:\s*)?(?:(?P<notebook>[\w.]+)\s+)?Traceback \(most recent call last\):?$", re.I
-)
+TRACE_HEADER = re.compile(r"^(?:error:\s*)?(?:(?P<notebook>[\w.]+)\s+)?Traceback \(most recent call last\):?$", re.I)
 _EXCEPTION_LINE = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Z]\w*)(?::.*)?$")
 
 

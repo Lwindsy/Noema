@@ -31,8 +31,7 @@ def test_only_trigger_is_replaced(trigger, eol):
     prefix = "\ufeff# notes\nname: Demo\n".replace("\n", eol)
     suffix = "\n# untouched\njobs:\n  unit:\n    steps:\n      - run: echo on:".replace("\n", eol)
     assert (
-        outer.rewrite_trigger(prefix + trigger.replace("\n", eol) + eol + suffix)
-        == prefix + "on: push" + eol + suffix
+        outer.rewrite_trigger(prefix + trigger.replace("\n", eol) + eol + suffix) == prefix + "on: push" + eol + suffix
     )
 
 
@@ -46,9 +45,7 @@ def check(status="completed", conclusion="success", name="job", **extra):
     return dict(status=status, conclusion=conclusion, name=name, **extra)
 
 
-@pytest.mark.parametrize(
-    "bad", ["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]
-)
+@pytest.mark.parametrize("bad", ["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"])
 def test_failure_conclusions(bad):
     rows = [check(conclusion=bad), check("queued", None)]
     assert outer.check_verdict(rows, 0) == ("failed" if bad == "failure" else None)
@@ -61,9 +58,7 @@ def test_failure_conclusions(bad):
 def test_check_verdict_no_signal_success_and_timeout():
     assert outer.check_verdict([check(), check(conclusion="skipped")], 0, workflow_runs=[check()]) == "passed"
     assert (
-        outer.check_verdict(
-            [check(conclusion="skipped"), check(conclusion="neutral")], 0, workflow_runs=[check()]
-        )
+        outer.check_verdict([check(conclusion="skipped"), check(conclusion="neutral")], 0, workflow_runs=[check()])
         == "no_signal"
     )
     assert outer.check_verdict([], 299) is None
@@ -135,9 +130,7 @@ def repos(tmp_path, monkeypatch):
     (work / ".github/workflows/shared.yml").write_bytes(b"untrusted replacement\n")
     monkeypatch.setattr(outer, "_remote_url", lambda target: remote.as_uri())
     monkeypatch.setattr(outer, "_history_url", lambda task: upstream.as_uri())
-    workflow = (
-        "name: Demo\r\non: [pull_request]\r\njobs:\r\n  main:\r\n    uses: ./.github/workflows/shared.yml\r\n"
-    )
+    workflow = "name: Demo\r\non: [pull_request]\r\njobs:\r\n  main:\r\n    uses: ./.github/workflows/shared.yml\r\n"
     return t, work, remote, workflow
 
 
@@ -167,9 +160,7 @@ class Clock:
         self.now += delay
 
 
-def run(
-    repos, exchange, run_id="one", token="synthetic-evaluator-value", workflows=None, jobs=None, **kwargs
-):
+def run(repos, exchange, run_id="one", token="synthetic-evaluator-value", workflows=None, jobs=None, **kwargs):
     t, work, _, workflow = repos
     clock = Clock()
 
@@ -259,9 +250,7 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
     assert git(remote, "show", f"{sha}:.github/workflows/shared.yml", raw=True) == git(
         remote, "show", f"{t.failed_sha}:.github/workflows/shared.yml", raw=True
     )
-    assert (
-        git(remote, "show", f"{sha}:{t.workflow_path}", raw=True) == outer.rewrite_trigger(workflow).encode()
-    )
+    assert git(remote, "show", f"{sha}:{t.workflow_path}", raw=True) == outer.rewrite_trigger(workflow).encode()
     assert "runs-on: ubuntu-24.04" in git(remote, "show", f"{sha}:.github/workflows/sub.yml")
     assert result["runner_replacements"] == 1 and result["runner_map"] == outer.DEFAULT_RUNNER_MAP
     assert encoded in pushes[0]["GIT_CONFIG_VALUE_0"]
@@ -272,16 +261,19 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
     assert not list(work.parent.glob(".noema-eval-*"))
 
 
-@pytest.mark.parametrize(("messages", "validity", "verdict", "reason"), [
-    ([None], False, "passed", None),
-    (["Connection reset", None], False, "passed", None),
-    (["Remote busy", "Remote still busy"], False, "push_rejected", "remote_rejected"),
-    (["noema: branch exists"], False, "push_rejected", "branch_exists"),
-    (["permission denied"], False, "push_rejected", "authorization"),
-    (["shallow updates not allowed"], False, "push_rejected", "shallow_history"),
-    (["Connection reset"], True, "api_error", "transport"),
-    (["Remote busy"], True, "push_rejected", "remote_rejected"),
-])
+@pytest.mark.parametrize(
+    ("messages", "validity", "verdict", "reason"),
+    [
+        ([None], False, "passed", None),
+        (["Connection reset", None], False, "passed", None),
+        (["Remote busy", "Remote still busy"], False, "push_rejected", "remote_rejected"),
+        (["noema: branch exists"], False, "push_rejected", "branch_exists"),
+        (["permission denied"], False, "push_rejected", "authorization"),
+        (["shallow updates not allowed"], False, "push_rejected", "shallow_history"),
+        (["Connection reset"], True, "api_error", "transport"),
+        (["Remote busy"], True, "push_rejected", "remote_rejected"),
+    ],
+)
 def test_push_retry_record(repos, monkeypatch, messages, validity, verdict, reason):
     token = "synthetic-private-token"
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -302,8 +294,9 @@ def test_push_retry_record(repos, monkeypatch, messages, validity, verdict, reas
 
     monkeypatch.setattr(outer, "_git", fake_git)
     state = {"save_push": lambda *args: None} if validity else None
-    result = run(repos, lambda *a: (200, {}, dict(check_runs=[check()])), token=token,
-                 validity=state, deepen_on_rejection=False)
+    result = run(
+        repos, lambda *a: (200, {}, dict(check_runs=[check()])), token=token, validity=state, deepen_on_rejection=False
+    )
     assert (result["verdict"], result["reason"]) == (verdict, reason)
     assert pushes == [pushes[0]] * len(messages)
     assert result["elapsed_seconds"] == (3 if len(messages) == 2 else 0)
@@ -622,13 +615,9 @@ def test_eval_token_environment_is_separate_from_admin(repos, monkeypatch):
 
     monkeypatch.setattr(outer, "GitHubAPI", authenticate)
     with pytest.raises(ValueError, match="role"):
-        outer.run_outer_loop(
-            t, work, workflow, "eval/demo", "one", org="eval", token_env="NOEMA_CI_ADMIN_TOKEN"
-        )
+        outer.run_outer_loop(t, work, workflow, "eval/demo", "one", org="eval", token_env="NOEMA_CI_ADMIN_TOKEN")
     assert (
-        outer.run_outer_loop(t, work, workflow, "eval/demo", "one", org="eval", token_env="CUSTOM_EVALUATOR")[
-            "verdict"
-        ]
+        outer.run_outer_loop(t, work, workflow, "eval/demo", "one", org="eval", token_env="CUSTOM_EVALUATOR")["verdict"]
         == "passed"
     )
 
@@ -687,9 +676,7 @@ def test_five_hour_run_with_adaptive_polling_and_no_deadline():
             return [check("in_progress", None, id=1)]
         return [check(id=1)]
 
-    result, requests = observe_timeline(
-        runs, lambda t: [check()] if t >= 18000 else [], timeout=60, interval=30
-    )
+    result, requests = observe_timeline(runs, lambda t: [check()] if t >= 18000 else [], timeout=60, interval=30)
     times = [t for t, path in requests if "/actions/runs?" in path]
     assert result["verdict"] == "passed" and times[-1] >= 18000
     assert len(times) == result["polls"] < 200
@@ -706,9 +693,7 @@ def test_unresolved_checks_get_fresh_timeout_after_queue():
     assert (result["verdict"], result["elapsed_seconds"]) == ("timeout", 110)
 
 
-@pytest.mark.parametrize(
-    "conclusion", ["cancelled", "timed_out", "startup_failure", "stale", "action_required"]
-)
+@pytest.mark.parametrize("conclusion", ["cancelled", "timed_out", "startup_failure", "stale", "action_required"])
 def test_github_infrastructure_reason_and_failure_priority(conclusion):
     runs = lambda t: [check(conclusion=conclusion, id=1)]
     result, _ = observe_timeline(runs, lambda t: [check(conclusion=conclusion)])
@@ -723,9 +708,7 @@ def test_github_infrastructure_reason_and_failure_priority(conclusion):
 
 @pytest.mark.parametrize("gone", [[], None])
 def test_observed_run_disappears(gone):
-    result, requests = observe_timeline(
-        lambda t: [check("requested", None, id=5)] if t == 0 else gone, lambda t: []
-    )
+    result, requests = observe_timeline(lambda t: [check("requested", None, id=5)] if t == 0 else gone, lambda t: [])
     assert (result["verdict"], result["reason"]) == ("infra", "run_missing")
     assert any(path.endswith("/actions/runs/5") for _, path in requests)
 
@@ -858,9 +841,7 @@ def test_needs_workflow_barrier_and_workflow_pages(repos):
     assert result["polls"] == 2 and result["verdict"] == "failed"
     assert [r["id"] for r in result["workflow_runs"]] == [1, 2]
     assert (
-        result["actions_url"]
-        == result["workflow_runs"][1]["html_url"]
-        == "https://github.com/eval/demo/actions/runs/2"
+        result["actions_url"] == result["workflow_runs"][1]["html_url"] == "https://github.com/eval/demo/actions/runs/2"
     )
 
 
