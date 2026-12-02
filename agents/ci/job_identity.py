@@ -180,9 +180,10 @@ def _job_matches(names, parsed, *, locating=False, github=None):
     return result
 
 
-def render_value(value, matrix, env, *, runner_os=None, github=None):
+def render_value(value, matrix, env, *, runner_os=None, github=None, inputs=_UNKNOWN):
     """Substitute known values, leaving unresolved expressions available for diagnostics."""
     contexts = _contexts(matrix, env, runner_os, github)
+    contexts["inputs"] = inputs
 
     def replace(match):
         resolved = _scalar(evaluate(match[0][3:-2], contexts))
@@ -191,14 +192,16 @@ def render_value(value, matrix, env, *, runner_os=None, github=None):
     return _EXPRESSION.sub(replace, _scalar(value))
 
 
-def evaluate_condition(expression, *, matrix, env, github=None, before_failure=True):
+def evaluate_condition(expression, *, matrix, env, github=None, before_failure=True, inputs=_UNKNOWN):
     """Evaluate an archived step condition; None means the outcome depends on missing evidence."""
     if not isinstance(expression, str):
         return None if isinstance(expression, (dict, list)) else truth(expression)
     text = expression.strip()
     if _EXPRESSION.fullmatch(text):
         text = text[3:-2]
-    result = truth(evaluate(text, _contexts(matrix, env, "Linux", github), before_failure=before_failure))
+    contexts = _contexts(matrix, env, "Linux", github)
+    contexts["inputs"] = inputs
+    result = truth(evaluate(text, contexts, before_failure=before_failure))
     return None if result is _UNKNOWN else result
 
 

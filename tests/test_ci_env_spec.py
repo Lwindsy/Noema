@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from agents.ci.adapters import get_adapter
-from agents.ci.job_identity import evaluate_condition, locate_failure, render_value
+from agents.ci.job_identity import evaluate_condition, job_name_candidates, locate_failure, render_value
+from agents.ci.outer_loop import REPLAY_EVENT, rewrite_trigger
 from agents.ci.repro.docker import DEFAULT_IMAGE
 
 
@@ -466,3 +467,34 @@ def test_composite_conditions_select_the_last_executable_leaf(tmp_path):
     assert not spec["blockers"] and len(spec["setup"]) == 1
     assert spec["repro_command"] == "check " + value + " /workspace/nested"
     assert spec["repro_env"] == {"UV_PYTHON": "3.12"}
+
+
+def test_replay_push_context_guides_setup_and_preserves_composite_inputs(tmp_path):
+    composite(tmp_path, "tool", [{"if": "inputs.x == 'bound' && github.event_name == 'push'",
+                                  "run": "tool ${{ inputs.x }}"}], {"x": {}})
+    before = [{"if": "github.event_name == 'pull_request'", "run": "pr-only"},
+              {"if": "github.event_name == 'push' && github.ref_type == 'branch'",
+               "run": "push:${{ github.event.pull_request.head.sha }}:${{ github.event.inputs.x }}:"
+                      "${{ inputs.x }}:${{ github.head_ref }}:${{ github.base_ref }}"}]
+    spec = action_spec("./tool", {"x": "bound"}, before=before, repo=tmp_path)
+    assert spec["blockers"] == [] and [s["run"] for s in spec["setup"]] == ["push:::::", "tool bound"]
+    assert rewrite_trigger("on: pull_request\n") == f"on: {REPLAY_EVENT}\n"
+    assert REPLAY_EVENT == "push"
+
+
+def test_replay_push_does_not_invent_payload_or_branch_details():
+    unknown = ["github.head_ref || github.ref_name", "github.ref", "github.repository",
+               "github.repository_owner", "github.actor", "github.event.head_commit.id",
+               "github.event.before", "github.event.after", "github.event.ref"]
+    expressions = ["${{ " + item + " }}" for item in unknown]
+    command = "echo " + " ".join(expressions)
+    spec = derive(json.dumps({"jobs": {"build": {"runs-on": "ubuntu-latest",
+                                                "steps": [{"name": "Test", "run": command}]}}}))
+    assert spec["repro_command"] == command
+    assert spec["blockers"] == ["unresolved expression: " + expr for expr in expressions]
+
+
+def test_archived_job_names_do_not_assume_replay_event():
+    workflow = "jobs: {build: {name: 'Build ${{ github.event_name }}'}}"
+    names = ["Build pull_request", "Build push"]
+    assert job_name_candidates(names, workflow) == {name: [("build", "possible")] for name in names}

@@ -4,8 +4,9 @@ from pathlib import Path
 import re
 import shlex
 
-from ..actions_expression import UNKNOWN, _TOKEN, evaluate, scalar, truth
-from ..job_identity import _EXPRESSION, _contexts, _parse_workflow, evaluate_condition, render_value
+from ..actions_expression import Partial, _TOKEN
+from ..job_identity import _EXPRESSION, _parse_workflow, evaluate_condition, render_value
+from ..outer_loop import REPLAY_EVENT
 from ..repro.docker import DEFAULT_IMAGE, WORKDIR
 from .python_policy import tomllib
 
@@ -224,7 +225,9 @@ def env_spec(workflow, repo):
     job, matrix = workflow["job"], workflow["matrix"]
     root, end = workflow["workflow"], workflow["step_index"]
 
-    github = {"workspace": WORKDIR}
+    # Replay pushes a branch. Keep unobserved push payload fields unknown.
+    github = dict(workspace=WORKDIR, event_name=REPLAY_EVENT, ref_type="branch", head_ref="", base_ref="",
+                  event=Partial(pull_request=None, inputs=None))
 
     def private_secrets(expression):
         tokens = _TOKEN.findall(expression)
@@ -241,26 +244,18 @@ def env_spec(workflow, repo):
             if re.fullmatch(r"[\w-]+", key) and key.upper() != "GITHUB_TOKEN":
                 yield key
 
-    def composite_context(env, bindings):
+    def step_context(bindings):
+        if bindings is None:
+            return dict(github=github, inputs={})
         inputs, action_path = bindings
-        contexts = _contexts(matrix, env, "Linux", dict(github, action_path=action_path))
-        return dict(contexts, inputs=inputs)
+        return dict(github=dict(github, action_path=action_path), inputs=inputs)
 
     def resolve(value, env, *, version=False, bindings=None):
         if isinstance(value, dict):
             return {k: resolve(v, env, bindings=bindings) for k, v in value.items()}
         if isinstance(value, list):
             return [resolve(v, env, bindings=bindings) for v in value]
-        if bindings is None:
-            text = render_value(value, matrix, env, runner_os="Linux", github=github)
-        else:
-            contexts = composite_context(env, bindings)
-
-            def replace(match):
-                result = scalar(evaluate(match[0][3:-2], contexts))
-                return match[0] if result is UNKNOWN else result
-
-            text = _EXPRESSION.sub(replace, scalar(value))
+        text = render_value(value, matrix, env, runner_os="Linux", **step_context(bindings))
         for expression in _EXPRESSION.findall(text):
             secrets = list(private_secrets(expression))
             if secrets:
@@ -291,13 +286,7 @@ def env_spec(workflow, repo):
         scope = env | exports | inherited
         if "if" in step and not observed_failure:
             expr = step["if"]
-            if bindings is None or not isinstance(expr, str):
-                active = evaluate_condition(expr, matrix=matrix, env=scope, github=github)
-            else:
-                body = expr.strip()
-                if _EXPRESSION.fullmatch(body):
-                    body = body[3:-2]
-                active = truth(evaluate(body, composite_context(scope, bindings), before_failure=True))
+            active = evaluate_condition(expr, matrix=matrix, env=scope, **step_context(bindings))
             if active is not True:
                 if active is not False:
                     blockers.append("conditional step")
