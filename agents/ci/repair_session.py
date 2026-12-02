@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -162,6 +163,7 @@ class _RepairAgent(UnattendedAgent):
 
     def _request_messages(self, messages):
         self.session._check_limit()
+        self.session._record_injection()
         return [*super()._request_messages(messages), {"role": "user", "content": self.block}]
 
     async def _dispatch_tool_calls(self, calls, early_executions=None):
@@ -239,10 +241,22 @@ class RepairSession(ModelSession):
         self.tools, self.budget = tools, budget
         self.workspace, self.base = Path(workspace).resolve(), base
         self.skills_text = skills_text
+        self._injection_recorded = False
         self.local_environment = local_environment
         self._definitions = tools.definitions()
         self._history = self._outcome = None
         self._lock = Lock()
+
+    def _record_injection(self):
+        if self.skills_text and self.tools.skills_injected and not self._injection_recorded:
+            recorded = False
+            if self.trace_path is not None and self.trace_path.is_file():
+                with self.trace_path.open("rb") as stream:
+                    recorded = any(json.loads(line).get("event") == "skill_injection"
+                                   for line in stream if line.endswith(b"\n"))
+            if not recorded:
+                self._event("skill_injection")
+            self._injection_recorded = True
 
     def _check_limit(self):
         used = self.state.budget_used

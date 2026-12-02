@@ -44,16 +44,28 @@ def validate_config(data):
     obj = lambda x: isinstance(x, dict)
     positive = lambda x: _amount(x) and x > 0
     count = lambda x: type(x) is int and x >= 0
-    _fields(data, dict(run_name=_text, arm=lambda x: x == "no-skill", split=lambda x: x in ("dev", "test"),
+    _fields(data, dict(run_name=_text, arm=lambda x: x in ("no-skill", "repo-skill", "layered-skill"), split=lambda x: x in ("dev", "test"),
                        repair=obj, review=obj, budget=obj, total_cost_usd=_amount,
                        max_rounds=lambda x: x is None or count(x), workers=lambda x: count(x) and x > 0,
                        task_timeout_seconds=positive, triage_gate=lambda x: x in ("enforce", "record"),
                        review_gate=lambda x: x in ("enforce", "record"),
                        inner=obj, backend=obj, outer=obj),
             dict(triage=lambda x: x is None or obj(x), allow_test=lambda x: type(x) is bool, task_file=_text,
-                 learning=obj))
+                 learning=obj, skills=obj))
     if "learning" in data:
         _fields(data["learning"], dict(ci_passes=lambda x: type(x) is int and x in (1, 2)))
+    if data["arm"] == "no-skill":
+        if "skills" in data:
+            raise ValueError("The no-skill arm cannot configure skills")
+    else:
+        if data["workers"] != 1 or "learning" not in data:
+            raise ValueError("Skill arms require one worker and learning.ci_passes")
+        threshold = lambda x: count(x) and x > 0
+        _fields(data.get("skills"), dict(base_run=_text, top_k=count, max_selected=count, max_chars=count,
+                                         promote_after=threshold, retire_after=threshold,
+                                         repo_identity=lambda x: x in ("eval_repo", "task")))
+        if data["skills"]["repo_identity"] == "eval_repo" and data["outer"].get("kind") != "github":
+            raise ValueError("eval_repo identity requires an outer forks_plan")
     for role in ("repair", "review", "triage"):
         if data.get(role) is not None:
             _fields(data[role], dict(model=_text, protocol=lambda x: x in ("openai", "anthropic"),
