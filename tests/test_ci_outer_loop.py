@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+from agents.ci import job_identity
 from agents.ci import outer_loop as outer
 from agents.ci.github_api import GitHubAPI
 from agents.ci.task import Task
@@ -195,7 +196,7 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
     before = snapshot(work)
     token = "fake-private-eval-token"
     encoded = base64.b64encode(("x-access-token:" + token).encode()).decode()
-    orig = outer._git
+    orig = outer.run_git
     pushes = []
 
     def spy(directory, *args, **kwargs):
@@ -209,7 +210,7 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
                     assert token.encode() not in body and encoded.encode() not in body
         return orig(directory, *args, **kwargs)
 
-    monkeypatch.setattr(outer, "_git", spy)
+    monkeypatch.setattr(outer, "run_git", spy)
     pages = []
 
     def exchange(method, path, payload, credential, timeout):
@@ -252,7 +253,7 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
     )
     assert git(remote, "show", f"{sha}:{t.workflow_path}", raw=True) == outer.rewrite_trigger(workflow).encode()
     assert "runs-on: ubuntu-24.04" in git(remote, "show", f"{sha}:.github/workflows/sub.yml")
-    assert result["runner_replacements"] == 1 and result["runner_map"] == outer.DEFAULT_RUNNER_MAP
+    assert result["runner_replacements"] == 1 and result["runner_map"] == job_identity.DEFAULT_RUNNER_MAP
     assert encoded in pushes[0]["GIT_CONFIG_VALUE_0"]
     public = json.dumps(result) + capsys.readouterr().out
     assert token not in public and encoded not in public
@@ -277,7 +278,7 @@ def test_local_push_snapshot_poll_pages_and_no_credentials(repos, monkeypatch, c
 def test_push_retry_record(repos, monkeypatch, messages, validity, verdict, reason):
     token = "synthetic-private-token"
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    original = outer._git
+    original = outer.run_git
     pushes = []
 
     def fake_git(path, *args, **kwargs):
@@ -292,7 +293,7 @@ def test_push_retry_record(repos, monkeypatch, messages, validity, verdict, reas
         stderr = "x" * 2500 + f"\n{message}\n{header}\n{token}\n{encoded}\n"
         return subprocess.CompletedProcess(args, 1, "Authorization: Bearer other-secret\nDone", stderr)
 
-    monkeypatch.setattr(outer, "_git", fake_git)
+    monkeypatch.setattr(outer, "run_git", fake_git)
     state = {"save_push": lambda *args: None} if validity else None
     result = run(
         repos, lambda *a: (200, {}, dict(check_runs=[check()])), token=token, validity=state, deepen_on_rejection=False
@@ -377,7 +378,7 @@ def test_exclude_matches_the_pinned_matrix_axis(exclude):
         "        os: [PLATFORM, windows-latest]\n        py: ['3.8', '3.12']\n        " + exclude + "\n"
     )
     workflow = template.replace("PLATFORM", "ubuntu-latest")
-    assert outer.rewrite_runners(workflow, outer.DEFAULT_RUNNER_MAP) == (
+    assert outer.rewrite_runners(workflow, job_identity.DEFAULT_RUNNER_MAP) == (
         template.replace("PLATFORM", "ubuntu-24.04"),
         2,
         0,
@@ -418,7 +419,7 @@ jobs:
     runs-on: ${{ matrix.os || 'ubuntu-latest' }}
 """.replace("\n", "\r\n")
     text = template.replace("PIN", "Ubuntu-Latest")
-    assert outer.rewrite_runners(text, outer.DEFAULT_RUNNER_MAP) == (
+    assert outer.rewrite_runners(text, job_identity.DEFAULT_RUNNER_MAP) == (
         template.replace("PIN", "ubuntu-24.04"),
         6,
         2,
@@ -478,7 +479,7 @@ def test_existing_branch_at_identical_commit_is_not_success(repos, tmp_path):
 
 def test_branch_created_during_push_is_not_overwritten(repos, monkeypatch):
     t, _, bare, _ = repos
-    original = outer._git
+    original = outer.run_git
 
     def race(path, *args, **kwargs):
         if args[0] == "push":
@@ -492,7 +493,7 @@ def test_branch_created_during_push_is_not_overwritten(repos, monkeypatch):
             )
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(outer, "_git", race)
+    monkeypatch.setattr(outer, "run_git", race)
     result = run(repos, lambda *a: pytest.fail("unexpected poll"))
     assert (result["verdict"], result["reason"]) == ("push_rejected", "branch_exists")
     assert git(bare, "rev-parse", result["branch"]) == t.failed_sha
@@ -579,17 +580,17 @@ def test_owner_guard_before_network_and_shallow_rejection(repos, monkeypatch):
         pytest.fail("unexpected I/O")
 
     with monkeypatch.context() as m:
-        m.setattr(outer, "_git", forbidden)
+        m.setattr(outer, "run_git", forbidden)
         with pytest.raises(ValueError, match="outside"):
             outer.run_outer_loop(t, work, workflow, "upstream/demo", "one", org="eval", api=forbidden)
-    original = outer._git
+    original = outer.run_git
 
     def reject(path, *args, **kwargs):
         if args[0] == "push":
             return subprocess.CompletedProcess(args, 1, "", "shallow update not allowed fake-private")
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(outer, "_git", reject)
+    monkeypatch.setattr(outer, "run_git", reject)
     result = run(repos, forbidden, token="fake-private", deepen_on_rejection=False)
     assert result["reason"] == "shallow_history" and result["verdict"] == "push_rejected"
     assert "fake-private" not in repr(result)

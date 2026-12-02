@@ -228,7 +228,7 @@ def test_envcheck_isolated_summary_and_resume(experiment, tmp_path, monkeypatch,
     monkeypatch.setattr(task_runner.replay_skills, "select", forbidden)
     monkeypatch.setattr(task_runner.replay_skills, "complete", forbidden)
     monkeypatch.setattr(outer_loop, "_push", forbidden)
-    monkeypatch.setattr(replay, "_control", lambda *a: "")
+    monkeypatch.setattr(replay, "docker_control", lambda *a: "")
 
     def backend(*args, **kwargs):
         fake = Backend(*args, **kwargs)

@@ -8,8 +8,9 @@ from time import monotonic
 from agents.pricing import price_for
 
 from .dossier_render import DEFAULT_MAX_TOKENS, render_dossier
+from .fileio import compact_json
 from .fix_state import scope_findings
-from .session_runtime import ModelSession, UnattendedAgent, _json
+from .session_runtime import ModelSession, UnattendedAgent
 from .worktree_diff import worktree_patch
 
 SYSTEM_PROMPT = """Independently review a proposed CI repair in two stages.
@@ -275,13 +276,13 @@ class _Review(ModelSession):
         prompt = (
             "Blind review evidence\n\nFailure dossier\n"
             + render_dossier(self.state.dossier, self.limits.dossier_tokens)
-            + f"\n\nCandidate scope — changed files {_json(paths)} (+{added} / -{deleted} text lines). {coverage}"
+            + f"\n\nCandidate scope — changed files {compact_json(paths)} (+{added} / -{deleted} text lines). {coverage}"
             + "\n\nProposed diff\n"
             + diff
             + "\n\nFlagged policy findings\n"
-            + _json(flags)
+            + compact_json(flags)
             + "\n\nInner test results\n"
-            + _json(_inner_evidence(test_results, self.limits.test_excerpt_chars))
+            + compact_json(_inner_evidence(test_results, self.limits.test_excerpt_chars))
         )
         agent = _ReviewAgent(self, SYSTEM_PROMPT, [_definition("blind", self.limits)])
         try:
@@ -300,9 +301,9 @@ class _Review(ModelSession):
             compare = await agent.collect(
                 "comparison",
                 "Comparison evidence\n\nRepair hypotheses\n"
-                + self._clean(_json(hypotheses))
+                + self._clean(compact_json(hypotheses))
                 + "\n\nScope findings\n"
-                + self._clean(_json(scope)),
+                + self._clean(compact_json(scope)),
             )
             result["verdict"] = blind["verdict"]
             if compare is None:

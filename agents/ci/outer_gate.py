@@ -21,9 +21,9 @@ from .github_api import (
     job_log,
     role_token,
 )
-from .job_identity import job_name_candidates, normalize_job_name
+from .job_identity import DEFAULT_RUNNER_MAP, job_name_candidates, normalize_job_name
 from .logclean import runner_line
-from .outer_loop import DEFAULT_RUNNER_MAP, rewrite_runners, run_outer_loop
+from .outer_loop import rewrite_runners, run_outer_loop
 from .redact import redact_text
 
 DEFAULT_LOG_JOBS = 3

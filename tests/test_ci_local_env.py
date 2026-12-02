@@ -193,12 +193,12 @@ def test_proxy_lifecycle_and_rewrite(trial, monkeypatch, install):
     spec["setup"][0]["run"] += " " + url + "/old"
     backend.install = install
     ensure, remove = Mock(), Mock()
-    monkeypatch.setattr(local, "_ensure_image", ensure)
-    monkeypatch.setattr(local, "_remove", remove)
+    monkeypatch.setattr(local, "ensure_image", ensure)
+    monkeypatch.setattr(local, "remove_container", remove)
     control = Mock(
         side_effect=["task-instance", "proxy", '[{"Mounts":[],"Config":{"Env":[]}}]', "[]", "", "172.17.0.5"]
     )
-    monkeypatch.setattr(local, "_control", control)
+    monkeypatch.setattr(local, "docker_control", control)
     prepare()
     ensure.assert_called_once_with(local.WAYBACK, 30)
     assert local.WAYBACK.endswith("@sha256:9f8e60cb4dcc03e5e27b37bacc809492e755ad39b95641aa9d90db3127cd36fd")

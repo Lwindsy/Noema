@@ -11,20 +11,18 @@ from time import monotonic
 from agents.agent import Agent
 
 from .dossier_render import primary_error
-from .eval_forks import _validated, fork_target
-from .fix_flow import _usage
-from .fix_state import _write
+from .eval_forks import fork_target, validated_plan
+from .fileio import artifact_path, atomic_write
+from .fix_flow import empty_usage
 from .github_api import DEFAULT_ORG
-from .pilot import _artifact
-from .skill_learn import _gate as learning_gate
-from .skill_learn import learn_skill
+from .skill_learn import learn_skill, learning_gate
 from .skill_lifecycle import update_lifecycle
 from .skill_retrieve import Retrieval, retrieve_skills, selected_lookup
 from .skill_store import Skill, SkillStore
 
 
 def save(path, value):
-    _write(path, (json.dumps(value, ensure_ascii=True, allow_nan=False) + "\n").encode())
+    atomic_write(path, (json.dumps(value, ensure_ascii=True, allow_nan=False) + "\n").encode())
 
 
 def read(path):
@@ -38,7 +36,7 @@ def skill_repo(task, config):
     if config["outer"]["kind"] != "github":
         raise ValueError("eval_repo identity requires an outer forks_plan")
     plan = read(Path(config["outer"]["forks_plan"]))
-    target = fork_target(task, _validated(plan, DEFAULT_ORG))
+    target = fork_target(task, validated_plan(plan, DEFAULT_ORG))
     if target is None:
         raise ValueError("No evaluation fork configured for this task.")
     return target
@@ -70,7 +68,7 @@ def _call(role, clean, operation, *args, **kwargs):
 
     def snapshot():
         if agent is None:
-            return _usage()
+            return empty_usage()
         return dict(
             input_tokens=agent.total_input_tokens,
             output_tokens=agent.total_output_tokens,
@@ -94,7 +92,7 @@ def _records(store):
 
 
 def _store(run, config):
-    return SkillStore(_artifact(run, "", "skills", ""), config["arm"] == "layered-skill")
+    return SkillStore(artifact_path(run, "", "skills", ""), config["arm"] == "layered-skill")
 
 
 def _materialize(store, records):
@@ -177,7 +175,7 @@ def select(task, config, out, dossier, clean):
 
 def _charge(result, usage):
     total = result["usage"]
-    skills = total.setdefault("skills", _usage())
+    skills = total.setdefault("skills", empty_usage())
     for k, v in usage.items():
         skills[k] = skills.get(k, 0) + v
         total[k] = total.get(k, 0) + v
@@ -206,7 +204,7 @@ def checkpoint(result, out, config, *, injected=False):
             failed = result["verdict"] == "error" and result.get("reason") and not result.get("selection_reason")
             if failed or reason.startswith("selection_failed:"):
                 reason = "pre_injection_error: " + reason
-            source = _artifact(Path(config["skills"]["base_run"]), "tasks", result["task_id"], "")
+            source = artifact_path(Path(config["skills"]["base_run"]), "tasks", result["task_id"], "")
             result = read(source / "result.json") | dict(arm=result["arm"], shared_from="no-skill")
             selection["selection_reason"] = reason
             result["wall_seconds"] += seconds
@@ -261,7 +259,7 @@ def _prepare_update(task, config, out, result, store, clean):
             events=[
                 dict(task_id=task.id, repo=None, task_repo=task.repo, failed_at=task.failed_at, **e) for e in events
             ],
-            usage=_usage(),
+            usage=empty_usage(),
             seconds=monotonic() - start,
         )
     task_repo = task.repo
@@ -286,7 +284,9 @@ def _prepare_update(task, config, out, result, store, clean):
             )
             used = _records(stage)
             events.extend(_transitions(before, used))
-        source = _artifact(Path(config["skills"]["base_run"]), "tasks", task.id, "") if result["shared_from"] else out
+        source = (
+            artifact_path(Path(config["skills"]["base_run"]), "tasks", task.id, "") if result["shared_from"] else out
+        )
         minimum = config["learning"]["ci_passes"]
         reason = learning_gate(result, minimum, True)
         if not reason:
@@ -305,7 +305,7 @@ def _prepare_update(task, config, out, result, store, clean):
                 baseline_reproduced=True,
             )
         else:
-            learned = dict(learned=False, action="none", name=None, reason=reason, usage=_usage())
+            learned = dict(learned=False, action="none", name=None, reason=reason, usage=empty_usage())
         after = _records(stage)
     events.append(
         dict(
@@ -343,7 +343,7 @@ def complete(task, config, out, clean):
     log = run / "skill_events.jsonl"
     prior = log.read_bytes() if log.exists() else b""
     if not any(json.loads(line)["task_id"] == task.id for line in prior.splitlines()):
-        _write(log, prior + b"".join((json.dumps(e) + "\n").encode() for e in update["events"]))
+        atomic_write(log, prior + b"".join((json.dumps(e) + "\n").encode() for e in update["events"]))
     _charge(result, update["usage"])
     result["skill_repo"] = update["events"][0]["repo"]
     result["skill_seconds"] += update["seconds"]

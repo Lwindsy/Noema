@@ -274,12 +274,12 @@ def test_case_sensitive_checkout_keeps_both_spellings(special_trees, tmp_path):
     ],
 )
 def test_windows_unrepresentable_names(path):
-    assert workspace._invalid_windows_path(path)
+    assert workspace.invalid_windows_path(path)
 
 
 @pytest.mark.parametrize("path", ["a.b", ".gitignore", "con_fig.py", "COM10", "auxiliary.d/x"])
 def test_ordinary_windows_names(path):
-    assert not workspace._invalid_windows_path(path)
+    assert not workspace.invalid_windows_path(path)
 
 
 def test_tree_reports_every_kind_with_bounded_examples():
@@ -304,14 +304,14 @@ def test_capable_filesystem_explicitly_enables_git_symlinks(tmp_path, monkeypatc
         calls.append(args)
         return subprocess.CompletedProcess(args, 0, tree if args[0] == "ls-tree" else "")
 
-    monkeypatch.setattr(workspace, "_git", fake_git)
+    monkeypatch.setattr(workspace, "run_git", fake_git)
     workspace._check_host_tree(tmp_path, "a" * 40, tmp_path / "new")
     assert calls[-1] == ("config", "--local", "core.symlinks", "true")
 
 
 def test_dirty_checkout_is_not_published(history, tmp_path, monkeypatch):
     url, record, *_ = history
-    original = workspace._git
+    original = workspace.run_git
 
     def leave_dirty(path, *args, **kwargs):
         result = original(path, *args, **kwargs)
@@ -319,7 +319,7 @@ def test_dirty_checkout_is_not_published(history, tmp_path, monkeypatch):
             (path / "untracked").touch()
         return result
 
-    monkeypatch.setattr(workspace, "_git", leave_dirty)
+    monkeypatch.setattr(workspace, "run_git", leave_dirty)
     with pytest.raises(WorkspaceError, match=r"Dirty worktree after checkout:\n\?\? untracked"):
         checkout_workspace(record, tmp_path / "work", url=url)
     assert not list(tmp_path.iterdir())

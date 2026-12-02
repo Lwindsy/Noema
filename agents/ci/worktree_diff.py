@@ -3,27 +3,32 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .outer_loop import _quoted_git_path
-from .workspace import _git
+from .workspace import run_git
+
+
+def quoted_git_path(path: Path) -> str:
+    """Quote an absolute alternate object directory using Git's C-style syntax."""
+    value = path.as_posix().replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    return '"' + value + '"'
 
 
 def _index(workspace, base, scratch):
     """Snapshot tracked and visible untracked paths using a private index and object store."""
 
     def read(*args, **kwargs):
-        return _git(workspace, "-c", "core.fsmonitor=false", *args, offline=True, **kwargs)
+        return run_git(workspace, "-c", "core.fsmonitor=false", *args, offline=True, **kwargs)
 
     tree = read("rev-parse", "--verify", "--end-of-options", base + "^{tree}").stdout.strip()
     objects = read("rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.rstrip("\n")
-    _git(scratch, "init", "--template=", offline=True)
+    run_git(scratch, "init", "--template=", offline=True)
     private = scratch / ".git"
     (private / "objects/info/alternates").write_text(
-        _quoted_git_path(Path(objects)) + "\n", encoding="utf-8", newline="\n"
+        quoted_git_path(Path(objects)) + "\n", encoding="utf-8", newline="\n"
     )
     for key in ("core.filemode", "core.symlinks", "core.autocrlf", "core.longpaths"):
         setting = read("config", "--get", key, ok=(0, 1))
         if not setting.returncode:
-            _git(scratch, "config", key, setting.stdout.strip(), offline=True)
+            run_git(scratch, "config", key, setting.stdout.strip(), offline=True)
     env = {
         "GIT_DIR": str(private),
         "GIT_INDEX_FILE": str(scratch / "index"),
@@ -32,7 +37,7 @@ def _index(workspace, base, scratch):
     }
 
     def git(*args, **kwargs):
-        return _git(workspace, *args, extra_env=env, offline=True, binary=True, **kwargs).stdout
+        return run_git(workspace, *args, extra_env=env, offline=True, binary=True, **kwargs).stdout
 
     # The real index supplies tracked names (including force-added files) and modes,
     # but stat-cache and assume-unchanged flags must not hide worktree edits.

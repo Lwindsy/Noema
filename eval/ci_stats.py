@@ -12,7 +12,7 @@ from pathlib import Path, PureWindowsPath
 from random import Random
 from statistics import mean, median, quantiles
 
-from agents.ci.eval_forks import _validated, fork_target
+from agents.ci.eval_forks import fork_target, validated_plan
 from agents.ci.github_api import DEFAULT_ORG, component
 from agents.ci.task import read_tasks
 from eval.run_gaia import _mcnemar_exact, _wilson
@@ -124,7 +124,7 @@ def analyze(directories, import_dir, *, forks_plan=None, exclude_repos=(), draws
         raise ValueError("Expected the same forks_plan across runs")
     plan_path = Path(forks_plan or configured.pop()).resolve()
     plan_data = plan_path.read_bytes()
-    forks = _validated(json.loads(plan_data), DEFAULT_ORG)
+    forks = validated_plan(json.loads(plan_data), DEFAULT_ORG)
     tasks = {}
     split = records[0]["config"]["split"]
     for task in read_tasks(import_dir / "tasks" / f"{split}.jsonl"):

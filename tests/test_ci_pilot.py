@@ -11,7 +11,7 @@ from threading import Barrier, Lock
 
 import pytest
 
-from agents.ci import cli, outer_loop, pilot
+from agents.ci import cli, job_identity, outer_loop, pilot
 from agents.ci.github_api import GitHubAPI
 from agents.ci.task import Task, write_tasks
 from agents.ci.workspace import HostFidelityError, WorkspaceTimeoutError, checkout_workspace
@@ -546,7 +546,7 @@ def test_evaluation_answer_directory_isolated_in_source():
         assert source.count("reference_fix_sha") == 1
         verify = next(n for n in ast.parse(source).body if getattr(n, "name", "") == "verify_workspace")
         probe = ast.parse(
-            '_git(directory, "cat-file", "-e", task.reference_fix_sha, ok=(0, 1)).returncode == 0',
+            'run_git(directory, "cat-file", "-e", task.reference_fix_sha, ok=(0, 1)).returncode == 0',
             mode="eval",
         ).body
         (guard,) = [n for n in verify.body if isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(probe)]
@@ -634,7 +634,7 @@ def test_preflight_check_only_and_run_agree_on_patch_scope(integration, tmp_path
     def forbidden(*a, **kw):
         pytest.fail("preflight accessed credentials or attempted an outer loop")
 
-    original = pilot._git
+    original = pilot.run_git
     calls = []
 
     def check_git(path, *cmd, **kwargs):
@@ -644,7 +644,7 @@ def test_preflight_check_only_and_run_agree_on_patch_scope(integration, tmp_path
         return original(path, *cmd, **kwargs)
 
     with monkeypatch.context() as m:
-        m.setattr(pilot, "_git", check_git)
+        m.setattr(pilot, "run_git", check_git)
         m.setattr(pilot, "run_outer_loop", forbidden)
         m.setattr(GitHubAPI, "request", forbidden)
         m.setattr(pilot, "role_token", forbidden)
@@ -866,7 +866,7 @@ def test_job_report_effective_rates_and_mapping(tmp_path):
                         task_id=k,
                         repo="source/project",
                         verdict=arms["commit"]["verdict"],
-                        runner_map=outer_loop.DEFAULT_RUNNER_MAP,
+                        runner_map=job_identity.DEFAULT_RUNNER_MAP,
                         arms=arms,
                     )
                 ),

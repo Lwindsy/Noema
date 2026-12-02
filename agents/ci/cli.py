@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import eval_forks, pilot, validity
+from . import eval_forks, fileio, pilot, validity
 from .adapters import get_adapter
 from .crb_import import cached_parquet, import_rows, parquet_rows, parquet_sha256, read_log_snapshot
 from .dossier import build_dossier, render_dossier
@@ -26,7 +26,9 @@ def _load_dossier(args, *, dev_only=False):
                 if dev_only and (task.split != "dev" or task.log_snapshot != f"logs/{task.id}.txt"):
                     raise ValueError("Expected a development task and its own log snapshot")
                 path = (
-                    pilot._artifact(root, "logs", task.id, ".txt") if dev_only else (root / task.log_snapshot).resolve()
+                    fileio.artifact_path(root, "logs", task.id, ".txt")
+                    if dev_only
+                    else (root / task.log_snapshot).resolve()
                 )
                 if path.parent != root / "logs":
                     raise ValueError("Expected a snapshot in the import's logs directory")

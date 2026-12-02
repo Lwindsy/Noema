@@ -7,11 +7,8 @@ from pathlib import Path
 from agents.agent import Agent
 from agents.pricing import estimate_cost
 
+from .fileio import compact_json
 from .redact import omit_host_paths, redact_text
-
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
 class ModelSession:
@@ -58,7 +55,7 @@ class ModelSession:
                 if k.lower().replace("-", "_")
                 not in {"headers", "request_headers", "authorization", "api_key", "x_api_key"}
             }
-        text = value if isinstance(value, str) else _json(value)
+        text = value if isinstance(value, str) else compact_json(value)
         if len(text) > self.limits.trace_chars:
             marker = " [truncated]"
             return text[: self.limits.trace_chars - len(marker)] + marker
@@ -70,7 +67,7 @@ class ModelSession:
         row = dict(event=event, **{k: self._trace_value(v) for k, v in fields.items()})
         self.trace_path.parent.mkdir(parents=True, exist_ok=True)
         with self.trace_path.open("a", encoding="utf-8", newline="\n") as out:
-            out.write(_json(row) + "\n")
+            out.write(compact_json(row) + "\n")
 
     def _charge_time(self, **usage):
         now = self.clock()

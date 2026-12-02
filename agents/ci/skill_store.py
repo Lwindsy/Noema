@@ -8,10 +8,10 @@ from pathlib import Path
 
 from agents.frontmatter import format_frontmatter, parse_frontmatter
 
-from .fix_state import _write
+from .fileio import atomic_write
 from .github_api import component, repository
 from .locks import directory_lock
-from .workspace import _invalid_windows_path
+from .workspace import invalid_windows_path
 
 _COLLECTIONS = {"variables", "helped_repos", "stats", "provenance", "forbidden"}
 
@@ -72,7 +72,7 @@ class SkillStore:
 
     def _path(self, name):
         component(name)
-        if _invalid_windows_path(name):
+        if invalid_windows_path(name):
             raise ValueError("Invalid skill filename")
         return self._inside(name + ".md")
 
@@ -80,7 +80,7 @@ class SkillStore:
         fields = asdict(skill)
         body = fields.pop("body")
         meta = {k: json.dumps(v, ensure_ascii=False, allow_nan=False) for k, v in fields.items()}
-        _write(self._path(skill.name), format_frontmatter(meta, body).encode("utf-8"))
+        atomic_write(self._path(skill.name), format_frontmatter(meta, body).encode("utf-8"))
         return skill
 
     def add(self, skill: Skill) -> Skill:

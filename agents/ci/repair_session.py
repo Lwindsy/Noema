@@ -11,7 +11,8 @@ from agents.agent import get_context_windows
 from agents.pricing import price_for
 
 from .dossier_render import DEFAULT_MAX_TOKENS, estimate_tokens, render_dossier
-from .session_runtime import ModelSession, UnattendedAgent, _json
+from .fileio import compact_json
+from .session_runtime import ModelSession, UnattendedAgent
 from .worktree_diff import worktree_patch
 
 SYSTEM_PROMPT = """Propose a repair for one CI failure. Read the failure dossier and triage first.
@@ -67,11 +68,11 @@ def _state_block(state, budget, workspace, base, limit):
             added += line.startswith(b"+")
             removed += line.startswith(b"-")
     sections = [
-        ("Hypotheses", "\n".join(map(_json, state.hypotheses)) or "None"),
+        ("Hypotheses", "\n".join(map(compact_json, state.hypotheses)) or "None"),
         (
             "Attempts",
             "\n".join(
-                _json(
+                compact_json(
                     {
                         k: a[k]
                         for k in (
@@ -87,8 +88,8 @@ def _state_block(state, budget, workspace, base, limit):
             )
             or "None",
         ),
-        (f"Changed files (+{added} / -{removed} lines)", _json(paths)),
-        ("Budget", _json(dict(used=state.budget_used, limits=budget.limits))),
+        (f"Changed files (+{added} / -{removed} lines)", compact_json(paths)),
+        ("Budget", compact_json(dict(used=state.budget_used, limits=budget.limits))),
     ]
     # Short sections keep their space. Oversized sections retain their most recent records.
     remaining = limit - len(STATE_HEADING) - sum(len(title) + 2 for title, _ in sections)
@@ -152,7 +153,7 @@ class _RepairAgent(UnattendedAgent):
         self.block = _state_block(s.state, s.budget, s.workspace, s.base, s.limits.state_chars)
         window = s.limits.window_tokens or get_context_windows(s.model)
         size = estimate_tokens(
-            _json([self.tools, self.history, self.block] + ([] if self.use_openai else [SYSTEM_PROMPT]))
+            compact_json([self.tools, self.history, self.block] + ([] if self.use_openai else [SYSTEM_PROMPT]))
         )
         if max(size, self.last_input_token_count) >= window * s.limits.compression_fraction:
             _compact_process(self.history)
@@ -324,7 +325,7 @@ class RepairSession(ModelSession):
                     prompt = feedback
                 else:
                     prompt = "Failure dossier\n" + render_dossier(self.state.dossier, self.limits.dossier_tokens)
-                    prompt += "\n\nTriage\n" + _json(self.state.triage)
+                    prompt += "\n\nTriage\n" + compact_json(self.state.triage)
                     if self.local_environment:
                         prompt += "\n\nLocal environment\n" + self.local_environment
                     if self.skills_text:

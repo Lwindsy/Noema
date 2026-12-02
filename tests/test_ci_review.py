@@ -5,7 +5,7 @@ import pytest
 
 from agents.ci.fix_state import FixState
 from agents.ci.review import ReviewLimits, review
-from agents.ci.workspace import _git
+from agents.ci.workspace import run_git
 from agents.pricing import estimate_cost
 from tests.mock_llm import MockLLM
 from tests.test_ci_workspace import git
@@ -49,9 +49,9 @@ def compare(consistent=True, **extra):
 @pytest.fixture
 def trial(env, tmp_path):
     workspace = Path.cwd()
-    _git(workspace, "init", "--template=")
-    _git(workspace, "add", "-A")
-    _git(
+    run_git(workspace, "init", "--template=")
+    run_git(workspace, "add", "-A")
+    run_git(
         workspace,
         "-c",
         "user.name=Fixture",
@@ -61,7 +61,7 @@ def trial(env, tmp_path):
         "-m",
         "base",
     )
-    base = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+    base = run_git(workspace, "rev-parse", "HEAD").stdout.strip()
     (workspace / "a.txt").write_text(INJECTION + "\n", encoding="utf-8")
     dossier = dict(
         task_id="test",

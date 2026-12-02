@@ -6,7 +6,7 @@ import pytest
 from agents.ci import fix_flow
 from agents.ci.fix_flow import run_fix
 from agents.ci.fix_state import BUDGET_KEYS, Budget, FixState
-from agents.ci.workspace import _git
+from agents.ci.workspace import run_git
 from agents.ci.worktree_diff import worktree_patch
 
 
@@ -14,10 +14,10 @@ class FixtureFlow:
     def __init__(self, path):
         self.repo = path / "checkout"
         self.repo.mkdir()
-        _git(self.repo, "init", "--template=")
+        run_git(self.repo, "init", "--template=")
         (self.repo / "source.py").write_bytes(b"old\n")
-        _git(self.repo, "add", "-A")
-        _git(
+        run_git(self.repo, "add", "-A")
+        run_git(
             self.repo,
             "-c",
             "user.name=Fixture",
@@ -27,7 +27,7 @@ class FixtureFlow:
             "-m",
             "base",
         )
-        self.base = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.base = run_git(self.repo, "rev-parse", "HEAD").stdout.strip()
         self.out = path / "artifacts"
         self.state = FixState.create(self.out, "demo", {}, {"category": "code", "confidence": 0.88})
         self.now = 0
@@ -284,7 +284,7 @@ def test_recovery_keeps_gate_error_and_does_not_project_trace_message(flow, monk
         monkeypatch.setattr(flow.state, "repeated_failure", broken)
     else:
         flow.gates["outer"] = broken
-    write = fix_flow._write
+    write = fix_flow.atomic_write
 
     def interrupt(path, content):
         if path.name == "result.json":
@@ -292,7 +292,7 @@ def test_recovery_keeps_gate_error_and_does_not_project_trace_message(flow, monk
         write(path, content)
 
     with monkeypatch.context() as m:
-        m.setattr(fix_flow, "_write", interrupt)
+        m.setattr(fix_flow, "atomic_write", interrupt)
         with pytest.raises(KeyboardInterrupt):
             flow.invoke()
     result = flow.invoke()
@@ -394,7 +394,7 @@ def test_state_only_interruption(flow):
 
 
 def test_last_marker_is_published_after_patch_and_crash_never_repeats_outer(flow, monkeypatch):
-    write = fix_flow._write
+    write = fix_flow.atomic_write
 
     def cut(path, content):
         if path.name == "result.json":
@@ -403,7 +403,7 @@ def test_last_marker_is_published_after_patch_and_crash_never_repeats_outer(flow
         write(path, content)
 
     with monkeypatch.context() as m:
-        m.setattr(fix_flow, "_write", cut)
+        m.setattr(fix_flow, "atomic_write", cut)
         with pytest.raises(KeyboardInterrupt):
             flow.invoke()
     result = flow.invoke()

@@ -16,13 +16,13 @@ from . import replay_skills
 from .adapters import get_adapter
 from .crb_import import read_log_snapshot
 from .dossier import build_dossier
-from .eval_forks import _validated, fork_target
+from .eval_forks import fork_target, validated_plan
+from .fileio import artifact_path
 from .fix_flow import initial_result, run_fix
 from .fix_state import Budget, FixState
 from .github_api import DEFAULT_ORG, credential_forms
 from .local_env import LocalEnvironment
 from .outer_gate import make_outer_gate
-from .pilot import _artifact
 from .policy import check_policy
 from .redact import clean_fields, redact_text
 from .repair_session import RepairSession
@@ -31,7 +31,7 @@ from .replay_config import credential_names, validate_config
 from .replay_skills import save
 from .review import review
 from .triage import route, triage
-from .workspace import _remove_readonly, checkout_workspace
+from .workspace import checkout_workspace, remove_readonly
 
 
 def credential_cleaner(config):
@@ -55,14 +55,14 @@ def describe_error(exc, clean):
 
 def _fork_target(task, plan_path):
     plan = json.loads(Path(plan_path).read_bytes())
-    return fork_target(task, _validated(plan, DEFAULT_ORG))
+    return fork_target(task, validated_plan(plan, DEFAULT_ORG))
 
 
 def _outer(task, config, root, out, clean, target):
     if target is None:
         return lambda *_: dict(status="infra", reason="No outer CI configured.", wait_seconds=0)
     options = {k: v for k, v in config["outer"].items() if k not in ("kind", "forks_plan")}
-    workflow = _artifact(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
+    workflow = artifact_path(root, "workflows", task.id, ".yml").read_text(encoding="utf-8")
     gate = make_outer_gate(task, target, workflow, arm=config["arm"], **options)
     elapsed = 0.0
 
@@ -181,7 +181,7 @@ def run_task(
 ):
     """Run one validated configuration. Snapshot paths are relative to the import directory."""
     out = Path(out_dir).resolve()
-    if "skills" in config and out != _artifact(out.parent.parent, "tasks", task.id, ""):
+    if "skills" in config and out != artifact_path(out.parent.parent, "tasks", task.id, ""):
         raise ValueError("Skill task results must use the run's tasks/<id> directory")
     result = _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_tests, container_tag)
     if "skills" in config and not defer_skill_updates and not result["skill_updates_complete"]:
@@ -193,7 +193,7 @@ def _checkout_dossier(task, config, root, work, url, clean):
     checkout_workspace(task, work, url=url, branch=f"noema/fix-{uuid4().hex}")
     if task.log_snapshot != f"logs/{task.id}.txt" or task.split != config["split"]:
         raise ValueError("Invalid snapshot or split")
-    segments = read_log_snapshot(_artifact(root, "logs", task.id, ".txt"))
+    segments = read_log_snapshot(artifact_path(root, "logs", task.id, ".txt"))
     return clean_fields(build_dossier(task, segments, work), clean)
 
 
@@ -326,7 +326,7 @@ def _repair_task(task, config, out_dir, workspace_root, import_dir, url, read_te
         save(out / "local_env.json", local.record)
         if work is not None:
             try:
-                shutil.rmtree(work, onerror=_remove_readonly)
+                shutil.rmtree(work, onerror=remove_readonly)
             except OSError:
                 cleanup.append("Workspace cleanup failed.")
     return finish_result(result, out, start, cleanup, config)

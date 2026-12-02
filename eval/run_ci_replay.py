@@ -15,18 +15,19 @@ from time import monotonic
 
 from agents.ci import replay_skills
 from agents.ci.crb_import import parquet_sha256
-from agents.ci.eval_forks import _validated, fork_target
+from agents.ci.eval_forks import fork_target, validated_plan
+from agents.ci.fileio import artifact_path
 from agents.ci.fix_flow import initial_result
 from agents.ci.github_api import DEFAULT_ORG
 from agents.ci.local_env import NO_DOSSIER_SIGNATURE
 from agents.ci.locks import directory_lock
-from agents.ci.pilot import _artifact, _timing_stats
+from agents.ci.pilot import timing_stats
 from agents.ci.redact import redact_text
 from agents.ci.replay_config import credential_names, validate_config
-from agents.ci.repro.docker import _CLIENT_VARS, CONTAINER_LABEL, TIMEOUT_EXIT, _control, _remove
+from agents.ci.repro.docker import _CLIENT_VARS, CONTAINER_LABEL, TIMEOUT_EXIT, docker_control, remove_container
 from agents.ci.task import read_tasks
 from agents.ci.task_runner import check_environment, credential_cleaner, describe_error, finish_result, run_task, save
-from agents.ci.workspace import _remove_readonly
+from agents.ci.workspace import remove_readonly
 from eval.run_gaia import REPO_ROOT, _git_commit, _read_json, _wilson, completed_jobs, existing_result, run_worker
 
 
@@ -60,22 +61,22 @@ def _cleanup_worker(owned, config, failed):
     errors = []
     if failed and config["backend"]["kind"] == "docker":
         try:
-            ids = _control(
+            ids = docker_control(
                 "ps", "-aq", "--filter", f"label={CONTAINER_LABEL}", "--filter", f"name=^/noema-ci-{owned.name}-"
             )
             for cid in ids.splitlines():
-                _remove(cid, discard_anonymous=True)
+                remove_container(cid, discard_anonymous=True)
         except Exception:
             errors.append("Worker container cleanup failed.")
     try:
-        shutil.rmtree(owned, onerror=_remove_readonly)
+        shutil.rmtree(owned, onerror=remove_readonly)
     except OSError:
         errors.append("Worker workspace cleanup failed.")
     return errors
 
 
 def run_one(task, config, root, out, work_root, *, url=None):
-    directory = _artifact(out, "tasks", task.id, "")
+    directory = artifact_path(out, "tasks", task.id, "")
     directory.mkdir(parents=True, exist_ok=True)
     owned = Path(mkdtemp(prefix="replay-", dir=work_root))
     start = monotonic()
@@ -165,7 +166,7 @@ def _check_base(config, identity, commit):
     ):
         raise ValueError("Incompatible or unfinished no-skill base run")
     for tid in identity["task_ids"]:
-        r = existing_result(_artifact(base, "tasks", tid, ""))
+        r = existing_result(artifact_path(base, "tasks", tid, ""))
         if (
             not r
             or r.get("task_id") != tid
@@ -177,7 +178,7 @@ def _check_base(config, identity, commit):
 
 
 def _selected_tasks(config_path, config, root):
-    manifest = _artifact(root, "tasks", config["split"], ".jsonl")
+    manifest = artifact_path(root, "tasks", config["split"], ".jsonl")
     tasks = sorted(read_tasks(manifest), key=lambda t: (t.failed_at, t.id))
     if config.get("task_file"):
         ids = set((Path(config_path).parent / config["task_file"]).read_text(encoding="utf-8").split())
@@ -220,7 +221,7 @@ def replay(config_path, root, out, work_root):
         save(path, record)
         results, pending = {}, []
         for task in tasks:
-            prev = existing_result(_artifact(out, "tasks", task.id, ""))
+            prev = existing_result(artifact_path(out, "tasks", task.id, ""))
             if prev is None:
                 pending.append(task)
             else:
@@ -247,7 +248,7 @@ def replay(config_path, root, out, work_root):
             try:
                 return run_one(task, config, root, out, work_root)
             except Exception as exc:
-                directory = _artifact(out, "tasks", task.id, "")
+                directory = artifact_path(out, "tasks", task.id, "")
                 directory.mkdir(exist_ok=True, parents=True)
                 if "skills" in config and (saved := existing_result(directory)) is not None:
                     return saved
@@ -342,14 +343,14 @@ def envcheck(config_path, root, out, work_root):
     config = validate_config(_read_json(config_path))
     _, tasks = _selected_tasks(config_path, config, root)
     plan = config["outer"].get("forks_plan")
-    forks = _validated(_read_json(config_path.parent / plan), DEFAULT_ORG) if plan else []
+    forks = validated_plan(_read_json(config_path.parent / plan), DEFAULT_ORG) if plan else []
     out.mkdir(parents=True, exist_ok=True)
     work_root.mkdir(parents=True, exist_ok=True)
     statuses, blockers, by_repo, failures = Counter(), Counter(), defaultdict(Counter), Counter()
     not_reproduced = Counter()
     with directory_lock(out / ".replay.lock"):
         for task in tasks:
-            path = _artifact(out, "tasks", task.id, "") / "local_env.json"
+            path = artifact_path(out, "tasks", task.id, "") / "local_env.json"
             if path.exists():
                 record = _read_json(path)
             else:
@@ -421,7 +422,7 @@ def _review_outer_pairs(directory):
 
 def report(out):
     record = _read_json(out / "run.json")
-    rows = [r for i in record["task_ids"] if (r := existing_result(_artifact(out, "tasks", i, ""))) is not None]
+    rows = [r for i in record["task_ids"] if (r := existing_result(artifact_path(out, "tasks", i, ""))) is not None]
     counts = Counter(r["verdict"] for r in rows)
     n, fixed = len(record["task_ids"]), counts["fixed"]
     lo, hi = _wilson(fixed, n)
@@ -444,7 +445,7 @@ def report(out):
     environments = Counter(r.get("local_env", {}).get("status", "unrecorded") for r in rows)
     lines += ["", "| Local environment | Tasks |", "|---|---:|"]
     lines.extend(f"| {status} | {count} |" for status, count in sorted(environments.items()))
-    pairs = Counter(pair for r in rows for pair in _review_outer_pairs(_artifact(out, "tasks", r["task_id"], "")))
+    pairs = Counter(pair for r in rows for pair in _review_outer_pairs(artifact_path(out, "tasks", r["task_id"], "")))
     lines += ["", "| Review | Outer CI | Candidates |", "|---|---|---:|"]
     lines.extend(f"| {review} | {outer} | {n} |" for (review, outer), n in sorted(pairs.items()))
     for role in ("repair", "review"):
@@ -452,7 +453,7 @@ def report(out):
             lines += ["", f"{role.capitalize()} reasoning effort: {effort}"]
     lines += ["", "| Per completed task | Median | P90 |", "|---|---:|---:|"]
     for key in ("cost_usd", "model_calls", "rounds", "wall_seconds"):
-        stats = _timing_stats([r.get(key, r["usage"].get(key)) for r in rows])
+        stats = timing_stats([r.get(key, r["usage"].get(key)) for r in rows])
         lines.append(f"| {key} | {stats['median']} | {stats['p90']} |" if rows else f"| {key} | — | — |")
     lines += ["", f"Total cost (USD): {sum(r['usage']['cost_usd'] for r in rows):.6f}"]
     unknown = sorted({m for r in rows for m in r["unknown_prices"]})
@@ -489,7 +490,7 @@ def main(argv=None):
         else:
             record = _read_json(args.out / "run.json")
             config = _runtime_config(validate_config(record["config"]), record["config_directory"])
-        tasks = read_tasks(_artifact(args.import_dir, "tasks", config["split"], ".jsonl"))
+        tasks = read_tasks(artifact_path(args.import_dir, "tasks", config["split"], ".jsonl"))
         task = next(t for t in tasks if t.id == args.task)
         if args.envcheck_config:
             check_environment(task, config, args.import_dir, args.workspace_root, args.url)
@@ -497,7 +498,7 @@ def main(argv=None):
         run_task(
             task,
             config,
-            _artifact(args.out, "tasks", task.id, ""),
+            artifact_path(args.out, "tasks", task.id, ""),
             args.workspace_root,
             import_dir=args.import_dir,
             url=args.url,
