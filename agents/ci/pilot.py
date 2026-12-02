@@ -2,19 +2,19 @@
 
 import argparse
 import base64
-from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 import json
 import math
 import os
-from pathlib import Path
 import random
 import re
 import shutil
-from statistics import median, NormalDist
-from threading import Event, Lock
 import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from statistics import NormalDist, median
+from threading import Event, Lock
 from uuid import uuid4
 
 from .github_api import ADMIN_ENV, DEFAULT_ORG, EVAL_ENV, component, repository, role_token
@@ -39,7 +39,6 @@ from .workspace import (
     _remove_readonly,
     checkout_workspace,
 )
-
 
 OUTER_VERDICTS = (
     "passed",

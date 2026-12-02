@@ -1,10 +1,10 @@
-from dataclasses import replace
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -18,8 +18,8 @@ from agents.ci.task import write_tasks
 from agents.ci.task_runner import finish_result, save
 from eval import run_ci_replay as replay
 from eval import run_gaia
+from tests.test_ci_local_env import ARCHIVED, INNER, KEY, Backend
 from tests.test_ci_task_runner import configuration, local_task
-from tests.test_ci_local_env import ARCHIVED, Backend, INNER, KEY
 from tests.test_ci_workspace import task
 
 

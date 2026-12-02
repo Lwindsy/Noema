@@ -1,13 +1,12 @@
 """Classify CI failures from progressively more expensive evidence."""
 
+import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass
-import math
 from pathlib import PurePosixPath
-import re
 
 from .dossier_render import primary_error
-
 
 DECISION_THRESHOLD = 0.80
 MAX_MODEL_REASON = 400

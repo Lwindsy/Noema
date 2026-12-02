@@ -1,15 +1,14 @@
 """Derive a Python reproduction specification from a located workflow failure."""
 
-from pathlib import Path
 import re
 import shlex
+from pathlib import Path
 
-from ..actions_expression import Partial, _TOKEN
+from ..actions_expression import _TOKEN, Partial
 from ..job_identity import _EXPRESSION, _parse_workflow, evaluate_condition, render_value
 from ..outer_loop import REPLAY_EVENT
 from ..repro.docker import DEFAULT_IMAGE, WORKDIR
 from .python_policy import tomllib
-
 
 _SKIP = {
     "actions/checkout",  # The failure checkout is already mounted.

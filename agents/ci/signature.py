@@ -1,7 +1,7 @@
 """Build failure signatures while retaining the original values in message order."""
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)

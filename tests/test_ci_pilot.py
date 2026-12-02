@@ -1,12 +1,12 @@
 import ast
 import base64
-from collections import Counter
-from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
 from threading import Barrier, Lock
 
 import pytest
@@ -15,7 +15,6 @@ from agents.ci import cli, outer_loop, pilot
 from agents.ci.github_api import GitHubAPI
 from agents.ci.task import Task, write_tasks
 from agents.ci.workspace import HostFidelityError, WorkspaceTimeoutError, checkout_workspace
-
 
 SECRET = "dummy-only-evaluation-token"
 FIXED = "synthetic reference repair payload"

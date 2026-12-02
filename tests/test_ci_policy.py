@@ -9,7 +9,6 @@ from agents.ci.adapters import get_adapter, python_policy
 from agents.ci.policy import check_policy
 from agents.ci.workspace import _git
 
-
 adapter = get_adapter("python")
 
 

@@ -4,7 +4,8 @@ import asyncio
 
 import pytest
 
-from agents import agent as agent_module, skills
+from agents import agent as agent_module
+from agents import skills
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

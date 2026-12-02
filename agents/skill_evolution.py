@@ -4,17 +4,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import time
-import hashlib
 from pathlib import Path
 from typing import Any
 
 from .frontmatter import format_frontmatter, parse_frontmatter
-
 
 USAGE_LOG = "usage.jsonl"
 ONLINE_PROVENANCE_LOG = "online_provenance.jsonl"

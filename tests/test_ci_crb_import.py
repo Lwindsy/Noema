@@ -1,9 +1,9 @@
 import hashlib
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest

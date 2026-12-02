@@ -1,21 +1,23 @@
 """Chronological skill selection and recoverable post-repair updates for one replay arm."""
 
 import asyncio
-from dataclasses import asdict, replace
 import json
 import os
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
 from agents.agent import Agent
+
 from .dossier_render import primary_error
 from .eval_forks import _validated, fork_target
 from .fix_flow import _usage
 from .fix_state import _write
 from .github_api import DEFAULT_ORG
 from .pilot import _artifact
-from .skill_learn import _gate as learning_gate, learn_skill
+from .skill_learn import _gate as learning_gate
+from .skill_learn import learn_skill
 from .skill_lifecycle import update_lifecycle
 from .skill_retrieve import Retrieval, retrieve_skills, selected_lookup
 from .skill_store import Skill, SkillStore

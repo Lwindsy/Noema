@@ -10,7 +10,6 @@ from agents.pricing import estimate_cost
 from tests.mock_llm import MockLLM
 from tests.test_ci_workspace import git
 
-
 KEY = "dummy-private-review-key"
 HIDDEN = [
     "PRIVATE_HYPOTHESIS",

@@ -1,29 +1,29 @@
 """Chronological, resumable CI repair experiments."""
 
 import argparse
-from collections import Counter, defaultdict
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import shutil
 import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
 from tempfile import TemporaryFile, mkdtemp
 from time import monotonic
 
 from agents.ci import replay_skills
 from agents.ci.crb_import import parquet_sha256
 from agents.ci.eval_forks import _validated, fork_target
+from agents.ci.fix_flow import initial_result
 from agents.ci.github_api import DEFAULT_ORG
 from agents.ci.local_env import NO_DOSSIER_SIGNATURE
-from agents.ci.fix_flow import initial_result
 from agents.ci.locks import directory_lock
 from agents.ci.pilot import _artifact, _timing_stats
-from agents.ci.replay_config import credential_names, validate_config
 from agents.ci.redact import redact_text
-from agents.ci.repro.docker import _CLIENT_VARS, _control, _remove, CONTAINER_LABEL, TIMEOUT_EXIT
+from agents.ci.replay_config import credential_names, validate_config
+from agents.ci.repro.docker import _CLIENT_VARS, CONTAINER_LABEL, TIMEOUT_EXIT, _control, _remove
 from agents.ci.task import read_tasks
 from agents.ci.task_runner import check_environment, credential_cleaner, describe_error, finish_result, run_task, save
 from agents.ci.workspace import _remove_readonly

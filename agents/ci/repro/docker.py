@@ -1,21 +1,20 @@
 """Docker CLI reproduction backend for Linux containers."""
 
-from collections.abc import Mapping
 import csv
 import hashlib
 import io
 import json
 import math
 import os
-from pathlib import Path
 import re
 import subprocess
+from collections.abc import Mapping
+from pathlib import Path
 from threading import Lock, Thread
 from uuid import uuid4
 
 from ..task import Task
 from .base import Env, ReproBackend
-
 
 DEFAULT_IMAGE = "python:3.12-slim"
 CONTAINER_LABEL = "noema-ci=1"

@@ -1,9 +1,9 @@
 import base64
-from dataclasses import replace
 import hashlib
 import json
 import os
 import subprocess
+from dataclasses import replace
 
 import pytest
 

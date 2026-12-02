@@ -1,17 +1,17 @@
 """Publish a repair candidate from an isolated index and observe its GitHub checks."""
 
 import base64
+import math
+import os
+import re
+import shutil
+import time
 from collections import Counter
 from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from http.client import HTTPException
-import math
-import os
 from pathlib import Path, PurePosixPath
-import re
-import shutil
-import time
 from uuid import uuid4
 
 from .github_api import (
@@ -27,7 +27,6 @@ from .github_api import (
 )
 from .redact import redact_text
 from .workspace import WorkspaceError, _git, _remove_readonly, _transport_error
-
 
 _ON = re.compile(r"""^(?:on|'on'|"on")[ \t]*:(?=[ \t\r\n#]|$)""")
 _USES = re.compile(r"""^\s*(?:-\s+)?(?:uses|'uses'|"uses")\s*:\s*(?:"([^"]+)"|'([^']+)'|([^#]+?))\s*(?:#.*)?$""")

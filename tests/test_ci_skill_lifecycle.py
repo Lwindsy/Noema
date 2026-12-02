@@ -3,7 +3,6 @@ import pytest
 from agents.ci.skill_lifecycle import update_lifecycle
 from agents.ci.skill_store import Skill, SkillStore
 
-
 ORIGIN, OTHER = "org/a", "org/b"
 EARLY, LATE = "2025-01-01T00:00:00Z", "2025-01-02T00:00:00Z"
 

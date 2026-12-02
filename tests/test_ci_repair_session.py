@@ -9,12 +9,11 @@ import pytest
 from agents.ci import worktree_diff
 from agents.ci.fix_flow import run_fix
 from agents.ci.fix_state import BUDGET_KEYS, Budget, FixState
-from agents.ci.repair_session import ContextLimits, RepairSession, STATE_HEADING, SYSTEM_PROMPT
+from agents.ci.repair_session import STATE_HEADING, SYSTEM_PROMPT, ContextLimits, RepairSession
 from agents.ci.repair_tools import RepairTools
 from agents.ci.workspace import _git
 from agents.pricing import estimate_cost
 from tests.mock_llm import MockLLM
-
 
 KEY = "private-session-fixture-key"
 H = dict(

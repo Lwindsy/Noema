@@ -1,11 +1,10 @@
 """Rank visible CI repair skills and disclose only the model's selections."""
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-import json
 
 from .skill_store import Skill, SkillStore
-
 
 _USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd")
 SELECTION_PROMPT = """Select repair skills applicable to the CI failure described in the JSON input.

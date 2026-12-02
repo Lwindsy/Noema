@@ -1,11 +1,11 @@
-from contextlib import nullcontext
 import json
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
 
-from agents.ci import task_runner as runner
 from agents.ci import local_env, outer_gate
+from agents.ci import task_runner as runner
 from agents.ci.crb_import import write_log_snapshot
 from agents.ci.fix_state import BUDGET_KEYS
 from agents.ci.github_api import DEFAULT_ORG

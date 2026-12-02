@@ -13,16 +13,18 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Callable, Awaitable, Any
+from typing import Any
 
 import anthropic
 import openai
 
 from agents.mcp_client import McpManager
+from agents.memory import MemoryPrefetch, format_memories_for_injection, start_memory_prefetch
 from agents.pricing import estimate_cost
-from agents.memory import MemoryPrefetch, start_memory_prefetch, format_memories_for_injection
 from agents.prompt import build_system_prompt
+from agents.session import save_folded_session_memory, save_session
 from agents.session_memory import (
     FOLD_SESSION_MEMORY_SYSTEM,
     build_anthropic_transcript,
@@ -32,32 +34,30 @@ from agents.session_memory import (
     format_folded_memory,
     parse_folded_memory,
 )
-from agents.session import save_folded_session_memory, save_session
 from agents.subagent import get_sub_agent_config
 from agents.tools import (
-    ToolDef,
-    tool_definitions,
-    execute_tool,
     CONCURRENCY_SAFE_TOOLS,
+    ToolDef,
     check_permission,
+    execute_tool,
     get_active_tool_definitions,
+    tool_definitions,
 )
 from agents.ui import (
-    print_info,
-    print_divider,
     print_assistant_text,
-    print_sub_agent_start,
-    print_sub_agent_end,
-    start_spinner,
-    stop_spinner,
+    print_confirmation,
     print_cost,
+    print_divider,
+    print_error,
+    print_info,
+    print_retry,
+    print_sub_agent_end,
+    print_sub_agent_start,
     print_tool_call,
     print_tool_result,
-    print_confirmation,
-    print_retry,
-    print_error,
+    start_spinner,
+    stop_spinner,
 )
-
 
 # Retry with exponential backoff.
 
@@ -1761,7 +1761,7 @@ class Agent:
                             # Track memory injected in this session so later retrieval avoids surfacing it again.
                             self._already_surfaced_memories.add(m.path)
                             self._session_memory_bytes += m.size
-                except:
+                except BaseException:
                     # Memory-injection failures must not interrupt the main conversation.
                     pass
 

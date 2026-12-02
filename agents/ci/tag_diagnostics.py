@@ -4,7 +4,6 @@ import re
 
 from .job_identity import require_yaml
 
-
 _TAG_COMMAND = re.compile(
     r"(?:^|[;&|])\s*git\s+(?:describe\b|fetch\b[^\r\n;&|]*"
     r"(?:(?<![\w-])--tags\b|refs/tags/))",

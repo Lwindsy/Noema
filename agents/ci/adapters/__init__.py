@@ -5,7 +5,6 @@ from pathlib import Path
 from .base import LanguageAdapter
 from .python import PythonAdapter
 
-
 _ADAPTERS = {"python": PythonAdapter()}
 
 

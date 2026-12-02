@@ -9,8 +9,9 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from .skill_evolution import (
     ONLINE_PROVENANCE_INDEX,
@@ -19,7 +20,6 @@ from .skill_evolution import (
     get_evolution_dir,
     load_skill_stats,
 )
-
 
 DEFAULT_MIN_REPLAY_SAMPLES = 2
 DEFAULT_MIN_PROMOTION_TESTS = 1

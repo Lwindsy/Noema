@@ -1,13 +1,12 @@
 import asyncio
-from dataclasses import replace
 import json
+from dataclasses import replace
 
 import pytest
 
 from agents.ci.skill_learn import PATCH_LIMIT, learn_skill
 from agents.ci.skill_store import SkillStore
 from agents.ci.task import Task
-
 
 TASK = Task(
     id="first",

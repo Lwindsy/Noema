@@ -2,7 +2,6 @@
 
 import re
 
-
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
 _TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 _MARKER = re.compile(r"^(\s*)##\[([\w-]+)(?: ([^]\n]*))?\]")

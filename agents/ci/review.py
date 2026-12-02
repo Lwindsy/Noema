@@ -6,11 +6,11 @@ from pathlib import Path
 from time import monotonic
 
 from agents.pricing import price_for
+
 from .dossier_render import DEFAULT_MAX_TOKENS, render_dossier
 from .fix_state import scope_findings
 from .session_runtime import ModelSession, UnattendedAgent, _json
 from .worktree_diff import worktree_patch
-
 
 SYSTEM_PROMPT = """Independently review a proposed CI repair in two stages.
 In the blind stage, diagnose the failure yourself using only the supplied evidence.

@@ -1,19 +1,19 @@
 """Assemble the isolated checkout, repair session and gates for one replay task."""
 
+import json
+import os
+import shutil
 from collections import Counter
 from contextlib import closing
 from functools import partial
-import json
-import os
 from pathlib import Path
-import shutil
 from tempfile import mkdtemp
 from time import monotonic
 from traceback import extract_tb
 from uuid import uuid4
 
-from .adapters import get_adapter
 from . import replay_skills
+from .adapters import get_adapter
 from .crb_import import read_log_snapshot
 from .dossier import build_dossier
 from .eval_forks import _validated, fork_target

@@ -1,6 +1,6 @@
+import json
 from dataclasses import replace
 from itertools import repeat
-import json
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -17,7 +17,6 @@ from agents.ci.task_runner import credential_cleaner
 from tests.test_ci_repro_docker import docker_cli, make_probe_wheel, real_docker
 from tests.test_ci_task_runner import configuration
 from tests.test_ci_workspace import git, task
-
 
 KEY = "private-local-fixture-key"
 INNER = dict(kind="local", setup_timeout_seconds=45, command_timeout_seconds=15)

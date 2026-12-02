@@ -1,17 +1,17 @@
 """Run and report CRB task validity checks in disposable evaluation workspaces."""
 
+import json
+import math
+import os
+import re
+import shutil
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import json
-import math
-import os
 from pathlib import Path
-import re
-import shutil
 from threading import Condition, Lock
-import time
 from uuid import uuid4
 
 from . import pilot
@@ -22,7 +22,6 @@ from .outer_loop import DEFAULT_RUNNER_MAP, NonstandardRunnerError, run_outer_lo
 from .tag_diagnostics import failed_tag_steps
 from .task import read_tasks
 from .workspace import CHECKOUT_TIMEOUT, WorkspaceError, WorkspaceTimeoutError, _transport_error, checkout_workspace
-
 
 CATEGORIES = (
     "usable",

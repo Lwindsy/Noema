@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 
 Turn = dict[str, Any]
 
@@ -76,7 +77,7 @@ class MockLLM:
     def anthropic_base(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def start(self) -> "MockLLM":
+    def start(self) -> MockLLM:
         self._thread.start()
         return self
 

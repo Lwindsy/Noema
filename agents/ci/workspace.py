@@ -2,16 +2,15 @@
 
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from .task import Task
-
 
 DEFAULT_BRANCH = "failure"
 GIT_TIMEOUT = 120

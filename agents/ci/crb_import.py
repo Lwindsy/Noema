@@ -1,20 +1,19 @@
 """Import CI-Repair-Bench snapshots for offline evaluation."""
 
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from dataclasses import replace
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import tempfile
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import replace
+from pathlib import Path
 from urllib.request import urlopen
 from uuid import uuid4
 
 from .task import Task, read_tasks, utc_timestamp, write_tasks
-
 
 DATASET_URL = "https://huggingface.co/datasets/ci-benchmark-user/ci-repair-bench/resolve/main/ci_repair_dataset.parquet"
 TEST_REPO_THRESHOLD = 6

@@ -1,8 +1,7 @@
 """Remove credentials from CI evidence without retaining their original values."""
 
-from collections import Counter
 import re
-
+from collections import Counter
 
 _PATH_IN_LINE = re.compile(
     r"(?P<public></[A-Za-z][\w:-]*>|/v1/[a-z_]+(?:/[a-z_]+)*/?"

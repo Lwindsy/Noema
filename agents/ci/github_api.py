@@ -1,19 +1,18 @@
 """Small GitHub REST client with bounded rate-limit waits and injectable transport."""
 
 import base64
-from datetime import timezone
-from email.utils import parsedate_to_datetime
-from http.client import HTTPException
 import json
 import math
 import os
 import re
 import subprocess
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-
 
 DEFAULT_ORG = "noema-ci-eval"
 ADMIN_ENV = "NOEMA_CI_ADMIN_TOKEN"
