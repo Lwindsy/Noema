@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from random import Random
 
 import pytest
@@ -46,9 +47,14 @@ def trial(tmp_path):
     manifest = import_dir / "tasks" / "dev.jsonl"
     manifest.parent.mkdir(parents=True)
     ids = [f"t{i}" for i in range(6)]
+    projects = ("A", "A", "A", "B", "B", "C")
     write_tasks(manifest, (Task(i, "fixture", "dev", "python", repo, "a" * 40, "2024-01-01T00:00:00Z",
                                 "ci.yml", None, None, None, None, "unused", "b" * 40)
-                           for i, repo in zip(ids, ("A", "A", "A", "B", "B", "C"))))
+                           for i, repo in zip(ids, (f"upstream/{p}" for p in projects))))
+    forks = [dict(source=f"upstream/{p}", target=f"noema-ci-eval/{p}",
+                  tasks=[dict(task_id=i, repo=f"upstream/{p}") for i, project in zip(ids, projects) if project == p])
+             for p in sorted(set(projects))]
+    write(tmp_path / "forks.json", dict(org="noema-ci-eval", forks=forks))
     arms = [
         ("no-skill", ["fixed", "error", "gave_up", "fixed", "rejected", "gave_up"], []),
         ("layered-skill", ["fixed", "fixed", "gave_up", "gave_up", "fixed", "gave_up"], [1, 3, 4]),
@@ -58,8 +64,9 @@ def trial(tmp_path):
     for arm, verdicts, injected in arms:
         directory = tmp_path / arm
         directories.append(directory)
-        config = dict(arm=arm, split="dev", repair=dict(model="fixture"))
-        write(directory / "run.json", dict(config=config, git_commit="abc123", task_ids=ids, manifest_sha256="fixture"))
+        config = dict(arm=arm, split="dev", repair=dict(model="fixture"), outer=dict(forks_plan="../forks.json"))
+        write(directory / "run.json", dict(config=config, config_directory=str(directory), git_commit="abc123",
+                                          task_ids=ids, manifest_sha256="fixture"))
         for n, (i, verdict) in enumerate(zip(ids, verdicts)):
             offset = int(n in injected)
             row = dict(task_id=i, arm=arm, model="fixture", verdict=verdict,
@@ -76,7 +83,7 @@ def test_three_arm_report(trial, tmp_path):
     runs, import_dir = trial
     out = tmp_path / "report"
     assert stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out), "--draws", "200",
-                       "--exclude-repo", "B", "--exclude-repo", "A"]) == 0
+                       "--exclude-repo", "noema-ci-eval/B", "--exclude-repo", "noema-ci-eval/A"]) == 0
     report = json.loads((out / "report.json").read_bytes())
     assert (out / "report.md").read_text(encoding="utf-8") == stats.markdown(report)
     assert [row["fixed"] for row in report["success"]] == [2, 3, 3]
@@ -91,10 +98,11 @@ def test_three_arm_report(trial, tmp_path):
     assert [subset[k] for k in ("both_fixed", "left_only", "right_only", "neither")] == [0, 1, 2, 0]
     assert report["injection"][2]["n"] == 4
     assert report["macro_average"][0]["rate"] == pytest.approx(5 / 18)
-    assert report["repositories"][0] == dict(repo="A", run="no-skill", fixed=1, n=3, rate=1 / 3)
-    a, b = [r for r in report["sensitivity"] if r["comparison"] == "primary"]
-    assert (a["excluded"], a["n"], a["delta"]) == ("A", 3, 0)
-    assert (b["excluded"], b["n"], b["delta"]) == ("B", 4, 0.25)
+    assert report["repositories"][0] == dict(repo="noema-ci-eval/A", run="no-skill", fixed=1, n=3, rate=1 / 3)
+    a, b, c = [r for r in report["sensitivity"] if r["comparison"] == "primary"]
+    assert (a["excluded"], a["n"], a["delta"]) == ("noema-ci-eval/A", 3, 0)
+    assert (b["excluded"], b["n"], b["delta"]) == ("noema-ci-eval/B", 4, 0.25)
+    assert (c["excluded"], c["n"], c["delta"]) == ("noema-ci-eval/C", 5, 0.2)
     assert [r["n"] for r in report["error_free_success"]] == [4] * 3
     assert report["error_free_pairs"][0]["delta"] == -0.25
     assert report["secondary"][0]["median"] == report["secondary"][0]["mean"] == 2.5
@@ -139,3 +147,49 @@ def test_formal_report_requires_matching_model_and_manifest(trial, tmp_path, cap
         stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out)])
     assert exc.value.code == 2 and field in capsys.readouterr().err and not out.exists()
     assert stats.analyze(runs, import_dir, draws=5, dev_trial=True)["method"]["dev_trial"]
+
+
+def test_relocated_plan_clusters_upstream_forks_together(trial, tmp_path):
+    runs, import_dir = trial
+    plan_path = tmp_path / "forks.json"
+    plan = json.loads(plan_path.read_bytes())
+    first, second, third = plan["forks"]
+    first["tasks"].extend(second["tasks"])
+    plan["forks"] = [first, third]
+    moved = tmp_path / "moved.json"
+    write(moved, plan)
+    plan_path.unlink()
+    out = tmp_path / "report"
+    stats.main([*map(str, runs), "--import-dir", str(import_dir), "--out", str(out), "--forks-plan", str(moved)])
+    report = json.loads((out / "report.json").read_bytes())
+    method = report["method"]
+    assert method["clusters"] == 2 and method["forks_plan"] == str(moved)
+    assert method["forks_plan_sha256"] == sha256(moved.read_bytes()).hexdigest()
+    assert report["repositories"][0] == dict(repo="noema-ci-eval/A", run="no-skill", fixed=2, n=5, rate=0.4)
+    assert report["macro_average"][0]["rate"] == 0.2
+    assert report["pairs"][0]["cluster95"] == pytest.approx([0, 0.2])
+
+
+def test_missing_mapping_and_development_fallback(trial, tmp_path):
+    runs, import_dir = trial
+    path = tmp_path / "forks.json"
+    plan = json.loads(path.read_bytes())
+    plan["forks"][0]["tasks"][0]["repo"] = "other/A"
+    write(path, plan)
+    with pytest.raises(ValueError, match="No evaluation repository mapped for t0"):
+        stats.analyze(runs, import_dir)
+    report = stats.analyze(runs, import_dir, draws=5, dev_trial=True, exclude_repos=["upstream/A"])
+    assert report["method"]["upstream_fallback_tasks"] == ["t0"]
+    assert report["method"]["clusters"] == 4
+    assert [r["excluded"] for r in report["sensitivity"] if r["left"] == "no-skill" and r["right"] == "repo-skill"] == [
+        "noema-ci-eval/A", "noema-ci-eval/B", "noema-ci-eval/C", "upstream/A"]
+
+
+def test_mismatched_fork_plans(trial):
+    runs, import_dir = trial
+    path = runs[-1] / "run.json"
+    record = json.loads(path.read_bytes())
+    record["config"]["outer"]["forks_plan"] = "other.json"
+    write(path, record)
+    with pytest.raises(ValueError, match="same forks_plan"):
+        stats.analyze(runs, import_dir)

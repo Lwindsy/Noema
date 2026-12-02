@@ -85,6 +85,16 @@ def _validated(plan, org):
     return plan["forks"]
 
 
+def fork_target(task, forks):
+    """Return the unique evaluation repository matching both the task ID and its upstream."""
+    targets = [f["target"] for f in forks
+               if any(t["task_id"] == task.id and t["repo"] == task.repo for t in f["tasks"])]
+    if not targets:
+        return None
+    target, = targets
+    return target
+
+
 def apply_forks(
     plan, api, *, org=DEFAULT_ORG, execute=False, clock=time.time, sleep=time.sleep, wait=120, interval=2
 ):
