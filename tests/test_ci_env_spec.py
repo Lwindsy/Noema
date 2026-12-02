@@ -13,9 +13,9 @@ pytest.importorskip("yaml")
 adapter = get_adapter("python")
 
 
-def derive(workflow, job="build", step="Test", failed_jobs=()):
+def derive(workflow, job="build", step="Test", failed_jobs=(), repo=None):
     task = SimpleNamespace(job_name=job, step_name=step, failed_jobs=failed_jobs)
-    return adapter.env_spec(locate_failure(task, workflow), None)
+    return adapter.env_spec(locate_failure(task, workflow), repo)
 
 
 def test_setup_order_and_scoped_environment():
@@ -91,7 +91,7 @@ jobs:
     ("steps: [{uses: ./setup}, {name: Test, run: pytest}]", "Test", ["setup action: ./setup"]),
     ("steps: [{run: 'echo ${{ env.MISSING }}'}, {name: Test, run: pytest}]", "Test",
      []),
-    ("steps: [{name: Test, run: pytest, if: success()}]", "Test", ["conditional step"]),
+    ("steps: [{name: Test, run: pytest, if: needs.result}]", "Test", []),
 ])
 def test_blockers(definition, step, blockers):
     fields = [definition]
@@ -144,8 +144,8 @@ jobs:
       - name: Test ${{ runner.os }}
         run: echo ${{ runner.os }} ${{ runner.arch }} ${{ github.workspace }}
 """, step="Test Linux")
-    assert spec["repro_command"] == "echo Linux X64 ${{ github.workspace }}"
-    assert spec["blockers"] == ["unresolved expression: ${{ github.workspace }}"]
+    assert spec["repro_command"] == "echo Linux X64 /workspace"
+    assert not spec["blockers"]
 
 
 @pytest.mark.parametrize(("expr", "expected"), [
@@ -290,3 +290,179 @@ jobs:
 """, "build (unit)", "CI unit")
     assert result["blockers"] == [] and result["job"]["steps"][0]["env"] == {"SUITE": "unit"}
     assert evaluate_condition("env.FLAG", matrix={}, env={"FLAG": False}) is True
+
+
+def action_spec(use, inputs=None, *, failed=False, repo=None, before=()):
+    steps = [*before, {"name": "Test" if failed else "Prepare", "uses": use, "with": inputs or {}}]
+    if not failed:
+        steps.append({"name": "Test", "run": "pytest"})
+    return derive(json.dumps({"jobs": {"build": {"runs-on": "ubuntu-latest", "steps": steps}}}), repo=repo)
+
+
+def composite(repo, path, steps, inputs=None, filename="action.yml"):
+    directory = repo / path
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / filename).write_text(json.dumps(dict(inputs=inputs or {}, runs=dict(using="composite", steps=steps))),
+                                       encoding="utf-8")
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_nested_local_action_inputs_environment_and_failure(tmp_path, failed):
+    composite(tmp_path, "outer", [{"uses": "./inner", "with": {"arg": "${{ inputs.target }}"},
+                                   "env": {"FLAG": "${{ inputs.flag }}"}}],
+              {"target": {"default": "wrong"}, "flag": {"default": "default"}})
+    composite(tmp_path, "inner", [
+        {"run": "prepare", "shell": "sh"},
+        {"run": "check ${{ inputs.arg }} ${{ env.FLAG }}", "working-directory": "${{ inputs.arg }}", "shell": "bash"},
+        {"uses": "actions/cache/save@v4", "with": {"key": "${{ hashFiles('x') }}"}},
+    ], {"arg": {}}, "action.yaml")
+    spec = action_spec("./outer", {"target": "src"}, failed=failed, repo=tmp_path)
+    assert not spec["blockers"] and spec["setup"][0]["run"] == "prepare"
+    command = "bash --noprofile --norc -eo pipefail -c 'check src default'"
+    if failed:
+        assert spec["repro_command"] == command and spec["repro_working_directory"] == "src"
+        assert spec["repro_env"] == {"FLAG": "default"}
+        assert any("Inferred" in n for n in spec["notes"])
+    else:
+        assert spec["setup"][1]["run"] == command and spec["setup"][1]["working_directory"] == "src"
+        assert spec["repro_env"] == {} and spec["repro_command"] == "pytest"
+
+
+def test_local_action_boundaries(tmp_path):
+    repo = tmp_path / "repo"
+    composite(repo, "loop", [{"uses": "./loop"}])
+    assert "depth limit" in action_spec("./loop", repo=repo)["blockers"][0]
+    composite(tmp_path, "outside", [{"run": "outside"}])
+    assert "outside checkout" in action_spec("./../outside", repo=repo)["blockers"][0]
+    (repo / "action.yml").write_text("runs: {using: node20}", encoding="utf-8")
+    assert "not a composite" in action_spec("./", repo=repo)["blockers"][0]
+    assert action_spec("./missing", repo=repo)["blockers"] == ["setup action: ./missing"]
+    composite(repo, "shell", [{"run": "one", "shell": "pwsh", "if": "success()"}])
+    assert action_spec("./shell", repo=repo)["blockers"] == ["unsupported shell: pwsh"]
+
+
+@pytest.mark.parametrize("action", ["actions/checkout", "actions/cache", "actions/cache/restore",
+                                    "actions/cache/save", "actions/upload-artifact"])
+def test_skipped_action_does_not_evaluate_its_inputs(action):
+    assert not action_spec(action + "@v4", {"key": "${{ hashFiles('*.txt') }}"})["blockers"]
+
+
+def test_uv_respects_order_directory_project_pin_and_version_override(tmp_path):
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    (sub / "pyproject.toml").write_text('[tool.uv]\nrequired-version = ">=0.5.0"', encoding="utf-8")
+    inputs = {"python-version": "3.10", "working-directory": "pkg", "activate-environment": False,
+              "enable-cache": True, "cache-dependency-glob": "${{ hashFiles('*.lock') }}"}
+    def derive_uv():
+        return action_spec("astral-sh/setup-uv@v6", inputs, repo=tmp_path, before=[{"run": "early"}])
+    spec = derive_uv()
+    assert not spec["blockers"] and spec["image"] == "python:3.10"
+    assert spec["setup"][0]["env"] == {} and spec["env"] == {} and spec["repro_env"] == {"UV_PYTHON": "3.10"}
+    assert spec["setup"][1]["working_directory"] == "pkg"
+    assert spec["setup"][1]["run"].endswith("'uv>=0.5.0'")
+    (sub / "uv.toml").write_text('required-version = "==0.6.1"', encoding="utf-8")
+    assert derive_uv()["setup"][1]["run"].endswith("uv==0.6.1")
+    inputs["version"] = "0.5.2"
+    assert derive_uv()["setup"][1]["run"].endswith("uv==0.5.2")
+    assert action_spec("astral-sh/setup-uv@v6")["setup"][0]["run"].endswith("--upgrade uv")
+
+
+@pytest.mark.parametrize("inputs,key", [({"activate-environment": True}, "activate-environment"),
+                                       ({"working-directory": "../outside"}, "working-directory"),
+                                       ({"checksum": "abc"}, "checksum"), ({"version-file": "uv.lock"}, "version-file")])
+def test_unsupported_uv_input_names_the_blocker(inputs, key):
+    assert key in action_spec("astral-sh/setup-uv@v6", inputs)["blockers"][0]
+
+
+@pytest.mark.parametrize("action,inputs,install,repro", [
+    ("pre-commit/action@v3", {}, "pre-commit", "pre-commit run --show-diff-on-failure --color=always --all-files"),
+    ("pre-commit/action@v3", {"extra_args": "ruff -c hooks.yml --all-files"}, "pre-commit",
+     "pre-commit run --show-diff-on-failure --color=always ruff -c hooks.yml --all-files"),
+    ("psf/black@24.4.0", {}, "black[colorama]==24.4.0", "black --check --diff ."),
+    ("psf/black@stable", {"version": ">=24", "jupyter": True, "src": "'some dir'", "options": "--check"},
+     "black[colorama,jupyter]>=24", "black --check 'some dir'"),
+    ("astral-sh/ruff-action@v3", {"version": "0.11.0", "args": "format --check", "src": "a b"},
+     "ruff==0.11.0", "ruff format --check a b"),
+    ("codespell-project/actions-codespell@v2", {"config": "ci.ini", "ignore_words_file": "words", "check_hidden": True,
+                                                "path": "src"}, "/v2/requirements.txt",
+     "targets=src; codespell --count --check-hidden --config ci.ini --ignore-words words $targets"),
+    ("crate-ci/typos@v1.30.0", {"config": "spell.toml", "isolated": True, "files": "src docs"},
+     "typos-v1.30.0-", "targets='src docs'; typos $targets --isolated --config spell.toml"),
+])
+def test_failed_checks_separate_online_installation_from_offline_run(action, inputs, install, repro):
+    spec = action_spec(action, inputs, failed=True)
+    assert not spec["blockers"] and spec["repro_command"] == repro
+    assert install in spec["setup"][0]["run"]
+    if action.startswith("pre-commit/"):
+        assert spec["setup"][1]["run"] == "pre-commit install-hooks" + (" --config hooks.yml" if inputs else "")
+    assert "custom" in action_spec(action, {"custom": "x"}, failed=True)["blockers"][0]
+
+
+def test_ruff_default_uses_project_version(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[dependency-groups]\nlint = ["ruff==0.9.4"]', encoding="utf-8")
+    spec = action_spec("astral-sh/ruff-action@v3", {"src": "src"}, failed=True, repo=tmp_path)
+    assert not spec["blockers"] and spec["setup"][0]["run"].endswith("ruff==0.9.4")
+    assert spec["repro_command"] == "ruff check src"
+
+
+@pytest.mark.parametrize("shell", ["bash -el {0}", "bash --noprofile --norc {0}", "sh -e {0}"])
+def test_shell_template_runs_the_script_with_requested_flags(shell):
+    workflow = {"jobs": {"build": {"runs-on": "ubuntu-latest", "steps": [
+        {"name": "Test", "run": "false\necho 'ok'", "shell": shell}]}}}
+    spec = derive(json.dumps(workflow))
+    assert not spec["blockers"] and spec["repro_command"].endswith(shell.replace("{0}", '"$script"'))
+
+
+@pytest.mark.parametrize("cond,expected", [("false", []), ("true", ["unresolved expression: ${{ needs.build.outputs.env }}"]),
+                                          ("needs.unknown", ["conditional step"])])
+def test_step_env_mapping_is_checked_after_the_condition(cond, expected):
+    step = {"if": cond, "env": "${{ needs.build.outputs.env }}", "uses": "./unavailable",
+            "with": {"x": "${{ secrets['PRIVATE'] }}"}}
+    spec = action_spec("actions/cache/save@v4", before=[step])
+    assert spec["blockers"] == expected and not spec["setup"]
+    assert spec["repro_command"] == "pytest"
+
+
+def test_observed_failure_requires_its_environment_even_with_a_false_condition():
+    step = {"name": "Test", "run": "pytest", "if": False, "env": "${{ needs.job.outputs.env }}"}
+    result = derive(json.dumps({"jobs": {"build": {"runs-on": "ubuntu-latest", "steps": [step]}}}))
+    assert result["blockers"] == ["unresolved expression: ${{ needs.job.outputs.env }}"]
+
+
+def test_planner_keeps_matrix_context_and_private_secret_diagnostics():
+    workflow = """
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {kind: [lint, test]}}
+    steps:
+      - if: strategy.job-index == 1 && matrix.kind == 'test'
+        run: echo ${{ github.job }}
+      - if: github.repository_owner == 'example'
+        run: ignored
+      - name: Test
+        if: secrets['OTHER']
+        run: echo ${{ secrets['PRIVATE'] }} ${{ secrets['GITHUB_TOKEN'] }}
+"""
+    spec = adapter.env_spec(locate(workflow, "build (test)", "Test"), None)
+    assert spec["blockers"] == ["conditional step", "secret: PRIVATE"]
+    assert [s["run"] for s in spec["setup"]] == ["echo build"]
+    assert spec["repro_command"] == "echo ${{ secrets['PRIVATE'] }} "
+
+
+def test_composite_conditions_select_the_last_executable_leaf(tmp_path):
+    value = "can't }} || true"
+    composite(tmp_path, "nested", [
+        {"if": "env.UV_PYTHON == '3.12' && inputs.enabled == 'true'",
+         "run": "check ${{ inputs.empty || inputs['value'] }} ${{ github.action_path }}"},
+        {"if": "inputs.enabled == 'false'", "env": "${{ needs.unknown }}", "uses": "./missing"},
+    ], {"enabled": {}, "empty": {}, "value": {}})
+    composite(tmp_path, "outer", [
+        {"uses": "astral-sh/setup-uv@v6", "with": {"python-version": "3.12", "version": "0.5.2"}},
+        {"uses": "./nested", "with": {"enabled": "${{ inputs.flag }}", "value": "${{ inputs.text }}"}},
+        {"if": "${{ !inputs.flag }}", "shell": "pwsh", "run": "skip"},
+    ], {"flag": {"default": "true"}, "text": {}})
+    spec = action_spec("./outer", {"text": value}, failed=True, repo=tmp_path)
+    assert not spec["blockers"] and len(spec["setup"]) == 1
+    assert spec["repro_command"] == "check " + value + " /workspace/nested"
+    assert spec["repro_env"] == {"UV_PYTHON": "3.12"}
